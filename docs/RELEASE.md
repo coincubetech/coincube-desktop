@@ -1,44 +1,30 @@
-This document details the release process.
+This document describes how a COINCUBE Desktop release is built and published, and the checks the
+person cutting it has to make by hand.
 
-- First bump the version of the Coincube daemon/library in master. Don't forget the release script.
-  (Example: [the PR for v5](https://github.com/wizardsardine/liana/pull/1034).)
-- Update the [`CHANGELOG.md`](../CHANGELOG.md) in master with the release notes for this release.
-  (Example: [the PR for v5](https://github.com/wizardsardine/liana/pull/1034).)
-- Bump the version of the GUI in master to get the version bump from the Coincube library (this needs
-  the version bump of the Coincube library to have been merged in master). (Example: [the PR for
-  v5](https://github.com/wizardsardine/liana/pull/1036).)
-- Create a new branch forking from master dedicated to this release and the following point
-  release(s): `MAJOR.x`. (For instance `5.x` for v5.)
-- Update the version of the Coincube daemon/library in this branch to use the `-rc1` suffix for the
-  version string. (Don't forget the release script.) (Example: [the PR for
-  v5](https://github.com/wizardsardine/liana/pull/1037).)
-- Update the GUI to use the latest version of this branch. Don't forget to update both the
-  Cargo.toml and the reproducible build. Don't forget to `cargo build` after `cargo update -p
-coincube-core`. (Example: [the PR for v5](https://github.com/wizardsardine/liana/pull/1038).)
-- Make sure the documentation is up to date (build doc, usage doc, `TRY.md`, etc..)
-- Create a `vA.Brc1` tag on this branch and push it to the Github repo.
-- Make a reproducible release build on this tag using the
-  [`contrib/release/release.sh`](../contrib/release/release.sh) script. Don't forget to set the
-  `VERSION` and `MAC_CODESIGN` variables appropriately if they aren't already.
-- Publish a pre-release for this tag on Github (https://github.com/wizardsardine/liana/releases)
-  with the reproducibly built binaries.
-- If bugs are discovered when testing the release candidate, fix them in master and backport them to
-  the release branch. (Example: [this PR for v5](https://github.com/wizardsardine/liana/pull/1066).)
-- If needed, repeat this process with new release candidates.
-- Update documentation material where the former version is mentioned as being the latest.
-- If applicable, update other documentation material (for instance the list of supported signing
-  devices).
-- Remove the "rc" suffix in the version string on the release branch. Don't forget the release
-  script. (Example: [this PR for v5](https://github.com/wizardsardine/liana/pull/1067).)
-- Update the Coincube version in the GUI to the latest of the release branch. (Don't forget to `cargo
-build` after having `cargo update -p coincube-core`.)
-- Create a new `vA.B` tag on the tip of the release branch. Don't forget to sign the tag and include
-  the release notes.
-- Make a reproducible release build for this tag.
-- Create a Github release for this tag. Don't forget to include the release notes as well as
-  instructions on what binaries a user should pick.
-- If possible push the Coincube library to [crates.io](https://crates.io).
-- Celebrate.
+## How a release is built
+
+Releases are built and published by [`.github/workflows/releases.yml`](../.github/workflows/releases.yml).
+There is no local release script: every published asset comes out of that workflow.
+
+- Set the version in `coincube-gui/Cargo.toml`. The workflow refuses a tag that is not `v`
+  followed by that version (for instance `v1.1.2`, or `v1.1.2-rc.3` for a release candidate).
+- Push the tag. The workflow builds whatever commit the tag points at, which need not be on
+  `master`: v1.1.2 was tagged on a release branch.
+- The workflow builds the Linux tarball and the two macOS disk images (codesigned and notarized),
+  and the Windows MSI (Authenticode-signed; see [Windows signing acceptance](#windows-signing-acceptance)
+  for the two approvals it waits for).
+- It then writes `SHA256SUMS-<version>.txt` over every asset, signs it with the release key in
+  [`docs/security/coincube-release-public.asc`](security/coincube-release-public.asc), creates a
+  draft GitHub release, downloads the draft again to check the signature and the asset list,
+  publishes it, and checks the published release the same way.
+
+Users check a release with [`docs/security/VERIFY.md`](security/VERIFY.md). Releases are **not
+reproducible yet**: rebuilding a tag does not produce the published bytes (see
+[`USAGE.md`](USAGE.md#verifying-a-release-and-reproducible-builds)). Do not describe a release as
+reproducible until a rebuild of it has been shown to match.
+
+Before publishing, also update the documentation that names the latest version or the supported
+signing devices, and run the checks below.
 
 ## Artifact contents check
 
@@ -111,10 +97,3 @@ Android release workflow, or `make ios`) has signed a Bitcoin Blake2b spend requ
 Desktop build, and the result verified as replay protected. A build that ships the card before
 phones can sign lets a user create a Vault around a key that cannot sign yet. Nothing in CI or in
 a feature flag enforces this; this check is the only gate.
-
-In order to build the release assets:
-
-```
-nix develop .#release
-./contrib/release/release.sh
-```

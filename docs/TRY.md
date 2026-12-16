@@ -26,7 +26,8 @@ your system to follow the guide if you are running a Linux that isn't Debian- or
 - GUI requirements, see the link to projects below to search for the name of your distribution's packages.
   - [`fontconfig`](https://www.freedesktop.org/wiki/Software/fontconfig/)
   - [Libudev](https://www.freedesktop.org/software/systemd/man/libudev.html)
-- Running binaries requires GLIBC >= 2.33 (Ubuntu >= 22.04 or Debian >= 12)
+- Running a released Linux binary needs a recent `glibc` (v1.1.2 needs 2.43 or newer; see
+  [`USAGE.md`](USAGE.md#a-note-on-linux-binaries-and-glibc-version))
 
 We'll use basic tools which should already be present on your system, such as:
 
@@ -52,11 +53,11 @@ cd tenshu_quicktry
 ## Step 1: install COINCUBE Desktop
 
 Get COINCUBE Desktop for your system from the [Coincube website](https://coincube.io) or the
-[GitHub releases page](https://github.com/coincubetech/coincube/releases).
+[GitHub releases page](https://github.com/coincubetech/coincube-desktop/releases).
 
 A note for **Linux users only**: released binaries may not be working on your system if it is
 running a too old glibc. In this case you may have to build from source. See the [short section
-about this in the README](../README.md#a-note-on-linux-binaries-and-glibc-version).
+about this in USAGE.md](USAGE.md#a-note-on-linux-binaries-and-glibc-version).
 
 The Linux archive extracts to a `coincube-desktop-<version>-<target>/` directory holding two executables:
 `coincube` and `coincube-spark-bridge`. Keep them together — COINCUBE Desktop looks for the Spark bridge next

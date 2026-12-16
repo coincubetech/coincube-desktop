@@ -15,8 +15,9 @@ triple — for instance `coincube-desktop-1.5.0-aarch64-apple-darwin.dmg` for ma
 
 We recommend you verify what you downloaded before installing it. Every release ships a
 `SHA256SUMS-<version>.txt` covering all of its artifacts, plus a `SHA256SUMS-<version>.txt.asc` GPG
-signature made with the Coincube release signing key (`67F9701BF0D2DAF4`, `releases@coincube.io`).
-The key itself is in this repository at
+signature made with the COINCUBE release signing key (fingerprint
+`B847C6267DD910B90B0DBDB448A152377E8FB081`, `releases@coincube.io`). The key itself is in this
+repository at
 [`docs/security/coincube-release-public.asc`](security/coincube-release-public.asc), and the
 step-by-step procedure is in [`docs/security/VERIFY.md`](security/VERIFY.md).
 
@@ -34,15 +35,13 @@ makepkg -si
 
 _Skip this section if you are not running Linux or don't plan on using a released binary._
 
-Due to technical limitations in our reproducible builds system, the Linux binaries currently link
-against `glibc` version `2.33`. This means you can't run a released Linux binary if your system has
-an older glibc. This is the case most notably of Ubuntu 20 (Focal) and below, and Debian 11
-(Bullseye) and below.
+The Linux release binaries are built on GitHub's `ubuntu-latest` runner and link against that
+runner's `glibc`. The oldest `glibc` they run on therefore moves whenever GitHub moves
+`ubuntu-latest` to a newer Ubuntu: v1.1.2 needs `glibc` 2.43 or newer. Check yours with
+`ldd --version`.
 
-The simplest workaround is to simply build the project yourself. Fear not, it's really trivial if
-you are a Linux user. Instructions [here](BUILD.md).
-
-See [this issue](https://github.com/wizardsardine/coincube/issues/414) for details.
+If your system's `glibc` is older, build the project yourself. Instructions are
+[here](BUILD.md).
 
 #### Apple, Windows, codesigned and notarized binaries
 
@@ -212,35 +211,25 @@ scenario that you lose access to a Coincube software (all copies of the binaries
 entirely wiped from the surface of the planet) or are otherwise unable to use it, we've got [a guide
 on how to recover a Coincube wallet backup with Bitcoin Core 25.0 and above](RECOVER.md).
 
-### Reproducible builds
+### Verifying a release, and reproducible builds
 
-Releases of Coincube are reproducibly built. Linux binaries are also bootstrappable. See
-[`contrib/reproducible`](../contrib/reproducible) for details and instructions if you want to check a
-release.
+Every release carries a `SHA256SUMS-<version>.txt` file and its GPG signature, made with the
+COINCUBE release signing key. Checking them proves that the files you downloaded are the ones
+COINCUBE published and were not altered on the way; the procedure is in
+[`docs/security/VERIFY.md`](security/VERIFY.md).
 
-All commits on master are merge commits signed using a set of trusted GPG keys. We use the
-[`github-merge`](https://github.com/wizardsardine/maintainer-tools) script for this purpose. Given a
-set of [trusted
-keys](https://github.com/wizardsardine/maintainer-tools/blob/master/verify-commits/coincube/trusted-keys)
-(basically mine and Edouard Paris') and a [trusted git root
-commit](https://github.com/wizardsardine/maintainer-tools/blob/master/verify-commits/coincube/trusted-git-root)
-you can verify the integrity of the master branch using the
-[`verify-commits`](https://github.com/wizardsardine/maintainer-tools/tree/master/verify-commits)
-script from our
-[`maintainer-tools`](https://github.com/wizardsardine/maintainer-tools) repository. For instance:
+It does not prove that those files were built from the source code in this repository. **Releases
+are not yet reproducible**: building a release tag yourself does not give you the same bytes as the
+published binary, so today you have to trust that COINCUBE built it from that tag. We are working
+on making releases reproducible, Linux first. This section will link to the instructions for
+checking a release once a published release actually matches a rebuild.
 
-```
-$ ../maintainer-tools/verify-commits/verify-commits.py coincube
-...
-There is a valid path from "9490159e7ca69678bb6995cd56d09b0a65a5b484" to da9149ccde5bf99cb70769b792fd003b079fc9ed where all commits are signed!
-```
+The macOS and Windows packages are codesigned, and a rebuild cannot recreate COINCUBE's signature.
+Once those builds are reproducible, the comparison will be made after removing the signature.
 
-It's worth mentioning we didn't invent anything here: we're just reusing the [great
-tooling](https://github.com/bitcoin-core/bitcoin-maintainer-tools) developed by the Bitcoin Core
-contributors over the years.
-
-Note you necessarily won't be able to reproduce codesigned binaries. We may provide detached
-signatures in the future.
+Changes reach `master` through GitHub pull requests. The merge commits are signed by GitHub's own
+key, not by COINCUBE maintainer keys, and there is no signed-merge trust root to check the branch
+against.
 
 ## Recover an interrupted legacy full wipe
 
