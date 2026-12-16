@@ -51,6 +51,16 @@ So, for each platform, CI builds the bridge under the same `minimal` profile as 
 | Windows | the MSI's `bin` directory, next to `coincube.exe` |
 | Linux | inside `coincube-desktop-<version>-<target>.tar.gz`, next to `coincube` |
 
+The [Breez API key](#breez-api-key) file ships the same way, and is just as easy to lose:
+
+| Platform | Location |
+|---|---|
+| macOS | `COINCUBE.app/Contents/Resources/breez-api-key`, placed before `rcodesign sign` so the signature seals it. Not `Contents/MacOS/`: codesign treats every file there as code, and a data file breaks the signature |
+| Windows | the MSI's `bin` directory, next to `coincube.exe` (`main.wxs` component `breezApiKey`) |
+| Linux | inside the tarball, next to `coincube` |
+
+Each package is checked by `contrib/check_release_key_file.py`: the file is present and holds the key, the key is not the `DUMMY_BREEZ_API_KEY` placeholder, and no other file in the package contains it (`Verify Breez key file is bundled (macOS)`, the Windows `Write Breez API key file` and `Verify Spark bridge is in the MSI` steps, and the Linux packaging step).
+
 Two consequences worth knowing before editing a workflow or a `.wxs`:
 
 - **The filename is load-bearing and the directory is load-bearing.** `resolve_bridge_path()` joins the literal `coincube-spark-bridge` (`.exe` on Windows) onto `current_exe().parent()`. The macOS main binary is renamed to `Coincube` in the bundle; the bridge must *not* be renamed to match, and must not be moved to `Contents/Resources/` or `Contents/Frameworks/`.
@@ -64,7 +74,7 @@ The gui looks the Breez API key up **at run time** (`coincube-gui/src/app/breez_
 
 1. `BREEZ_API_KEY` in the gui's process environment.
 2. A file named `breez-api-key` beside the gui executable, or, when the executable is a macOS bundle's `Contents/MacOS/Coincube`, in `Contents/Resources/breez-api-key`. Its whole content is the key; surrounding whitespace is ignored.
-3. `BREEZ_API_KEY` at **compile time** (`option_env!`, fed from the build environment or `.env`). This is transitional: it keeps the macOS, Windows and nightly packages working until they ship the file. Debug and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, so `cargo test` and the documented test commands work without a key.
+3. `BREEZ_API_KEY` at **compile time** (`option_env!`, fed from the build environment or `.env`). This is transitional: it keeps the nightly Linux and macOS packages working until they ship the file. Release packages (Linux, macOS and Windows) and the nightly Windows MSI are built without a key and ship the file. Debug and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, so `cargo test` and the documented test commands work without a key.
 
 An empty value counts as unset at every step. A release build that finds no key reports Spark as not configured (`SparkClientError::Config`) and never starts the bridge.
 

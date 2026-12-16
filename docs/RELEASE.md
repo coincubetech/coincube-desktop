@@ -52,18 +52,20 @@ one — it just has a Spark wallet that never starts. See
 ```
 # macOS — inside the mounted DMG
 ls "/Volumes/COINCUBE/COINCUBE.app/Contents/MacOS/"        # Coincube + coincube-spark-bridge + coincube-mcp
+ls "/Volumes/COINCUBE/COINCUBE.app/Contents/Resources/breez-api-key"
 codesign --verify --strict "/Volumes/COINCUBE/COINCUBE.app/Contents/MacOS/coincube-spark-bridge"
 
 # Linux
 tar tzf coincube-desktop-<version>-<target>.tar.gz         # coincube + coincube-spark-bridge + coincube-mcp + breez-api-key
 
 # Windows — after installing
-dir "C:\Program Files\COINCUBE\bin"                      # coincube.exe + coincube-spark-bridge.exe + coincube-mcp.exe
+dir "C:\Program Files\COINCUBE\bin"                      # coincube.exe + coincube-spark-bridge.exe + coincube-mcp.exe + breez-api-key
 ```
 
-The Linux tarball also carries `breez-api-key`: its binaries contain no Breez key and read it from
-that file at run time, so a tarball without it has a Spark wallet that reports "not configured".
-The release job checks that the file is present and non-empty and that no binary contains the key
+Every package also carries `breez-api-key` (macOS: in `Contents/Resources`; Windows: beside
+`coincube.exe`). Its binaries contain no Breez key and read it from that file at run time, so a
+package without it has a Spark wallet that reports "not configured". The release jobs check that
+the file is present and holds the key and that no other file contains it
 (`contrib/check_release_key_file.py`). The Linux binaries are built by
 `contrib/release/linux/build.sh` and packaged by `contrib/release/linux/package.sh`; the manual
 **Linux reproducibility check** workflow (`.github/workflows/reproducibility.yml`) builds the same
