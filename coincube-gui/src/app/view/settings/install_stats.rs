@@ -258,6 +258,10 @@ fn period_btn<M: Clone + 'static>(
 }
 
 pub(crate) fn format_count(n: u32) -> String {
+    format_count_u64(u64::from(n))
+}
+
+fn format_count_u64(n: u64) -> String {
     let s = n.to_string();
     let mut result = String::new();
     for (i, ch) in s.chars().rev().enumerate() {
@@ -307,24 +311,22 @@ impl<M> canvas::Program<M, coincube_ui::theme::Theme> for LineChart {
 
         let min_val = self.points.iter().map(|p| p.count).min().unwrap_or(0);
         let max_val = self.points.iter().map(|p| p.count).max().unwrap_or(1);
-        let (min_val, max_val) = count_axis_bounds(min_val, max_val);
-        let range = max_val - min_val;
+        let axis = CountAxis::from_counts(min_val, max_val);
+        let range = axis.range() as f64;
 
         let n = self.points.len();
 
         let map_x = |i: usize| pad_left + (i as f32 / (n - 1).max(1) as f32) * w;
-        let map_y = |v: u32| pad_top + h - ((v.saturating_sub(min_val)) as f32 / range as f32) * h;
+        let map_y = |v: u64| pad_top + h - ((v.saturating_sub(axis.min)) as f64 / range) as f32 * h;
 
         let pts: Vec<Point> = self
             .points
             .iter()
             .enumerate()
-            .map(|(i, p)| Point::new(map_x(i), map_y(p.count)))
+            .map(|(i, p)| Point::new(map_x(i), map_y(u64::from(p.count))))
             .collect();
 
-        let steps = range.min(4);
-        for step in 0..=steps {
-            let val = max_val - (u64::from(step) * u64::from(range) / u64::from(steps)) as u32;
+        for val in axis.ticks() {
             let y = map_y(val);
             let grid_line = Path::line(Point::new(pad_left, y), Point::new(pad_left + w, y));
             frame.stroke(
@@ -332,7 +334,7 @@ impl<M> canvas::Program<M, coincube_ui::theme::Theme> for LineChart {
                 Stroke::default().with_color(grid_color).with_width(1.0),
             );
 
-            let label = format_count(val);
+            let label = format_count_u64(val);
             frame.fill_text(canvas::Text {
                 content: label,
                 position: Point::new(0.0, y - 6.0),
@@ -411,6 +413,41 @@ fn chart_palette(is_light: bool) -> (Color, Color, Color, Color) {
         Color::from_rgba(1.0, 1.0, 1.0, 0.08)
     };
     (grid_color, label_color, line_color, fill_color)
+}
+
+const MAX_GRID_STEPS: u64 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CountAxis {
+    min: u64,
+    max: u64,
+    step: u64,
+    steps: u64,
+}
+
+impl CountAxis {
+    fn from_counts(min: u32, max: u32) -> Self {
+        let (min, max) = count_axis_bounds(min.min(max), min.max(max));
+        let min = u64::from(min);
+        let raw_range = u64::from(max) - min;
+        let step = raw_range.div_ceil(MAX_GRID_STEPS);
+        let steps = raw_range.div_ceil(step);
+        let max = min + steps * step;
+        Self {
+            min,
+            max,
+            step,
+            steps,
+        }
+    }
+
+    fn range(self) -> u64 {
+        self.max - self.min
+    }
+
+    fn ticks(self) -> impl Iterator<Item = u64> {
+        (0..=self.steps).map(move |i| self.max - i * self.step)
+    }
 }
 
 fn count_axis_bounds(min: u32, max: u32) -> (u32, u32) {

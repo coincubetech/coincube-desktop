@@ -110,6 +110,72 @@ fn flat_counts_use_an_axis_that_contains_the_actual_count() {
 }
 
 #[test]
+fn count_axis_ticks_are_evenly_spaced_for_all_ranges() {
+    let cases: &[(u32, u32, &[u64])] = &[
+        (0, 0, &[1, 0]),
+        (412, 412, &[413, 412, 411]),
+        (
+            u32::MAX,
+            u32::MAX,
+            &[u64::from(u32::MAX), u64::from(u32::MAX - 1)],
+        ),
+        (0, 4, &[4, 3, 2, 1, 0]),
+        (0, 5, &[6, 4, 2, 0]),
+        (10, 15, &[16, 14, 12, 10]),
+        (0, 6, &[6, 4, 2, 0]),
+        (10, 16, &[16, 14, 12, 10]),
+        (0, 7, &[8, 6, 4, 2, 0]),
+        (0, 8, &[8, 6, 4, 2, 0]),
+        (0, 9, &[9, 6, 3, 0]),
+        (10, 20, &[22, 19, 16, 13, 10]),
+        (0, 100, &[100, 75, 50, 25, 0]),
+        (0, 101, &[104, 78, 52, 26, 0]),
+        (
+            0,
+            u32::MAX,
+            &[
+                4_294_967_296,
+                3_221_225_472,
+                2_147_483_648,
+                1_073_741_824,
+                0,
+            ],
+        ),
+    ];
+
+    for &(min, max, expected) in cases {
+        let axis = CountAxis::from_counts(min, max);
+        let ticks: Vec<u64> = axis.ticks().collect();
+        assert_eq!(ticks, expected, "unexpected ticks for ({min}, {max})");
+    }
+    assert_eq!(format_count_u64(4_294_967_296), "4 294 967 296");
+
+    for min in [0_u32, 10, 412] {
+        for span in 0_u32..=250 {
+            let max = min + span;
+            let axis = CountAxis::from_counts(min, max);
+            let ticks: Vec<u64> = axis.ticks().collect();
+            assert!(axis.min <= u64::from(min));
+            assert!(u64::from(max) <= axis.max);
+            assert!((1..=MAX_GRID_STEPS).contains(&axis.steps));
+            assert_eq!(ticks.first().copied(), Some(axis.max));
+            assert_eq!(ticks.last().copied(), Some(axis.min));
+            assert!(axis.step > 0);
+            for window in ticks.windows(2) {
+                assert_eq!(
+                    window[0] - window[1],
+                    axis.step,
+                    "uneven tick spacing for ({min}, {max}): {ticks:?}"
+                );
+            }
+            if min < max {
+                assert!(axis.max - u64::from(max) <= 3);
+            }
+        }
+    }
+}
+
+#[test]
 fn chart_dates_and_period_controls_follow_the_display_language() {
     assert_eq!(
         short_date_label("2026-12-16T00:00:00Z", Language::English),
