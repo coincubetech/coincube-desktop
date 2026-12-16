@@ -80,12 +80,21 @@ Verification failure: no bypass
   ok    checksum failure: one Download again, and a second failure removes it
   ok    a retry that verifies is staged like any other download
 
+Verification failure: recovery through a fresh manifest only
+  ok    signature failure: the promised daily check runs, and a fresh manifest offers the release again with nothing on disk
+  ok    checksum failure with the retry used: the promised daily check runs, and a fresh manifest offers the release again with nothing on disk
+  ok    after a fresh manifest, only a new download that passes verification is staged
+  ok    a fresh check that cannot reach the server leaves the warning; a manifest with no release clears it
+  ok    the check after quitting and reopening recovers the same way
+  ok    on a read-only install the fresh check leads to guidance, not a download
+  ok    automatic checks off: no promise of a daily check; Check for updates fetches the fresh manifest instead
+
 Read-only and package-managed installs: guidance instead of a download
   ok    macOS: run from disk image: found before any download; panel explains; no Download action
   ok    macOS: /Applications not writable: found before any download; panel explains; no Download action
   ok    Linux: Nix: found before any download; panel explains; no Download action
   ok    Linux: package manager: found before any download; panel explains; no Download action
-  ok    package commands: only the Nix variant shows one, and the fixtures flag it as a placeholder
+  ok    package commands: no variant names a command or offers Copy; the guidance is to use the package manager
   ok    Windows never shows the read-only state: it updates through its installer
 
 Page wiring, driven through stand-in DOM objects (no browser)
@@ -95,4 +104,4 @@ Page wiring, driven through stand-in DOM objects (no browser)
 Spec sections
   ok    README records placement, platform guidance, proposals and open questions
 
-All 71 checks passed.
+All 78 checks passed.

@@ -162,9 +162,6 @@ svg{flex:none}
 .pop .hd svg{width:20px;height:20px;margin-top:1px}
 .pop.bad{box-shadow:var(--shadow),inset 0 0 0 1px var(--bad)}
 .caution{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:var(--bad-bg);color:var(--ink)}
-.cmd{display:flex;align-items:center;gap:8px;margin-top:10px;padding:6px 6px 6px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)}
-.cmd code{flex:1;font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12.5px;overflow-x:auto;white-space:nowrap}
-.cmd .btn{height:28px;padding:0 8px}
 
 .prog{height:6px;border-radius:3px;background:var(--skel);overflow:hidden;margin-top:12px}
 .prog i{display:block;height:100%;width:var(--p,0%);background:var(--accent);border-radius:3px}
@@ -400,9 +397,7 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
     "linux-nix": {
       "label": "Linux: Nix", "plat": "linux",
       "title": "Update COINCUBE with Nix",
-      "body": "Nix installed COINCUBE, so Nix needs to update it. Run:",
-      "cmd": "nix profile upgrade coincube",
-      "cmdPlaceholder": true
+      "body": "Nix installed COINCUBE, and COINCUBE can’t change its own files. Update it with Nix to get {offered}."
     },
     "linux-pkg": {
       "label": "Linux: package manager", "plat": "linux",
@@ -539,10 +534,13 @@ function btn(label, o){
   return `<button type="button" class="${o.cls||'btn'}"${o.do?` data-do="${o.do}"`:''}${o.ext?` data-ext="${o.ext}"`:''}${o.primary?' data-primary':''}${o.disabled?' disabled aria-disabled="true"':''}${o.attrs?' '+o.attrs:''}>${o.icon?I(o.icon):''}${label}${o.ext?I('ext'):''}</button>`;
 }
 const notes = btn('Release notes', {cls:'linkbtn', ext:'release-notes'});
-function cmdBox(c, ui, primary){ return `<div class="cmd"><code>${esc(c)}</code>${btn(ui.copied?'Copied':'Copy', {do:'copy', icon:'copy', primary:primary})}</div>`; }
 function progress(cls){ return `<div class="prog${cls?' '+cls:''}" style="--p:${PCT}%" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${PCT}"><i></i></div>`; }
 function installLink(r, primary){ return r.link ? btn(tpl(r.link.label), {cls:r.link.style, ext:'downloads', primary:primary}) : ''; }
 function canRetry(ui){ return ui.vkind==='checksum' && ui.retriesLeft>0; }
+/* After a failure with no retry left, the way out is a fresh manifest, which the daily check fetches.
+   With automatic checks off nothing would ever fetch it, so the person is given the check instead. */
+function recheckByHand(ui){ return !canRetry(ui) && !ui.auto; }
+function recheckBtn(ui, primary){ return ui.origin==='manual' ? btn('Checking…', {disabled:true, primary:primary}) : btn('Check for updates', {do:'check', primary:primary}); }
 function failActs(ui, primary){
   return (canRetry(ui)?btn('Download again', {do:'downloadAgain', primary:primary}):'')
     + btn(ui.copied?'Copied':'Copy details', {do:'copy', icon:'copy'})
@@ -662,24 +660,24 @@ const V = {
     pop:ui=>{const sig=ui.vkind==='signature'; return `<div class="hd">${I('shield','t-bad')}<h4 id="pt">This update failed a security check</h4></div>
       <p>${sig?'The update’s signature doesn’t match COINCUBE’s release key.':'The downloaded file doesn’t match the checksum in COINCUBE’s signed release list, so it may be damaged or altered.'} COINCUBE deleted it and installed nothing. Your Cubes, wallets and keys are not affected.</p>
       <p class="caution">Install COINCUBE only from coincube.io. Don’t open files or links anyone sends you to “fix” this.</p>
-      <div class="acts">${failActs(ui, false)}</div>
-      <p class="ft">${canRetry(ui)?'If it fails again, stop and send the copied details to support.':'COINCUBE will check again tomorrow.'}</p>`;},
+      <div class="acts">${recheckByHand(ui)?recheckBtn(ui, false):''}${failActs(ui, false)}</div>
+      <p class="ft">${canRetry(ui)?'If it fails again, stop and send the copied details to support.':ui.auto?'COINCUBE will check again tomorrow.':'Automatic checks are off, so COINCUBE won’t check again by itself.'}</p>`;},
     status:()=>({t:'bad', i:'shield', tx:`Update ${NEW} failed a security check and was deleted.`}),
-    ctl:()=>'',
+    ctl:ui=> recheckByHand(ui) ? recheckBtn(ui, true) : '',
     det:ui=>{const sig=ui.vkind==='signature'; return `<div class="det bad"><b>Nothing was installed</b><p>${sig?'The update’s signature doesn’t match COINCUBE’s release key.':'The downloaded file doesn’t match the checksum in COINCUBE’s signed release list.'} Your Cubes, wallets and keys are not affected. Install COINCUBE only from coincube.io.</p><div class="acts">${failActs(ui, true)}</div></div>`;},
     navDot:true,
-    notes:()=>[['No bypass','No Install anyway, Continue, Details-then-install, or a setting to skip verification. The file is deleted before this shows.'],['Checksum','“Download again” once (a damaged download is plausible). A second failure removes it.'],['Signature','No retry. The next daily check fetches a fresh manifest. Copy details gives version, platform, which check failed, manifest key ID and UTC time; never file paths or wallet data.']]},
+    notes:()=>[['No bypass','No Install anyway, Continue, Details-then-install, or a setting to skip verification. The file is deleted before this shows.'],['Checksum','“Download again” once (a damaged download is plausible). A second failure removes it.'],['Signature','No retry of this download.'],['Fresh check','When no retry is left, the next daily check fetches a fresh manifest, and the warning stays until it answers. If that manifest offers a release, the state becomes Update available with nothing on disk, and a new download is verified from the start. With automatic checks off, the panel and About offer “Check for updates” instead.'],['Copy details','Gives version, platform, which check failed, manifest key ID and UTC time; never file paths or wallet data.']]},
   readonly:{
     chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${NEW}`},
     quiet:ui=> ui.dismissed ? 'Dismissed with “Not now”. The chip returns when a newer version appears.' : '',
     pop:ui=>{const r=INST[ui.env.install]; return `<div class="hd">${I('pkg','t-acc')}<h4 id="pt">${r.title}</h4></div><p class="m">COINCUBE ${NEW} is available. You have ${CUR}.</p>
-      <p>${tpl(r.body)}</p>${r.cmd?cmdBox(r.cmd, ui, false):''}
+      <p>${tpl(r.body)}</p>
       <div class="acts">${installLink(r, false)}${notes}${btn('Not now', {do:'notNow'})}</div>`;},
     status:ui=>({t:'acc', i:'pkg', tx:`COINCUBE ${NEW} is available. ${INST[ui.env.install].title}.`}),
     ctl:()=>'',
-    det:ui=>{const r=INST[ui.env.install]; return `<div class="det plain"><p class="first">${tpl(r.body)}</p>${r.cmd?cmdBox(r.cmd, ui, true):''}<div class="acts">${installLink(r, true)}${notes}</div></div>`;},
+    det:ui=>{const r=INST[ui.env.install]; return `<div class="det plain"><p class="first">${tpl(r.body)}</p><div class="acts">${installLink(r, true)}${notes}</div></div>`;},
     navDot:true,
-    notes:()=>[['Detected','Before any download: a mounted volume, a write test on the install directory, or a package-manager or Nix store path. Nothing is downloaded.'],['Top bar','Same “Update available” chip; the panel explains instead of offering Download.'],['Not now','Hides the chip until a newer version appears, since the person can’t act inside COINCUBE.'],['Windows','Doesn’t occur: Windows always updates through the signed .msi.'],['Nix command','A placeholder from the design pass, not a confirmed command. See the open questions in README.md. The generic package-manager variant shows no command.']]},
+    notes:()=>[['Detected','Before any download: a mounted volume, a write test on the install directory, or a package-manager or Nix store path. Nothing is downloaded.'],['Top bar','Same “Update available” chip; the panel explains instead of offering Download.'],['Not now','Hides the chip until a newer version appears, since the person can’t act inside COINCUBE.'],['Windows','Doesn’t occur: Windows always updates through the signed .msi.'],['No commands','The panel names no package or Nix command and has no Copy button. Which commands and channels are supported is an open question in README.md.']]},
   rolledback:{
     chip:()=>({cls:'warn', i:'alert', label:'Update didn’t install', aria:`Update to ${NEW} didn’t install`}),
     pop:ui=>`<h4 id="pt">${NEW} didn’t install</h4>
@@ -710,7 +708,7 @@ function applyVariant(ui, v){
   switch(ui.state){
     case 'available': ui.dismissed = v==='dismissed'; ui.open = {L:!ui.dismissed, C:false}; break;
     case 'blocked': ui.env.op = v; break;
-    case 'verifyfail': ui.env.verify = v; ui.vkind = v; ui.copied = false; ui.retriesLeft = 1; break;
+    case 'verifyfail': ui.env.verify = v; ui.vkind = v; ui.copied = false; ui.retriesLeft = 1; ui.origin = null; break;
     case 'readonly': ui.env.install = v; ui.plat = INST[v].plat; ui.copied = false; break;
   }
 }
@@ -778,6 +776,28 @@ function finishCheck(ui){
   }
   return ui;
 }
+/* A check that runs while the security warning is up. The warning stays until a fresh manifest
+   is in. The rejected file is already deleted and never comes back: whatever the fresh manifest
+   offers has to be downloaded and verified from the start. */
+function finishRecheck(ui){
+  const manual = ui.origin==='manual';
+  ui.origin = null;
+  if(ui.env.network==='offline'){
+    ui.note = 'The check could not reach the update server. The warning stays'+(manual?'; Check for updates can be pressed again.':' until the next daily check.');
+    return ui;
+  }
+  ui.lastChecked = F.clock.checkedNow;
+  ui.file = 'none'; ui.retriesLeft = 1; ui.copied = false;
+  if(ui.env.release==='newer' && ui.installed!==NEW){
+    found(ui);
+    ui.open = {L:manual, C:false};
+    ui.note = 'The fresh manifest offers COINCUBE '+NEW+'. The rejected file stays deleted; a new download is verified from the start.';
+  } else {
+    ui.state = ui.auto ? 'idle' : 'autooff';
+    ui.note = 'The fresh manifest offers nothing newer. The warning is cleared.';
+  }
+  return ui;
+}
 
 function dispatch(ui, a){
   ui.rejected = false; ui.note = '';
@@ -823,16 +843,28 @@ function dispatch(ui, a){
     case 'toggleAuto':
       ui.auto = !!a.on;
       if(!ui.auto && (s==='idle' || s==='background')){ ui.state = 'autooff'; ui.origin = null; }
+      if(!ui.auto && s==='verifyfail' && ui.origin==='background') ui.origin = null;
       if(ui.auto && s==='autooff') ui.state = 'idle';
       ui.note = 'Automatic checks are '+(ui.auto?'on':'off')+'.';
       return ui;
 
     case 'check':
+      if(s==='verifyfail'){
+        if(!recheckByHand(ui)) return reject(ui, canRetry(ui) ? 'Check for updates is not offered while Download again is.' : 'Check for updates is not offered here: the next daily check fetches a fresh manifest.');
+        if(ui.origin) return reject(ui, 'A check is already running.');
+        ui.origin = 'manual'; ui.note = 'Manual check started: fetching a fresh manifest. The warning stays until it answers.';
+        return ui;
+      }
       if(['idle','autooff','updated','offline'].indexOf(s)<0) return reject(ui, 'Check for updates is not offered in this state.');
       ui.state = 'manual'; ui.origin = 'manual'; ui.toast = false; ui.note = 'Manual check started.';
       return ui;
     case 'backgroundCheck':
       if(!ui.auto) return reject(ui, 'Automatic checks are off, so no background check runs.');
+      if(s==='verifyfail'){
+        if(ui.origin) return reject(ui, 'A check is already running.');
+        ui.origin = 'background'; ui.note = 'Daily check started: fetching a fresh manifest. The warning stays until it answers.';
+        return ui;
+      }
       if(['idle','updated','offline'].indexOf(s)<0) return reject(ui, 'A background check only starts when nothing is pending.');
       ui.state = 'background'; ui.origin = 'background'; ui.toast = false; ui.note = 'Background check started. The top bar shows nothing.';
       return ui;
@@ -851,7 +883,7 @@ function dispatch(ui, a){
       return ui;
     case 'downloadAgain':
       if(s!=='verifyfail' || !canRetry(ui)) return reject(ui, 'Download again is not offered: only one retry, and only after a checksum failure.');
-      ui.retriesLeft -= 1; ui.state = 'downloading'; ui.file = 'partial'; ui.copied = false; ui.note = 'Downloading again. This is the only retry.';
+      ui.retriesLeft -= 1; ui.origin = null; ui.state = 'downloading'; ui.file = 'partial'; ui.copied = false; ui.note = 'Downloading again. This is the only retry.';
       return ui;
 
     case 'restart':
@@ -896,6 +928,7 @@ function dispatch(ui, a){
       else if(s==='ready' || s==='blocked'){ ui.state = 'ready'; ui.note = 'Quit and reopened. Nothing was installed; the staged update still waits for Restart to update.'; }
       else if(s==='available'){ ui.dismissed = false; ui.note = 'Quit and reopened. The chip is back.'; }
       else if(s==='updated'){ ui.state = 'idle'; ui.toast = false; ui.note = 'Quit and reopened. The Updated toast shows once only.'; }
+      else if(s==='verifyfail'){ ui.origin = null; ui.note = 'Quit and reopened. The warning stays and nothing is on disk; the check after startup fetches a fresh manifest.'; }
       else if(s==='manual' || s==='background'){ ui.state = ui.auto?'idle':'autooff'; ui.origin = null; ui.note = 'Quit and reopened. The check was dropped.'; }
       else ui.note = 'Quit and reopened. Nothing changed.';
       return ui;
@@ -903,6 +936,7 @@ function dispatch(ui, a){
     /* The next thing the simulated world does, given the simulation settings. */
     case 'advance':
       if(s==='manual' || s==='background') return finishCheck(ui);
+      if(s==='verifyfail' && ui.origin) return finishRecheck(ui);
       if(s==='downloading'){
         if(env.network==='offline'){ ui.state = 'paused'; ui.note = 'The connection dropped. The partial file is kept.'; announce(ui, 'polite', 'Download stopped'); }
         else { ui.state = 'verifying'; ui.file = 'downloaded'; ui.note = 'Download finished. Verifying.'; }
@@ -1133,7 +1167,8 @@ function mount(M){
     clearTimeout(timer);
     M.dispatch(ui, a);
     /* A manual check answers by itself after a moment; every other step waits for "Next event". */
-    if(ui.state==='manual') timer = setTimeout(() => { if(ui.state==='manual'){ M.dispatch(ui, {type:'advance'}); render(); } }, 1600);
+    const byHand = () => ui.state==='manual' || (ui.state==='verifyfail' && ui.origin==='manual');
+    if(byHand()) timer = setTimeout(() => { if(byHand()){ M.dispatch(ui, {type:'advance'}); render(); } }, 1600);
     render();
   }
 

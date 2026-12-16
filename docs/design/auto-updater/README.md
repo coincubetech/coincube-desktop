@@ -139,11 +139,11 @@ first state id with what the mock renders.
 | `updated` | Updated | — | COINCUBE updated to 1.1.0 | Updated to 1.1.0 today at 10:16. COINCUBE is up to date. | Check for updates | `manual`: checks again. The toast closes. |
 | `offline` | Offline: check failed | — | — | Couldn’t reach the update server. Last checked 9 December 2026. | Try again | `manual`: checks again. |
 | `paused` | Offline: download stopped | Update paused | Download stopped | Download stopped at 42%. Waiting for a connection. | Resume download | `downloading`: carries on from the part already downloaded. It also resumes by itself when the connection returns. “Cancel download” gives `available`. |
-| `verifyfail.signature` | Security check failed | Update blocked | This update failed a security check | Update 1.1.0 failed a security check and was deleted. | None | `verifyfail`: there is no retry and nothing to install. The next daily check fetches a fresh manifest. |
-| `verifyfail.checksum` | Security check failed | Update blocked | This update failed a security check | Update 1.1.0 failed a security check and was deleted. | Download again | `downloading`: one new download, verified the same way. A second failure returns to `verifyfail` without the button. |
+| `verifyfail.signature` | Security check failed | Update blocked | This update failed a security check | Update 1.1.0 failed a security check and was deleted. | None | `verifyfail`: there is no retry and nothing to install. The next daily check fetches a fresh manifest: `available` if it offers a release, which must be downloaded and verified from the start; `idle` if it offers none. |
+| `verifyfail.checksum` | Security check failed | Update blocked | This update failed a security check | Update 1.1.0 failed a security check and was deleted. | Download again | `downloading`: one new download, verified the same way. A second failure returns to `verifyfail` without the button; from there the next daily check fetches a fresh manifest, as after a signature failure. |
 | `readonly.mac-dmg` | Can’t update in place | Update available | Move COINCUBE to Applications to update | COINCUBE 1.1.0 is available. Move COINCUBE to Applications to update. | Get 1.1.0 from coincube.io (opens browser) | `readonly`: the system browser opens the coincube.io downloads page. COINCUBE downloads nothing itself. |
 | `readonly.mac-perm` | Can’t update in place | Update available | COINCUBE can’t replace itself on this Mac | COINCUBE 1.1.0 is available. COINCUBE can’t replace itself on this Mac. | Get 1.1.0 from coincube.io (opens browser) | `readonly`: the system browser opens the coincube.io downloads page. COINCUBE downloads nothing itself. |
-| `readonly.linux-nix` | Can’t update in place | Update available | Update COINCUBE with Nix | COINCUBE 1.1.0 is available. Update COINCUBE with Nix. | Copy | `readonly`: copies the command to the clipboard. COINCUBE downloads nothing itself. |
+| `readonly.linux-nix` | Can’t update in place | Update available | Update COINCUBE with Nix | COINCUBE 1.1.0 is available. Update COINCUBE with Nix. | None | `readonly`: there is nothing to do inside COINCUBE. The person updates it with Nix; the panel names no command. |
 | `readonly.linux-pkg` | Can’t update in place | Update available | Update COINCUBE with your package manager | COINCUBE 1.1.0 is available. Update COINCUBE with your package manager. | coincube.io downloads (opens browser) | `readonly`: the system browser opens the coincube.io downloads page. COINCUBE downloads nothing itself. |
 | `rolledback` | Install didn’t complete | Update didn’t install | 1.1.0 didn’t install | 1.1.0 didn’t install. You’re still on 1.0.0. | Try again | `ready`: the staged file is verified again first, then waits for Restart to update. |
 <!-- state-matrix:end -->
@@ -453,15 +453,15 @@ Panel:
 
 > COINCUBE 1.1.0 is available. You have 1.0.0.
 >
-> Nix installed COINCUBE, so Nix needs to update it. Run:
+> Nix installed COINCUBE, and COINCUBE can’t change its own files. Update it with Nix to get 1.1.0.
 
-Panel actions: Copy · Release notes (opens browser) · Not now
+Panel actions: Release notes (opens browser) · Not now
 
 About, under the status line:
 
-> Nix installed COINCUBE, so Nix needs to update it. Run:
+> Nix installed COINCUBE, and COINCUBE can’t change its own files. Update it with Nix to get 1.1.0.
 
-About actions: Copy · Release notes (opens browser)
+About actions: Release notes (opens browser)
 
 #### `readonly.linux-pkg`
 
@@ -542,8 +542,25 @@ Restart is refused while any of these is running:
   that leads to an install, and no setting that skips verification.
 - A checksum failure allows **Download again** once, because a damaged
   download is plausible. A second failure removes the button.
-- A signature failure allows no retry. The next daily check fetches a fresh
-  manifest.
+- A signature failure allows no retry.
+- When no retry is left (a signature failure, or a second checksum failure),
+  the panel says "COINCUBE will check again tomorrow." The next background
+  check, daily or the one after startup, fetches a fresh manifest. The
+  warning stays in the chip and in About while that check runs, and stays if
+  the check cannot reach the server.
+- If the fresh manifest offers a release, the state becomes `available` (or
+  `readonly` on an install that cannot replace itself) with nothing on disk.
+  The rejected file is never brought back. A new download goes through the
+  same signature and checksum verification, and a download that fails again
+  returns to `verifyfail`. A checksum failure on that new download gets its
+  one **Download again**. If the fresh manifest offers nothing newer, the
+  warning clears to `idle`.
+- With automatic checks off there is no daily check, so the panel says
+  "Automatic checks are off, so COINCUBE won’t check again by itself." and
+  the panel and About offer **Check for updates** once no retry is left. It
+  runs in place: the button reads "Checking…", the warning stays, and the
+  result follows the same rules. While **Download again** is offered, it is
+  the only action.
 - The warning says to install COINCUBE only from coincube.io and not to open
   files or links sent to "fix" it. It is announced assertively.
 - **Copy details** gives the version, platform, which check failed, the
@@ -587,13 +604,11 @@ guidance instead of a download.
 | Linux, installed by the system's package manager | `readonly.linux-pkg` | Update it with the package manager, or get the signed tarball from coincube.io. |
 | Windows | none | Does not occur. Windows always updates through the signed installer. |
 
-Package commands. The generic package-manager variant names no command. The
-Nix variant shows `nix profile upgrade coincube` with a Copy button, as the
-approved design pass drew it. That string is a placeholder: nobody has
-confirmed which Nix command or channel COINCUBE supports. It is flagged
-`cmdPlaceholder` in the mock's fixtures and must not ship until the open
-question below is answered. If no command is confirmed, the Nix variant
-should drop the command box and read like the package-manager variant.
+Package commands. Neither Linux variant names a command, and neither has a
+command box or a Copy button. The panel says which tool installed COINCUBE
+and that the person updates it there. Nobody has confirmed which Nix command
+or channel, or which other Linux packages, COINCUBE supports, so the design
+does not guess; see the open question below.
 
 Windows installer prompt. On Windows the install is handed to the signed
 installer, and Windows asks once for permission to run it. The copy says so
@@ -646,7 +661,8 @@ settled values.
 | "Not now" | Chip hidden until the next launch or 24 hours, whichever comes first |
 | "Not now" on a read-only install | Chip hidden until a newer version appears |
 | Checksum failure | One "Download again" |
-| Signature failure | No retry; a fresh manifest at the next daily check |
+| Signature failure | No retry |
+| No retry left | A fresh manifest at the next background check; with automatic checks off, "Check for updates" instead |
 | Updated toast | 10 seconds, first launch only |
 | Chip collapses to an icon | Below 960px of window width |
 
@@ -672,8 +688,9 @@ For Robert, in the PR review.
    critical so the chip cannot be dismissed? This design has no such flag.
 6. **Skip this version.** Left out on purpose; only "Not now". Add it?
 7. **Package-manager commands.** Which Nix command or channel, and which
-   other Linux packages, are supported? Until this is answered the Nix command
-   in the mock is a placeholder.
+   other Linux packages, are supported? Until this is answered the design
+   names no command. Should a confirmed command be shown with a Copy button,
+   as the design pass drew for Nix?
 8. **Long-failing background checks.** A failed background check is silent.
    Should About or the chip say something after, say, 14 days without a
    successful check?
@@ -699,8 +716,9 @@ fixtures in a Node VM, and checks that:
   surface, with the chip in the same slot in both contexts;
 - simulated manual and background checks, "Not now", download and cancel,
   offline retry, verification, staging, restart, restart refusal (including
-  the check at action time), both verification failures and every read-only
-  variant behave as written above;
+  the check at action time), both verification failures, the fresh check
+  that follows them and every read-only variant behave as written above;
+- no fixture, board or line of this file names a package command;
 - the page's click, key and control handlers reach that model and repaint
   every board, using stand-in DOM objects.
 
@@ -728,6 +746,8 @@ node docs/design/auto-updater/verify.js --update-output
   read-only install. "Next event" plays the next thing that would happen by
   itself (a check answers, a download finishes, verification completes, the
   app reopens). "Background check" and "Quit and reopen" do what they say.
+  After a failed security check, "Background check" then "Next event" plays
+  the next daily check and its fresh manifest.
   The strip shows the last event in words.
 
 ### Differences from the design pass page
@@ -738,5 +758,11 @@ node docs/design/auto-updater/verify.js --update-output
   buttons drive a small state model instead of jumping between pictures.
 - "Not now" also hides the chip in the read-only state, as the design pass's
   notes say it should.
+- The Nix variant has no command box and no Copy button. The design pass
+  drew a command there and called it a placeholder; the issue asks for no
+  speculative package commands, so the variant gives guidance only.
+- After a failed security check with automatic checks off, the footer says
+  so instead of "COINCUBE will check again tomorrow.", and "Check for
+  updates" is offered. The design pass did not draw that combination.
 - The decisions and open questions live in this file instead of at the foot
   of the page.

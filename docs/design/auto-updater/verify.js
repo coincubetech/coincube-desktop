@@ -9,8 +9,8 @@
  * model and static fixtures in a Node VM, and checks that
  *   1. the state ids, copy, primary actions and results in the spec match the mock;
  *   2. the mock exposes the state selector, both chrome contexts and About;
- *   3. simulated checks, cancel, staging, restart refusal and the failure and
- *      fallback cases behave as the spec says.
+ *   3. simulated checks, cancel, staging, restart refusal and the failure,
+ *      recovery and fallback cases behave as the spec says.
  * It also compares its own output with verify-output.txt, so the committed
  * transcript cannot go stale. After an intended change, refresh it with
  *   node docs/design/auto-updater/verify.js --update-output
@@ -397,7 +397,7 @@ function noBypass(ui, allowed){
     if (a.label !== 'Download again') assert.ok(!BYPASS.test(a.label), 'bypass wording: ' + a.label);
   });
   ['restart', 'download', 'resume', 'tryAgain', 'cancel', 'later'].forEach(t => {
-    const u = at(M.fixtureId(ui)); u.retriesLeft = ui.retriesLeft; go(u, t);
+    const u = at(M.fixtureId(ui)); u.retriesLeft = ui.retriesLeft; u.auto = ui.auto; go(u, t);
     same(u.state, 'verifyfail', t + ' must not leave the failure state'); same(u.file, 'none', t + ' must not bring the file back');
   });
 }
@@ -427,6 +427,98 @@ check('a retry that verifies is staged like any other download', () => {
   same(ui.state, 'ready', 'state'); same(ui.file, 'staged', 'file');
 });
 
+section('Verification failure: recovery through a fresh manifest only');
+const PROMISE = 'COINCUBE will check again tomorrow.';
+function exhaustedChecksum(){
+  const ui = at('verifyfail.checksum');
+  go(ui, 'downloadAgain'); go(ui, 'advance'); go(ui, 'advance');
+  same(M.fixtureId(ui), 'verifyfail.checksum', 'fixture'); same(ui.retriesLeft, 0, 'retry used');
+  return ui;
+}
+function staysRejected(ui){
+  same(ui.file, 'none', 'nothing on disk');
+  ['restart', 'tryAgain', 'resume'].forEach(t => {
+    const before = ui.state;
+    go(ui, t);
+    same(ui.rejected, true, t + ' refused'); same(ui.state, before, t + ' changes nothing'); same(ui.file, 'none', t + ' must not bring the file back');
+  });
+}
+[['signature failure', () => at('verifyfail.signature')], ['checksum failure with the retry used', exhaustedChecksum]].forEach(([name, start]) => {
+  check(`${name}: the promised daily check runs, and a fresh manifest offers the release again with nothing on disk`, () => {
+    const ui = start(), kind = ui.vkind;
+    assert.ok(d(ui).panelText.includes(PROMISE), 'panel promises the check');
+    go(ui, 'backgroundCheck');
+    same(ui.rejected, false, 'background check accepted'); same(ui.state, 'verifyfail', 'warning stays while the check runs'); same(d(ui).chip.label, 'Update blocked', 'chip');
+    staysRejected(ui);
+    go(ui, 'backgroundCheck'); same(ui.rejected, true, 'one check at a time');
+    go(ui, 'advance');
+    same(M.fixtureId(ui), 'available.shown', 'fresh manifest offers the release'); same(ui.announce.text, 'Update available', 'announcement');
+    assert.ok(!M.html.launcher(ui).includes('data-pop='), 'a background result opens no panel');
+    assert.ok(!d(ui).status.includes('failed a security check'), 'warning cleared');
+    staysRejected(ui);
+    go(ui, 'download'); go(ui, 'advance');
+    same(ui.state, 'verifying', 'the new download is verified from the start');
+    go(ui, 'advance');
+    same(M.fixtureId(ui), 'verifyfail.' + kind, 'a download that still fails is rejected again'); same(ui.file, 'none', 'and deleted again'); same(d(ui).version, CUR, 'nothing installed');
+  });
+});
+check('after a fresh manifest, only a new download that passes verification is staged', () => {
+  const ui = exhaustedChecksum();
+  go(ui, 'backgroundCheck'); go(ui, 'advance');
+  same(ui.state, 'available', 'state'); staysRejected(ui);
+  env(ui, 'verify', 'pass');
+  go(ui, 'download'); go(ui, 'advance'); go(ui, 'advance');
+  same(ui.state, 'ready', 'state'); same(ui.file, 'staged', 'file'); same(d(ui).version, CUR, 'still waits for Restart to update');
+});
+check('a fresh check that cannot reach the server leaves the warning; a manifest with no release clears it', () => {
+  const ui = at('verifyfail.signature', { network: 'offline' });
+  const n = ui.announce.n;
+  go(ui, 'backgroundCheck'); go(ui, 'advance');
+  same(M.fixtureId(ui), 'verifyfail.signature', 'warning stays'); same(ui.announce.n, n, 'silent'); same(ui.rejected, false, 'not an error');
+  go(ui, 'advance'); same(ui.rejected, true, 'nothing else is in progress');
+  env(ui, 'network', 'online'); env(ui, 'release', 'none');
+  go(ui, 'backgroundCheck'); go(ui, 'advance');
+  same(ui.state, 'idle', 'state'); same(d(ui).chip, null, 'chip'); same(ui.file, 'none', 'file');
+});
+check('the check after quitting and reopening recovers the same way', () => {
+  const ui = at('verifyfail.signature');
+  go(ui, 'backgroundCheck'); go(ui, 'relaunch');
+  same(ui.state, 'verifyfail', 'warning survives a relaunch'); same(ui.file, 'none', 'file');
+  go(ui, 'advance'); same(ui.rejected, true, 'the interrupted check was dropped');
+  go(ui, 'backgroundCheck'); go(ui, 'advance');
+  same(ui.state, 'available', 'startup check');
+});
+check('on a read-only install the fresh check leads to guidance, not a download', () => {
+  const ui = at('verifyfail.signature', { install: 'linux-pkg' });
+  go(ui, 'backgroundCheck'); go(ui, 'advance');
+  same(M.fixtureId(ui), 'readonly.linux-pkg', 'fixture'); same(ui.file, 'none', 'file');
+});
+check('automatic checks off: no promise of a daily check; Check for updates fetches the fresh manifest instead', () => {
+  const ui = at('verifyfail.signature');
+  same(d(ui).primary, null, 'no manual check while the daily check is promised');
+  go(ui, 'check'); same(ui.rejected, true, 'manual check not offered with automatic checks on');
+  go(ui, 'toggleAuto', { on: false });
+  let v = d(ui);
+  assert.ok(!v.panelText.includes(PROMISE), 'promise withdrawn');
+  assert.ok(v.panelText.includes('Automatic checks are off, so COINCUBE won’t check again by itself.'), 'panel says why');
+  same(v.primary.label, 'Check for updates', 'About action'); assert.ok(labels(v.panelActions).includes('Check for updates'), 'panel action');
+  noBypass(ui, ['Check for updates', 'Copy details', 'What this means']);
+  go(ui, 'backgroundCheck'); same(ui.rejected, true, 'no background check');
+  go(ui, 'check');
+  same(ui.rejected, false, 'manual check accepted'); same(ui.state, 'verifyfail', 'warning stays while checking');
+  v = d(ui); same(v.primary.label, 'Checking…', 'button'); same(v.primary.disabled, true, 'button disabled');
+  staysRejected(ui);
+  go(ui, 'advance');
+  same(M.fixtureId(ui), 'available.shown', 'fixture'); same(ui.file, 'none', 'file');
+  assert.ok(M.html.launcher(ui).includes('data-pop="L"'), 'a manual result opens the panel');
+  const u2 = at('verifyfail.checksum'); go(u2, 'toggleAuto', { on: false });
+  same(d(u2).primary.label, 'Download again', 'Download again comes first'); go(u2, 'check'); same(u2.rejected, true, 'no check while a retry is offered');
+  const u3 = exhaustedChecksum(); go(u3, 'toggleAuto', { on: false });
+  same(d(u3).primary.label, 'Check for updates', 'after the retry is used');
+  go(u3, 'check'); env(u3, 'network', 'offline'); go(u3, 'advance');
+  same(u3.state, 'verifyfail', 'an unreachable server leaves the warning'); same(d(u3).primary.label, 'Check for updates', 'it can be pressed again');
+});
+
 section('Read-only and package-managed installs: guidance instead of a download');
 Object.keys(fixtures.installs).filter(k => k !== 'writable').forEach(k => {
   const r = fixtures.installs[k];
@@ -442,16 +534,21 @@ Object.keys(fixtures.installs).filter(k => k !== 'writable').forEach(k => {
     go(ui, 'relaunch'); same(d(ui).chip, null, 'hidden until a newer version, not just the next launch');
   });
 });
-check('package commands: only the Nix variant shows one, and the fixtures flag it as a placeholder', () => {
+check('package commands: no variant names a command or offers Copy; the guidance is to use the package manager', () => {
   Object.keys(fixtures.installs).forEach(k => {
     const r = fixtures.installs[k];
+    assert.ok(!('cmd' in r) && !('cmdPlaceholder' in r), k + ' fixture declares a command');
     if (k === 'writable') return;
-    const shown = /<code>/.test(M.html.launcher(at('readonly.' + k)) + M.html.about(at('readonly.' + k)));
-    same(shown, !!r.cmd, k + ' command box');
-    if (r.cmd) same(r.cmdPlaceholder, true, k + ' command must be flagged as unconfirmed');
+    const ui = at('readonly.' + k), v = d(ui);
+    assert.ok(!/<code\b|class="cmd"/.test(M.html.launcher(ui) + M.html.cube(ui) + M.html.about(ui)), k + ' draws a command box');
+    v.panelActions.concat(v.aboutActions).forEach(a => assert.ok(a.do !== 'copy' && !/^cop/i.test(a.label), k + ' offers ' + a.label));
   });
-  same(!!fixtures.installs['linux-pkg'].cmd, false, 'generic package manager has no command');
-  assert.ok(/placeholder/i.test(block('platform-guidance')), 'README says the Nix command is a placeholder');
+  const COMMAND = /\bnix[ -](profile|env|upgrade|flake|run|shell)\b|nixos-rebuild|\b(apt|apt-get|dnf|yum|pacman|zypper|flatpak|snap|brew) (install|upgrade|update|refresh|-S)/i;
+  [['mock.html', html], ['README.md', readme]].forEach(([name, src]) => { const m = COMMAND.exec(src); assert.ok(!m, name + ' names a package command: ' + (m && m[0])); });
+  const nix = d(at('readonly.linux-nix'));
+  same(nix.primary, null, 'the Nix variant has nothing to copy or run');
+  [nix.panelText, nix.aboutText].forEach(t => assert.ok(t.includes(`Update it with Nix to get ${NEW}.`), 'Nix guidance'));
+  assert.ok(!/placeholder/i.test(block('platform-guidance')), 'README platform guidance still describes a placeholder command');
 });
 check('Windows never shows the read-only state: it updates through its installer', () => {
   const ui = at('readonly.mac-dmg');
@@ -518,6 +615,12 @@ check('clicks, the selector, the toggle and Esc reach the model and repaint', ()
   p.click({ do: 'download' }); p.click({ do: 'advance' });
   p.change({ dataset: { env: 'verify' }, value: 'signature' }); p.click({ do: 'advance' });
   same(p.el('stName').textContent, 'Security check failed', 'failed verification'); same(p.el('alert').textContent, 'This update failed a security check', 'assertive announcement');
+  p.click({ do: 'backgroundCheck' });
+  same(p.el('stName').textContent, 'Security check failed', 'warning stays during the daily check'); assert.ok(p.el('sim').innerHTML.includes('fetching a fresh manifest'), 'daily check reported');
+  p.click({ do: 'advance' });
+  same(p.el('stName').textContent, 'Update available', 'fresh manifest'); same(p.el('live').textContent, 'Update available', 'polite announcement after the fresh check');
+  p.click({ do: 'download' }); p.click({ do: 'advance' }); p.click({ do: 'advance' });
+  same(p.el('stName').textContent, 'Security check failed', 'a download that still fails is rejected again');
   p.click({ ext: 'verification-help' }, 'What this means');
   assert.ok(p.el('sim').innerHTML.includes('opens in the system browser'), 'external link only reports');
   p.change({ id: 'pickSel', value: 'idle' });
