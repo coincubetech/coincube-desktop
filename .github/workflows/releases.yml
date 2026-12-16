@@ -145,8 +145,8 @@ jobs:
         if: matrix.platform != 'linux'
         uses: actions/cache@v5
         with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
           path: |
             target
             coincube-spark-bridge/target
@@ -327,6 +327,7 @@ jobs:
           # its signature in extended attributes that copying and archiving
           # can drop (Apple TN2206). Sealed by the signature, so it too has to
           # be in place before signing.
+          [ -n "$BREEZ_API_KEY" ] || { echo "::error::BREEZ_API_KEY is empty: is the secret set?"; exit 1; }
           printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key
           chmod 644 COINCUBE.app/Contents/Resources/breez-api-key
 
@@ -612,8 +613,8 @@ jobs:
       - name: Cache Cargo
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
           path: |
             target
             coincube-spark-bridge/target

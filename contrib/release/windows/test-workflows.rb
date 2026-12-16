@@ -307,25 +307,34 @@ check.call(REXML::XPath.first(wix, "//wix:Feature/wix:ComponentRef[@Id='#{key_co
   steps = YAML.load_file(File.join(root, '.github/workflows', "#{workflow}.yml")).fetch('jobs').fetch(job_name).fetch('steps')
   mac = ->(name) { steps.find { |s| s['name'] == name } or abort("#{workflow}: #{job_name} lacks #{name}") }
   mac_names = steps.map { |s| s['name'] }
+  # Whole lines, so a commented-out or `|| true` check does not pass.
+  has_line = ->(run, line) { run.to_s.lines.map(&:strip).include?(line) }
   linux_build = mac.call('Build Linux binaries')
   check.call(linux_build.fetch('env', {})['BREEZ_API_KEY'] == '', prefix + 'Linux binaries must build without BREEZ_API_KEY')
   if workflow == 'nightly'
     # The release leg writes and checks the key in contrib/release/linux/package.sh.
-    linux_package = mac.call('Package Linux archive')['run']
+    package_step = mac.call('Package Linux archive')
+    linux_package = package_step['run']
     write = %q(printf '%s\n' "$BREEZ_API_KEY" > "$stage/breez-api-key")
     check_line = 'python3 contrib/check_release_key_file.py "$stage.tar.gz" "$stage"'
-    at = [write, 'tar czf', check_line].map { |text| linux_package.index(text) }
-    check.call(at.none?(&:nil?) && at == at.sort && !linux_package.include?('${{ secrets'),
-      prefix + 'Linux key file written into the tarball and checked')
+    lines = linux_package.lines.map(&:strip)
+    at = [write, 'tar czf "$stage.tar.gz" "$stage"', check_line].map { |line| lines.index(line) }
+    check.call(package_step['if'] == "matrix.platform == 'linux'" && at.none?(&:nil?) && at == at.sort &&
+      !linux_package.include?('${{ secrets'), prefix + 'Linux key file written into the tarball and checked')
+    upload = mac.call('Upload Linux artifact')
+    check.call(upload['if'] == "matrix.platform == 'linux'" && upload.fetch('with')['path'] == '${{ env.STAGE }}.tar.gz',
+      prefix + 'the checked tarball is the one uploaded')
+    signed_tests = mac.call('Run signed device_secret tests')
+    check.call(signed_tests.fetch('env', {})['BREEZ_API_KEY'] == '', prefix + 'signed device_secret tests must build without BREEZ_API_KEY')
   end
   mac_build = mac.call('Build Coincube (macOS ${{ matrix.arch }})')
   check.call(mac_build.fetch('env', {}).key?('BREEZ_API_KEY') && mac_build['env']['BREEZ_API_KEY'] == '', prefix + 'macOS binaries must build without BREEZ_API_KEY')
   assemble = mac.call('Assemble .app bundle')['run']
-  check.call(assemble.include?(%q(printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key)) && !assemble.include?('${{ env.BREEZ') && !assemble.include?('${{ secrets'),
+  check.call(has_line.call(assemble, %q(printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key)) && !assemble.include?('${{ env.BREEZ') && !assemble.include?('${{ secrets'),
     prefix + 'macOS key file in Contents/Resources, from the shell variable')
   key_step = mac.call('Verify Breez key file is bundled (macOS)')
   check.call(key_step['if'] == "matrix.platform == 'macos'", prefix + 'macOS key check runs on the macOS legs')
-  check.call(key_step['run'].include?('check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key'), prefix + 'macOS key file check')
+  check.call(has_line.call(key_step['run'], 'python3 contrib/check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key'), prefix + 'macOS key file check')
   positions = ['Assemble .app bundle', 'Sign macOS app', 'Verify Breez key file is bundled (macOS)', 'Notarize and staple app'].map { |n| mac_names.index(n) }
   check.call(positions.none?(&:nil?) && positions == positions.sort, prefix + 'macOS key file placed before signing, checked before notarization')
 end

@@ -143,8 +143,8 @@ jobs:
       - name: Cache Cargo
         uses: actions/cache@v5
         with:
-          key: cargo-nightly-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-nightly-${{ runner.os }}-${{ matrix.target }}-
+          key: cargo-nightly-v2-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-nightly-v2-${{ runner.os }}-${{ matrix.target }}-
           path: |
             target
             coincube-spark-bridge/target
@@ -192,6 +192,7 @@ jobs:
           cp target/${{ matrix.target }}/minimal/coincube-mcp "$stage/"
           cp coincube-spark-bridge/target/${{ matrix.target }}/minimal/coincube-spark-bridge "$stage/"
           cp LICENCE README.md "$stage/"
+          [ -n "$BREEZ_API_KEY" ] || { echo "::error::BREEZ_API_KEY is empty: is the secret set?"; exit 1; }
           printf '%s\n' "$BREEZ_API_KEY" > "$stage/breez-api-key"
           chmod 644 "$stage/breez-api-key"
           tar czf "$stage.tar.gz" "$stage"
@@ -327,6 +328,7 @@ jobs:
           # its signature in extended attributes that copying and archiving
           # can drop (Apple TN2206). Sealed by the signature, so it too has to
           # be in place before signing.
+          [ -n "$BREEZ_API_KEY" ] || { echo "::error::BREEZ_API_KEY is empty: is the secret set?"; exit 1; }
           printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key
           chmod 644 COINCUBE.app/Contents/Resources/breez-api-key
 
@@ -534,6 +536,9 @@ jobs:
         env:
           P12_FILE: cert.p12
           P12_PASSWORD_FILE: cert.pass
+          # These tests need no Spark; the debug build falls back to the
+          # placeholder, so the test binary carries no key either.
+          BREEZ_API_KEY: ""
         run: contrib/release/macos/run-signed-device-secret-tests.sh
 
       # A bundle without the key file ships a Spark wallet that reports "not
@@ -629,8 +634,8 @@ jobs:
       - name: Cache Cargo
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
           path: |
             target
             coincube-spark-bridge/target
