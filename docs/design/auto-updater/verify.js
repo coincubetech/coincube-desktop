@@ -187,13 +187,36 @@ check('chip labels and tones match the design', () => {
   const want = { available: ['Update available', 'plain'], downloading: ['Updating 42%', 'plain'], verifying: ['Verifying update', 'plain'], ready: ['Restart to update', 'ready'], blocked: ['Restart to update', 'ready'], paused: ['Update paused', 'warn'], verifyfail: ['Update blocked', 'bad'], readonly: ['Update available', 'plain'], rolledback: ['Update didn’t install', 'warn'] };
   Object.entries(want).forEach(([s, [label, tone]]) => { const c = d(at(s)).chip; same(c.label, label, s); same(c.tone, tone, s + ' tone'); });
 });
-check('About: Software update and the automatic-check toggle sit above Build provenance', () => {
+check('About: Software update and the automatic-check toggle sit above Build provenance, keeping Download Stats', () => {
   const A = M.html.about(at('idle'));
-  const o = ['COINCUBE Desktop version', 'data-row="software-update"', 'data-row="auto-check"', 'data-row="build-provenance"', 'Component versions'].map(m => A.indexOf(m));
+  const o = ['COINCUBE Desktop version', 'data-row="software-update"', 'data-row="auto-check"', 'data-row="build-provenance"', 'data-row="component-versions"', 'data-row="download-stats"', 'data-row="open-source-licenses"'].map(m => A.indexOf(m));
   assert.ok(o.every((x, i) => x >= 0 && (i === 0 || x > o[i - 1])), 'row order');
   assert.ok(/IP address and the version it runs/.test(M.text(A)), 'toggle says what the server sees');
   assert.ok(/id="autochk"[^>]* checked/.test(A), 'toggle on');
   assert.ok(!/id="autochk"[^>]* checked/.test(M.html.about(at('autooff'))), 'toggle off in autooff');
+  assert.ok(M.text(A).includes('Download Stats') && M.text(A).includes('View Download Stats'), 'Download Stats row preserved');
+});
+check('About: Component versions toggles and shows lockstep daemon, Spark bridge and coincube-mcp numbers after update', () => {
+  const ui = at('idle');
+  let A = M.html.about(ui);
+  assert.ok(/data-do="toggleComponents"[^>]*aria-expanded="false"/.test(A), 'collapsed by default');
+  assert.ok(!A.includes('data-component="coincubed"'), 'component rows hidden when collapsed');
+  go(ui, 'toggleComponents');
+  A = M.html.about(ui);
+  assert.ok(/data-do="toggleComponents"[^>]*aria-expanded="true"/.test(A), 'expanded after toggle');
+  ['coincubed', 'coincube-spark-bridge', 'coincube-mcp'].forEach(c => {
+    assert.ok(new RegExp(`data-component="${c}"[\\s\\S]*?<span class="ctl val">${CUR.replace(/\./g, '\\.')}</span>`).test(A), `${c} shows ${CUR}`);
+  });
+  go(ui, 'toggleComponents');
+  assert.ok(/data-do="toggleComponents"[^>]*aria-expanded="false"/.test(M.html.about(ui)), 'collapsed again');
+
+  const u2 = at('ready');
+  go(u2, 'restart'); go(u2, 'advance');
+  const A2 = M.html.about(u2);
+  assert.ok(/data-do="toggleComponents"[^>]*aria-expanded="true"/.test(A2), 'expanded after update');
+  ['coincubed', 'coincube-spark-bridge', 'coincube-mcp'].forEach(c => {
+    assert.ok(new RegExp(`data-component="${c}"[\\s\\S]*?<span class="ctl val">${NEW.replace(/\./g, '\\.')}</span>`).test(A2), `${c} shows ${NEW} after restart`);
+  });
 });
 check('narrow window: chip keeps icon, tooltip and accessible name, drops its words, keeps the progress line', () => {
   M.fixtureIds().filter(id => CHIP_STATES.includes(id.split('.')[0]) && id !== 'available.dismissed').forEach(id => {
@@ -547,6 +570,41 @@ check('a retry that verifies is staged like any other download', () => {
   go(ui, 'downloadAgain'); env(ui, 'verify', 'pass'); go(ui, 'advance'); go(ui, 'advance');
   same(ui.state, 'ready', 'state'); same(ui.file, 'staged', 'file');
 });
+check('cancelling or quitting during Download again restores the retry budget for a later fresh download; resuming a paused retry keeps it used', () => {
+  const c1 = at('verifyfail.checksum');
+  go(c1, 'downloadAgain'); go(c1, 'cancel');
+  same(c1.state, 'available', 'cancel returns to available'); same(c1.file, 'none', 'partial file deleted');
+  go(c1, 'download'); go(c1, 'advance'); go(c1, 'advance');
+  same(M.fixtureId(c1), 'verifyfail.checksum', 'new download failed checksum'); same(c1.file, 'none', 'file deleted');
+  same(d(c1).primary.label, 'Download again', 'fresh download after cancel still gets one Download again');
+  go(c1, 'downloadAgain'); go(c1, 'advance'); go(c1, 'advance');
+  same(d(c1).primary, null, 'second consecutive failure still removes Download again');
+
+  const c2 = at('verifyfail.checksum');
+  go(c2, 'downloadAgain'); env(c2, 'network', 'offline'); go(c2, 'cancel');
+  same(c2.state, 'available', 'cancel from paused returns to available');
+  env(c2, 'network', 'online'); go(c2, 'download'); go(c2, 'advance'); go(c2, 'advance');
+  same(d(c2).primary.label, 'Download again', 'fresh download after paused cancel still gets Download again');
+
+  const q1 = at('verifyfail.checksum');
+  go(q1, 'downloadAgain'); go(q1, 'relaunch');
+  same(q1.state, 'available', 'relaunch discards retry download'); same(q1.file, 'none', 'file deleted');
+  go(q1, 'download'); go(q1, 'advance'); go(q1, 'advance');
+  same(M.fixtureId(q1), 'verifyfail.checksum', 'new download after relaunch failed checksum');
+  same(d(q1).primary.label, 'Download again', 'fresh download after relaunch still gets one Download again');
+
+  const r1 = at('verifyfail.checksum');
+  go(r1, 'downloadAgain'); env(r1, 'network', 'offline'); same(r1.state, 'paused', 'retry paused');
+  go(r1, 'resume'); same(r1.state, 'downloading', 'retry resumed');
+  go(r1, 'advance'); go(r1, 'advance');
+  same(M.fixtureId(r1), 'verifyfail.checksum', 'resumed retry failed checksum');
+  same(d(r1).primary, null, 'resuming a paused retry does not grant an extra retry');
+
+  const ex = exhaustedChecksum();
+  go(ex, 'relaunch');
+  same(M.fixtureId(ex), 'verifyfail.checksum', 'relaunch after exhausted retry keeps warning');
+  same(d(ex).primary, null, 'relaunch after exhausted retry does not restore Download again');
+});
 
 section('Verification failure: recovery through a fresh manifest only');
 const PROMISE = 'COINCUBE will check again tomorrow.';
@@ -613,6 +671,18 @@ check('on a read-only install the fresh check leads to guidance, not a download'
   const ui = at('verifyfail.signature', { install: 'linux-pkg' });
   go(ui, 'backgroundCheck'); go(ui, 'advance');
   same(M.fixtureId(ui), 'readonly.linux-pkg', 'fixture'); same(ui.file, 'none', 'file');
+});
+check('checksum failure while Download again is offered: backgroundCheck is refused until no retry is left', () => {
+  const ui = at('verifyfail.checksum');
+  same(d(ui).primary.label, 'Download again', 'Download again is offered');
+  go(ui, 'backgroundCheck');
+  same(ui.rejected, true, 'backgroundCheck refused while Download again is offered');
+  same(M.fixtureId(ui), 'verifyfail.checksum', 'warning stays'); same(ui.origin, null, 'no check started');
+  go(ui, 'advance'); same(ui.rejected, true, 'nothing pending'); same(ui.file, 'none', 'nothing on disk');
+  go(ui, 'downloadAgain'); go(ui, 'advance'); go(ui, 'advance');
+  same(d(ui).primary, null, 'retry now exhausted');
+  go(ui, 'backgroundCheck'); same(ui.rejected, false, 'backgroundCheck accepted once no retry is left');
+  go(ui, 'advance'); same(M.fixtureId(ui), 'available.shown', 'fresh manifest now offers release');
 });
 check('automatic checks off: no promise of a daily check; Check for updates fetches the fresh manifest instead', () => {
   const ui = at('verifyfail.signature');
@@ -834,6 +904,11 @@ check('page live region announces waiting status when verification finishes duri
   same(p.el('live').textContent, 'Update staged. ' + fixtures.operations.psbt.status, 'live region announces held status, not ready');
   p.click({ state: 'updated' });
   assert.ok(p.el('fLaunch').innerHTML.includes('class="toast"'), 'Updated toast initially shown');
+  assert.ok(p.el('fSet').innerHTML.includes('data-component="coincube-mcp"'), 'Updated shows Component versions');
+  p.click({ do: 'toggleComponents' });
+  assert.ok(!p.el('fSet').innerHTML.includes('data-component="coincube-mcp"'), 'Component versions collapses on click');
+  p.click({ do: 'toggleComponents' });
+  assert.ok(p.el('fSet').innerHTML.includes('data-component="coincube-mcp"'), 'Component versions expands on click');
   p.click({ do: 'advance' });
   assert.ok(!p.el('fLaunch').innerHTML.includes('class="toast"') && !p.el('fCube').innerHTML.includes('class="toast"'), 'Next event hides the Updated toast');
 });
@@ -845,7 +920,12 @@ check('README records placement, platform guidance, proposals and open questions
   const g = block('platform-guidance');
   ['disk image', '/Applications', 'package', 'Windows'].forEach(w => assert.ok(g.includes(w), 'platform guidance lacks ' + w));
   const q = block('open-questions');
-  ['Tor', 'Automatic-check default', 'restart holds'].forEach(w => assert.ok(q.includes(w), 'open questions lack ' + w));
+  ['Tor', 'Automatic-check default', 'restart holds', 'Manifest signing scheme', 'VERIFY.md', 'CDSK-71'].forEach(w => assert.ok(q.includes(w), 'open questions lack ' + w));
+});
+check('signature scheme is not hardcoded to Ed25519 outside Open questions', () => {
+  assert.ok(!/ed25519/i.test(html), 'mock.html should not hardcode Ed25519');
+  const outsideQuestions = readme.replace(/<!-- open-questions:begin -->[\s\S]*?<!-- open-questions:end -->/, '');
+  assert.ok(!/ed25519/i.test(outsideQuestions), 'README outside Open questions should not hardcode Ed25519');
 });
 
 /* ---------- transcript ---------- */

@@ -39,7 +39,8 @@ Mock surfaces
   ok    one chrome slot: the chip sits left of the fixed controls in the Launcher and in a Cube
   ok    chrome shows nothing when up to date, checking, offline or dismissed
   ok    chip labels and tones match the design
-  ok    About: Software update and the automatic-check toggle sit above Build provenance
+  ok    About: Software update and the automatic-check toggle sit above Build provenance, keeping Download Stats
+  ok    About: Component versions toggles and shows lockstep daemon, Spark bridge and coincube-mcp numbers after update
   ok    narrow window: chip keeps icon, tooltip and accessible name, drops its words, keeps the progress line
 
 Checks: manual and silent background
@@ -90,6 +91,7 @@ Verification failure: no bypass
   ok    Restart to update: a staged file that fails its checksum check at the click is deleted and nothing installs
   ok    after a staged file is rejected: checksum allows one new download, signature none; only a download that passes is staged
   ok    a retry that verifies is staged like any other download
+  ok    cancelling or quitting during Download again restores the retry budget for a later fresh download; resuming a paused retry keeps it used
 
 Verification failure: recovery through a fresh manifest only
   ok    signature failure: the promised daily check runs, and a fresh manifest offers the release again with nothing on disk
@@ -98,6 +100,7 @@ Verification failure: recovery through a fresh manifest only
   ok    a fresh check that cannot reach the server leaves the warning; a manifest with no release clears it
   ok    the check after quitting and reopening recovers the same way
   ok    on a read-only install the fresh check leads to guidance, not a download
+  ok    checksum failure while Download again is offered: backgroundCheck is refused until no retry is left
   ok    automatic checks off: no promise of a daily check; Check for updates fetches the fresh manifest instead
 
 Read-only and package-managed installs: guidance instead of a download
@@ -121,5 +124,6 @@ Page wiring, driven through stand-in DOM objects (no browser)
 
 Spec sections
   ok    README records placement, platform guidance, proposals and open questions
+  ok    signature scheme is not hardcoded to Ed25519 outside Open questions
 
-All 96 checks passed.
+All 100 checks passed.

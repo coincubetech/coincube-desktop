@@ -539,8 +539,10 @@ Restart is refused while any of these is running:
 
 ### Verification failures
 
-- A signature (Ed25519) or checksum (SHA-256) failure deletes the file before
-  anything is shown. Nothing is installed.
+- A signature or checksum (SHA-256) failure deletes the file before
+  anything is shown. Nothing is installed. The UI treats signature
+  verification as algorithm-agnostic; the manifest signature scheme is owned
+  by CDSK-71 and CDSK-73 (see the open question below).
 - The same rule covers a staged file. It is verified again at **Restart to
   update** and at **Try again** after an install that did not complete. If it
   fails either check, it is deleted, the state becomes `verifyfail`, and
@@ -551,7 +553,9 @@ Restart is refused while any of these is running:
 - There is no bypass: no "Install anyway", no "Continue", no details screen
   that leads to an install, and no setting that skips verification.
 - A checksum failure allows **Download again** once, because a damaged
-  download is plausible. A second failure removes the button.
+  download is plausible. A second failure removes the button. Cancelling or
+  quitting during **Download again** discards the partial file and returns to
+  `available`, so a later fresh download still gets its own **Download again**.
 - A signature failure allows no retry.
 - When no retry is left (a signature failure, or a second checksum failure),
   the panel says "COINCUBE will check again tomorrow." The next background
@@ -724,6 +728,14 @@ For Robert, in the PR review.
    replaces an offer that has not been downloaded. Should it also run while
    an update is downloading or staged, and if it finds a newer release,
    should that replace the file already on disk?
+10. **Manifest signing scheme.** This UI spec treats signature verification as
+    algorithm-agnostic ("COINCUBE's release signing key"). Today
+    [`docs/security/VERIFY.md`](../../security/VERIFY.md) verifies
+    `SHA256SUMS-*.txt.asc` with the RSA-4096 OpenPGP release key
+    (`B847C6267DD910B90B0DBDB448A152377E8FB081`), while CDSK-71 and CDSK-73
+    propose a separate detached Ed25519 signature over `latest.json`.
+    Confirming the signing scheme and key custody belongs to CDSK-71, CDSK-73
+    and specialist cryptography review.
 <!-- open-questions:end -->
 
 ## Verification

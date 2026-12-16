@@ -220,6 +220,10 @@ svg{flex:none}
 .row .lbl{font-weight:500;display:block}
 .row .dsc{display:block;font-size:13px;color:var(--muted);margin-top:2px;max-width:60ch}
 .row .ctl{display:flex;align-items:center;gap:8px;justify-self:end}
+.row.sub{min-height:48px;padding:10px 0 10px 20px;font-size:13px}
+.disc{display:inline-flex;align-items:center;gap:6px;border:0;background:none;padding:0;cursor:pointer;font-size:13px;color:var(--ink)}
+.disc svg{width:16px;height:16px;transition:transform .15s}
+.disc[aria-expanded="true"] svg{transform:rotate(90deg)}
 .val{font-size:13px;white-space:nowrap}
 .scope{justify-self:end;display:inline-flex;align-items:center;height:20px;padding:0 6px;border:1px solid var(--line);border-radius:4px;font-size:12px;color:var(--muted);white-space:nowrap}
 .stt{display:flex;align-items:flex-start;gap:6px;font-size:13px;margin-top:3px}
@@ -434,7 +438,7 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
     { "id": "downloading", "group": "Update", "name": "Downloading", "pip": "chip",
       "line": "Runs in the background. The wallet stays fully usable; cancel at any time." },
     { "id": "verifying", "group": "Update", "name": "Verifying", "pip": "chip",
-      "line": "A few seconds: Ed25519 signature on the manifest, then SHA-256 of the file." },
+      "line": "A few seconds: signature on the release manifest, then SHA-256 checksum of the file." },
     { "id": "ready", "group": "Update", "name": "Ready to restart", "pip": "chip",
       "line": "Verified and staged. The chip becomes the Restart to update action." },
     { "id": "restarting", "group": "Restart", "name": "Restarting", "pip": "chip",
@@ -453,7 +457,7 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
       "env": { "network": "offline" } },
     { "id": "verifyfail", "group": "Problems", "name": "Security check failed", "pip": "bad",
       "line": "Signature or SHA-256 mismatch. The file is gone; there is no way to install it.",
-      "variants": { "legend": "Failure", "options": [["signature", "Signature (Ed25519)"], ["checksum", "Checksum (SHA-256)"]] } },
+      "variants": { "legend": "Failure", "options": [["signature", "Signature"], ["checksum", "Checksum (SHA-256)"]] } },
     { "id": "readonly", "group": "Problems", "name": "Can’t update in place", "pip": "chip",
       "line": "Mounted DMG, a non-writable /Applications, or a package-managed Linux install.",
       "variants": { "legend": "Install", "from": "installs" } },
@@ -499,7 +503,8 @@ const P = {
   grid:'<rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/>',
   code:'<path d="m8.5 7-5 5 5 5M15.5 7l5 5-5 5"/>',
   pulse:'<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>',
-  chev:'<path d="m7 10 5 5 5-5"/>'
+  chev:'<path d="m7 10 5 5 5-5"/>',
+  chevR:'<path d="M10 7l5 5-5 5"/>'
 };
 const I = (n, cls) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${cls?` class="${cls}"`:''}>${P[n]}</svg>`;
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -653,7 +658,7 @@ const V = {
   updated:{
     status:ui=>({t:'ok', i:'check', tx:`Updated to ${ui.installed} ${F.clock.updatedAt}. COINCUBE is up to date.`}),
     ctl:ui=>btn('Check for updates', {do:'check', primary:true}),
-    notes:ui=>[['Top bar',`No chip. A toast in the usual toast spot: “COINCUBE updated to ${ui.installed}”, What’s new link, close. Hides after 10 seconds or on close.`],['Settings',`Version row reads ${ui.installed}; status line says when it updated. Component versions show the new daemon and bridge numbers.`],['Once','The toast shows on the first launch only.']]},
+    notes:ui=>[['Top bar',`No chip. A toast in the usual toast spot: “COINCUBE updated to ${ui.installed}”, What’s new link, close. Hides after 10 seconds or on close.`],['Settings',`Version row reads ${ui.installed}; status line says when it updated. Component versions show the new daemon, Spark bridge and coincube-mcp numbers.`],['Once','The toast shows on the first launch only.']]},
 
   offline:{
     quiet:ui=>'A failed background check adds nothing here.',
@@ -743,6 +748,7 @@ function select(ui, id, variant){
   ui.offered = REL[0];
   ui.installed = id==='updated' ? NEW : CUR;
   ui.toast = id==='updated';
+  ui.componentsOpen = id==='updated';
   ui.file = FILE_AT[id] || 'none';
   ui.lastChecked = F.clock[sf.lastChecked||'checkedNow'];
   ui.origin = id==='manual' ? 'manual' : id==='background' ? 'background' : null;
@@ -930,6 +936,7 @@ function dispatch(ui, a){
     case 'backgroundCheck':
       if(!ui.auto) return reject(ui, 'Automatic checks are off, so no background check runs.');
       if(s==='verifyfail'){
+        if(canRetry(ui)) return reject(ui, 'A fresh-manifest check runs only once no retry is left; Download again is still offered.');
         if(ui.origin) return reject(ui, 'A check is already running.');
         ui.origin = 'background'; ui.note = 'Daily check started: fetching a fresh manifest. The warning stays until it answers.';
         return ui;
@@ -946,11 +953,11 @@ function dispatch(ui, a){
 
     case 'download':
       if(s!=='available') return reject(ui, 'Download is not offered in this state.');
-      ui.state = 'downloading'; ui.file = 'partial'; ui.dismissed = false; ui.origin = null; ui.open = {L:true, C:false}; ui.note = 'Download started in the background.';
+      ui.state = 'downloading'; ui.file = 'partial'; ui.retriesLeft = 1; ui.dismissed = false; ui.origin = null; ui.open = {L:true, C:false}; ui.note = 'Download started in the background.';
       return ui;
     case 'cancel':
       if(s!=='downloading' && s!=='paused') return reject(ui, 'There is no download to cancel.');
-      ui.state = 'available'; ui.file = 'none'; ui.note = 'Download cancelled. The partial file was deleted without asking.';
+      ui.state = 'available'; ui.file = 'none'; ui.retriesLeft = 1; ui.note = 'Download cancelled. The partial file was deleted without asking.';
       return ui;
     case 'resume':
       if(s!=='paused') return reject(ui, 'There is no stopped download to resume.');
@@ -999,17 +1006,18 @@ function dispatch(ui, a){
       return ui;
     case 'copy': ui.copied = true; ui.note = 'Copied.'; return ui;
     case 'dismissToast': ui.toast = false; return ui;
+    case 'toggleComponents': ui.componentsOpen = !ui.componentsOpen; ui.note = 'Component versions '+(ui.componentsOpen?'expanded':'collapsed')+'.'; return ui;
     case 'external': ui.note = 'Mock: “'+a.label+'” opens in the system browser. Nothing in the app changes.'; return ui;
 
     case 'relaunch':
       if(s==='restarting') return reject(ui, 'The app is already restarting.');
       env.op = 'none'; env.opRace = false; ui.open = {L:false, C:false};
-      if(s==='downloading' || s==='paused' || s==='verifying'){ ui.state = 'available'; ui.file = 'none'; ui.note = 'Quit and reopened. The unfinished download was discarded.'; }
+      if(s==='downloading' || s==='paused' || s==='verifying'){ ui.state = 'available'; ui.file = 'none'; ui.retriesLeft = 1; ui.note = 'Quit and reopened. The unfinished download was discarded.'; }
       else if(s==='ready' || s==='blocked'){ ui.state = 'ready'; ui.note = 'Quit and reopened. Nothing was installed; the staged update still waits for Restart to update.'; }
       else if(s==='available'){ ui.dismissed = false; ui.origin = null; ui.note = 'Quit and reopened. The chip is back.'; }
       else if(s==='readonly'){ ui.origin = null; ui.note = 'Quit and reopened.'+(ui.dismissed?' The chip stays hidden until a newer version appears.':' Nothing changed.'); }
       else if(s==='updated'){ ui.state = 'idle'; ui.toast = false; ui.note = 'Quit and reopened. The Updated toast shows once only.'; }
-      else if(s==='verifyfail'){ ui.origin = null; ui.note = 'Quit and reopened. The warning stays and nothing is on disk; the check after startup fetches a fresh manifest.'; }
+      else if(s==='verifyfail'){ ui.origin = null; ui.note = 'Quit and reopened. The warning stays and nothing is on disk; '+(canRetry(ui)?'Download again is still offered.':'the check after startup fetches a fresh manifest.'); }
       else if(s==='manual' || s==='background'){ ui.state = ui.auto?'idle':'autooff'; ui.origin = null; ui.note = 'Quit and reopened. The check was dropped.'; }
       else ui.note = 'Quit and reopened. Nothing changed.';
       return ui;
@@ -1046,7 +1054,7 @@ function dispatch(ui, a){
         return ui;
       }
       if(s==='restarting'){
-        if(env.installResult==='ok'){ ui.state = 'updated'; ui.installed = nv(ui); ui.file = 'none'; ui.toast = true; ui.note = 'Installed '+ui.installed+' and reopened.'; }
+        if(env.installResult==='ok'){ ui.state = 'updated'; ui.installed = nv(ui); ui.file = 'none'; ui.toast = true; ui.componentsOpen = true; ui.note = 'Installed '+ui.installed+' and reopened.'; }
         else { ui.state = 'rolledback'; ui.open = {L:true, C:false}; ui.note = 'The install stopped. COINCUBE reopened on '+ui.installed+'.'; }
         return ui;
       }
@@ -1114,8 +1122,12 @@ function settings(ui){
       <li class="row" data-row="software-update"><span><span class="lbl">Software update</span><span class="stt t-${s.t}" role="status">${I(s.i)}<span class="tx">${s.tx}</span></span></span><span class="ctl">${v.ctl(ui)}</span><span class="scope">This device</span>${v.det?v.det(ui):''}</li>
       <li class="row" data-row="auto-check"><span><label class="lbl" for="autochk">Automatically check for updates</label><span class="dsc" id="autod">Asks the COINCUBE update server once a day while COINCUBE is open. The server sees this computer’s IP address and the version it runs. Turn off to check only when you choose.</span></span><span class="ctl"><input type="checkbox" role="switch" class="sw" id="autochk" aria-describedby="autod"${ui.auto?' checked':''}><span class="swst">${ui.auto?'On':'Off'}</span></span><span class="scope">This device</span></li>
       <li class="row" data-row="build-provenance"><span><span class="lbl">Build provenance</span><span class="dsc">Which build this is, and whether it was reproduced</span></span><span class="ctl val muted">Unavailable</span><span class="scope">This device</span></li>
-      <li class="row"><span><span class="lbl">Component versions</span><span class="dsc">Wallet daemon and Spark bridge</span></span><span class="ctl"></span><span class="scope">This device</span></li>
-      <li class="row"><span><span class="lbl">Open-source licenses</span><span class="dsc">Licenses for the software COINCUBE Desktop is built on</span></span><span class="ctl"><span class="linkbtn">View licenses</span></span><span class="scope">This device</span></li>
+      <li class="row" data-row="component-versions"><span><button type="button" class="disc" data-do="toggleComponents" aria-expanded="${!!ui.componentsOpen}" aria-controls="ap-components">${I('chevR')}<span class="lbl">Component versions</span></button><span class="dsc">Wallet daemon, Spark bridge and coincube-mcp</span></span><span class="ctl"></span><span class="scope">This device</span></li>
+      ${ui.componentsOpen?`<li class="row sub" id="ap-components" data-component="coincubed"><span>Wallet daemon (coincubed)</span><span class="ctl val">${ui.installed}</span><span class="scope">This device</span></li>
+      <li class="row sub" data-component="coincube-spark-bridge"><span>Spark bridge (coincube-spark-bridge)</span><span class="ctl val">${ui.installed}</span><span class="scope">This device</span></li>
+      <li class="row sub" data-component="coincube-mcp"><span>Local MCP server (coincube-mcp)</span><span class="ctl val">${ui.installed}</span><span class="scope">This device</span></li>`:''}
+      <li class="row" data-row="download-stats"><span><span class="lbl">Download Stats</span><span class="dsc">Public download counts for COINCUBE Desktop releases</span></span><span class="ctl"><span class="linkbtn">View Download Stats${I('chevR')}</span></span><span class="scope">This device</span></li>
+      <li class="row" data-row="open-source-licenses"><span><span class="lbl">Open-source licenses</span><span class="dsc">Licenses for the software COINCUBE Desktop is built on</span></span><span class="ctl"><span class="linkbtn">View licenses${I('chevR')}</span></span><span class="scope">This device</span></li>
     </ul></div></div></div></div>${overHTML(ui)}`;
 }
 
