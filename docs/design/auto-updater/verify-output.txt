@@ -1,0 +1,74 @@
+# Spec (README.md) and mock (mock.html) agree
+    24 fixture IDs: idle, manual, background, autooff, available, available:not-now, downloading, verifying, ready, restarting, blocked:psbt, blocked:send, blocked:kit, updated, offline, paused, verifyfail:signature, verifyfail:checksum, verifyfail:checksum-repeat, readonly:mac-dmg, readonly:mac-perm, readonly:linux-nix, readonly:linux-pkg, rolledback
+ok - README.md state matrix lists exactly the fixture IDs the mock declares
+ok - README.md matrix copy, actions and results match what the mock renders
+ok - every state named in CDSK-70 has at least one fixture
+ok - README.md records both chrome contexts, the About placement, platform guidance and the open questions
+ok - each fixture round-trips: selecting an ID shows a state that reports the same ID
+
+# Mock surfaces
+ok - mock.html is self-contained: no remote scripts, styles, fonts, images or requests
+ok - page has the fixture state selector, the two chrome boards and the About board
+    136 views (fixture × platform × window width)
+ok - one chip slot: same chip in Launcher and in a Cube, first in the right cluster, absent when nothing is pending
+ok - narrow window: the chip keeps its icon, tooltip, name and progress line, and hides its words
+ok - About: “Software update” and “Automatically check for updates” sit above “Build provenance”, with the status line
+ok - every enabled button drawn in any fixture does something, and each state’s primary action is on screen
+
+# Checks: manual and silent background
+ok - manual check from About: Checking… → update found → chip appears in both chrome contexts
+ok - manual check that finds nothing returns to Up to date
+ok - silent background check: nothing in the chrome while it runs; a find shows the chip
+ok - silent background check that fails stays silent: no chip, no offline state, older last-check date in About
+ok - automatic checks off: no background check can start; a manual check still works
+
+# Update available, release highlights and “Not now”
+ok - panel and About show version, highlights and a release notes link; nothing downloads by itself
+ok - “Not now” hides the chip in both contexts; About keeps the update; it returns after 24 hours or a relaunch
+
+# Downloading and cancel
+ok - download runs in the background with progress on the chip; Cancel deletes the partial file without a confirm
+ok - Cancel also works from About, and from a stopped download
+ok - quitting during a download discards it; the next launch starts from Update available
+
+# Verifying and staging
+ok - download → verifying (no actions) → staged: chip becomes “Restart to update”, nothing installed yet
+ok - a staged update installs only through “Restart to update”: Later and quit-and-reopen leave 1.0.0 running
+ok - “Restart to update” with nothing sensitive running: restarting screen → Updated on 1.1.0 with one toast
+ok - install stopped: back on 1.0.0 with “Try again”, which returns to Ready to restart
+
+# Restart refusal during signing, send/broadcast and Recovery Kit changes
+ok - PSBT signing: Restart is disabled (not hidden), says what is running, and comes back when it ends
+ok - PSBT signing: the hold is checked again at action time, so work that starts after the button was drawn still refuses
+ok - Send / broadcast: Restart is disabled (not hidden), says what is running, and comes back when it ends
+ok - Send / broadcast: the hold is checked again at action time, so work that starts after the button was drawn still refuses
+ok - Recovery Kit change: Restart is disabled (not hidden), says what is running, and comes back when it ends
+ok - Recovery Kit change: the hold is checked again at action time, so work that starts after the button was drawn still refuses
+ok - verification that finishes while sensitive work is running lands on the refusal, not on an enabled Restart
+
+# Offline and retry
+ok - manual check with no connection: shown in About only, with “Try again”; no chip
+ok - connection drops mid-download: “Update paused” keeps the partial file; Resume or reconnect carries on
+
+# Verification failure: no bypass
+ok - signature failure: file deleted, announced assertively, no retry, no install path
+ok - checksum failure: one “Download again”, verified the same way; a second failure removes it
+ok - after a failure the next daily check starts clean and can offer the release again
+
+# Read-only and package-managed installs: guidance instead of a download
+ok - macOS: run from disk image: check finds an update → guidance, no Download, nothing fetched
+ok - macOS: /Applications not writable: check finds an update → guidance, no Download, nothing fetched
+ok - Linux: Nix: check finds an update → guidance, no Download, nothing fetched
+ok - Linux: package manager: check finds an update → guidance, no Download, nothing fetched
+ok - Windows: the installer permission prompt is announced before restart, during it, and after a declined prompt
+
+# Every reachable state
+    2619 distinct app states, 94284 transitions tried, all 16 states reached
+ok - from every fixture, by any sequence of actions and events: the installed version changes only via Restart to update with nothing sensitive running
+
+# Page wiring
+ok - page script fills the selector and three boards from the fixtures, follows #hash, and routes clicks to the model
+
+# Recorded output
+ok - verify-output.txt is the output of this run
+45 checks passed, 0 failed
