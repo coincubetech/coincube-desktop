@@ -41,6 +41,8 @@ class ParseTests(unittest.TestCase):
         self.rejects(with_line("COINCUBE_API_URL", "https://tok@api.coincube.io"), "credentials")
         self.rejects(with_line("COINCUBE_API_URL", "https://api.coincube.io/?token=x"), "query")
         self.rejects(with_line("COINCUBE_API_URL", "https://api.coincube.io/#x"), "query")
+        self.rejects(with_line("COINCUBE_API_URL", "https://[::1"), "not a valid URL")
+        self.rejects(with_line("COINCUBE_API_URL", "https://api.coincube.io:port"), "not a valid URL")
 
     def test_unknown_duplicate_missing_and_quoted(self):
         self.rejects(GOOD + "BREEZ_API_KEY=abc\n", "unknown key")

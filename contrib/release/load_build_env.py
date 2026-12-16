@@ -52,7 +52,11 @@ def parse(text):
 
 
 def validate(settings):
-    url = urlsplit(settings["COINCUBE_API_URL"])
+    try:
+        url = urlsplit(settings["COINCUBE_API_URL"])
+        url.port  # raises ValueError on a malformed port
+    except ValueError as e:
+        raise BuildEnvError(f"COINCUBE_API_URL is not a valid URL: {e}") from None
     if url.scheme != "https" or not url.hostname:
         raise BuildEnvError("COINCUBE_API_URL must be an https:// URL")
     if url.username is not None or url.password is not None or "@" in url.netloc:
@@ -85,7 +89,7 @@ def main(argv=None):
         if not target:
             print("--github-env needs GITHUB_ENV", file=sys.stderr)
             return 1
-        with open(target, "a", encoding="utf-8") as env:
+        with open(target, "a", encoding="utf-8", newline="\n") as env:
             for key, value in settings.items():
                 env.write(f"{key}={value}\n")
     elif args.shell:

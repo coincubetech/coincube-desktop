@@ -22,6 +22,9 @@ on:
       - "coincube-gui/src/services/inheritance/**"
       - "grpc/**"
       - "rust-toolchain.toml"
+      - ".github/actions/load-build-env/**"
+      - "contrib/release/build.env"
+      - "contrib/release/load_build_env.py"
 
     branches:
       - master
@@ -55,14 +58,14 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      # Build settings compiled into the binary (API URL, passkey flags).
-      # contrib/release/build.env is their single source of truth.
-      - name: Load build settings
-        uses: ./.github/actions/load-build-env
       - name: Verify exact checked-out revision
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.97.1
