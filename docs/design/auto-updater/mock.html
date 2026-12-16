@@ -397,7 +397,7 @@ table.copy code{font-size:12px}
       "navDot": true,
       "primary": "Download update",
       "result": "Starts the download (downloading). Not now: remind-later.",
-      "notes": [["Top bar", "Chip with the download icon. Panel shows version, size, three highlights, Release notes, Download update and Not now."], ["Never", "Downloads or installs on its own."]]
+      "notes": [["Top bar", "Chip with the download icon. Panel shows version, size, three highlights, Release notes, Download update and Not now."], ["Never", "Downloads or installs on its own."], ["Checks", "The daily background check keeps running while the offer waits, in place, with the chip unchanged. A newer release replaces the offer."]]
     },
     {
       "id": "remind-later", "group": "Update", "name": "Remind later", "pip": "",
@@ -411,7 +411,7 @@ table.copy code{font-size:12px}
       "navDot": true,
       "primary": "Download update",
       "result": "Next launch or 24 hours later: available. Download update in About: downloading.",
-      "notes": [["Top bar", "Nothing until the reminder is due."], ["Settings", "Unchanged from available, accent dot included."]]
+      "notes": [["Top bar", "Nothing until the reminder is due."], ["Settings", "Unchanged from available, accent dot included."], ["Checks", "Background checks keep running. A newer release ends the reminder and brings the chip back for that version."]]
     },
     {
       "id": "downloading", "group": "Update", "name": "Downloading", "pip": "chip",
@@ -654,6 +654,11 @@ table.copy code{font-size:12px}
     var IDLE = ['up-to-date', 'auto-check-off', 'check-offline', 'updated', 'read-only-install'];
     /* States the daily background check runs from (automatic checks on). */
     var SCHEDULED = ['up-to-date', 'check-offline', 'verify-failed', 'read-only-install', 'updated'];
+    /* States with an offer waiting. A check from them runs in place: the state, the chip and
+       the reminder stay as they are while it runs, so a newer release can replace the offer. */
+    var OFFER = ['available', 'remind-later'];
+    function offerPending(c) { return OFFER.indexOf(c.state) >= 0; }
+    function checkRunning(c) { return c.state === 'checking-manual' || c.state === 'checking-background' || (offerPending(c) && c.checkMode !== null); }
 
     function initial(over) {
       return Object.assign({
@@ -683,6 +688,11 @@ table.copy code{font-size:12px}
     /* Each handler mutates a clone; returning a string refuses the event with that reason. */
     var H = {
       checkNow: function (c, a, fx) {
+        if (offerPending(c)) {
+          if (c.checkMode === 'manual') return 'a check is already running';
+          c.checkMode = 'manual'; c.checkStartedAt = c.now; fx.push('network:check');
+          return;
+        }
         if (IDLE.indexOf(c.state) < 0 && c.state !== 'checking-background') return 'no check from ' + c.state;
         if (c.state !== 'checking-background') c.prev = c.state;
         c.state = 'checking-manual'; c.checkMode = 'manual'; c.checkStartedAt = c.now; fx.push('network:check');
@@ -702,8 +712,20 @@ table.copy code{font-size:12px}
           c.state = c.prev || idleAfterCheck(c); c.checkMode = null; c.checkStartedAt = null;
           c.nextBackgroundAt = c.now + D.intervalHours * 3600000; fx.push('check:timeout');
         }
+        if (offerPending(c) && c.checkMode !== null &&
+            c.now - c.checkStartedAt >= (c.checkMode === 'manual' ? D.manualTimeoutSec : D.backgroundTimeoutSec) * 1000) {
+          /* An in-place check that times out keeps the offer; only a manual one says so. */
+          if (c.checkMode === 'manual') fx.push('announce:polite:Couldn’t reach the update server');
+          c.checkMode = null; c.checkStartedAt = null;
+          c.nextBackgroundAt = c.now + D.intervalHours * 3600000; fx.push('check:timeout');
+          return;
+        }
         if (c.state === 'remind-later' && c.now >= c.dismissedUntil) {
           c.state = 'available'; c.dismissedUntil = null; fx.push('announce:polite:Update available');
+        }
+        if (c.autoCheck && offerPending(c) && c.checkMode === null && c.now >= c.nextBackgroundAt) {
+          c.checkMode = 'background'; c.checkStartedAt = c.now; fx.push('network:check');
+          return;
         }
         if (c.autoCheck && SCHEDULED.indexOf(c.state) >= 0 && c.now >= c.nextBackgroundAt) {
           c.prev = c.state; c.state = 'checking-background'; c.checkMode = 'background'; c.checkStartedAt = c.now;
@@ -711,11 +733,28 @@ table.copy code{font-size:12px}
         }
       },
       serverReply: function (c, r, fx) {
-        if (c.state !== 'checking-manual' && c.state !== 'checking-background') return 'no check running';
+        if (!checkRunning(c)) return 'no check running';
         if (['newer', 'same', 'offline'].indexOf(r) < 0) return 'unknown reply ' + r;
         if (r === 'newer' && c.latest === c.installed) return 'the server has nothing newer than ' + c.installed;
         var manual = c.checkMode === 'manual';
-        c.checkMode = null; c.nextBackgroundAt = c.now + D.intervalHours * 3600000;
+        c.checkMode = null; c.checkStartedAt = null; c.nextBackgroundAt = c.now + D.intervalHours * 3600000;
+        if (offerPending(c)) {
+          if (r === 'newer') {
+            c.lastCheck = c.now;
+            if (c.latest !== c.offered) {
+              /* A newer release replaces the pending offer; a reminder for the older one no longer applies. */
+              c.offered = c.latest; c.state = 'available'; c.dismissedUntil = null;
+              fx.push('announce:polite:Update available');
+            }
+            /* Same release still offered: state, chip and reminder unchanged. */
+          } else if (r === 'same') {
+            /* The offered release was withdrawn: nothing newer than the installed version. */
+            c.lastCheck = c.now; c.offered = null; c.dismissedUntil = null; c.state = idleAfterCheck(c);
+          } else if (manual) {
+            fx.push('announce:polite:Couldn’t reach the update server'); /* the offer stays */
+          }
+          return;
+        }
         if (r !== 'offline') { c.failKind = null; c.retriesUsed = 0; } /* a fresh manifest replaces a failed one */
         if (r === 'newer') {
           c.lastCheck = c.now; c.offered = c.latest;
@@ -739,6 +778,7 @@ table.copy code{font-size:12px}
         if (typeof v !== 'boolean') return 'setAutoCheck needs true or false';
         c.autoCheck = v;
         if (!v && c.state === 'checking-background') { c.state = c.prev || 'up-to-date'; c.checkMode = null; }
+        if (!v && offerPending(c) && c.checkMode === 'background') { c.checkMode = null; c.checkStartedAt = null; }
         if (!v && c.state === 'up-to-date') c.state = 'auto-check-off';
         if (v && c.state === 'auto-check-off') c.state = 'up-to-date';
       },
@@ -750,7 +790,9 @@ table.copy code{font-size:12px}
       download: function (c, a, fx) {
         if (c.install !== 'writable') return 'install location is not writable';
         if (c.state !== 'available' && c.state !== 'remind-later') return 'no download from ' + c.state;
-        c.state = 'downloading'; c.pct = 0; c.partial = true; c.dismissedUntil = null; fx.push('network:download');
+        /* Downloading the offered file ends any in-place check; its late reply is ignored. */
+        c.state = 'downloading'; c.pct = 0; c.partial = true; c.dismissedUntil = null; c.checkMode = null; c.checkStartedAt = null;
+        fx.push('network:download');
       },
       progress: function (c, p) {
         if (c.state !== 'downloading') return 'not downloading';
@@ -852,7 +894,8 @@ table.copy code{font-size:12px}
         c.launches += 1; c.activeOps = []; c.blockedBy = null; c.toast = false; c.copied = false; c.phase = null;
         c.nextBackgroundAt = c.now + D.startupDelaySec * 1000;
         switch (c.state) {
-          case 'remind-later': c.state = 'available'; c.dismissedUntil = null; break;
+          case 'remind-later': c.state = 'available'; c.dismissedUntil = null; c.checkMode = null; c.checkStartedAt = null; break;
+          case 'available': c.checkMode = null; c.checkStartedAt = null; break;
           case 'downloading': case 'download-paused': c.state = 'available'; c.pct = 0; c.partial = false; fx.push('delete:partial'); break;
           case 'verifying': c.state = 'available'; c.pct = 0; c.file = false; fx.push('delete:file'); break;
           case 'staged': case 'restart-blocked': case 'restarting': c.state = 'staged'; c.needsReverify = true; break;
@@ -868,6 +911,7 @@ table.copy code{font-size:12px}
         if (!kind) return 'unknown install kind ' + k;
         if (['downloading', 'download-paused', 'verifying', 'staged', 'restart-blocked', 'restarting'].indexOf(c.state) >= 0) return 'install kind is fixed while an update is in progress';
         c.install = k; if (kind.platform) c.platform = kind.platform;
+        if (offerPending(c) && k !== 'writable') { c.checkMode = null; c.checkStartedAt = null; }
         if (c.state === 'available' && k !== 'writable') c.state = 'read-only-install';
         else if (c.state === 'read-only-install' && k === 'writable') c.state = 'available';
       },

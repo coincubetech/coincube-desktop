@@ -223,9 +223,9 @@ Events and the states they apply in:
 
 | Event | From | To |
 | --- | --- | --- |
-| `checkNow` | up-to-date, auto-check-off, check-offline, updated, read-only-install, checking-background | checking-manual |
-| `tick` (time passes) | checking-manual ≥ 20 s / checking-background ≥ 20 s / remind-later ≥ 24 h / up-to-date, check-offline, verify-failed, read-only-install or updated with automatic checks on and the background check due | check-offline, next background check a day later and none started in the same tick / the previous state, silently, next check a day later / available / checking-background |
-| `serverReply` newer · same · offline | checking-* | available or read-only-install · up-to-date or auto-check-off · check-offline (manual) or the previous state, silently (background). "newer" is refused when the server's latest release is the installed version |
+| `checkNow` | up-to-date, auto-check-off, check-offline, updated, read-only-install, checking-background / available, remind-later | checking-manual / a check in place: the state, chip and reminder stay as they are |
+| `tick` (time passes) | checking-manual ≥ 20 s / checking-background ≥ 20 s / an in-place check ≥ 20 s / remind-later ≥ 24 h / up-to-date, check-offline, verify-failed, read-only-install or updated with automatic checks on and the background check due / available or remind-later with automatic checks on and the background check due | check-offline, next background check a day later and none started in the same tick / the previous state, silently, next check a day later / the same state with the offer kept, next check a day later / available / checking-background / a background check in place |
+| `serverReply` newer · same · offline | checking-*, or available / remind-later while an in-place check runs | available or read-only-install · up-to-date or auto-check-off · check-offline (manual) or the previous state, silently (background). From a pending offer: a newer release than the one offered replaces it and returns to available (a reminder for the older one ends); the same release keeps the state and reminder · the offer is withdrawn: up-to-date or auto-check-off · the offer stays (a manual check announces that the server couldn't be reached). "newer" is refused when the server's latest release is the installed version |
 | `publishRelease` (simulated server side) | any | no state change; the next check offers that version, so a chip dismissed for an older version comes back |
 | `setAutoCheck` | any | toggles up-to-date ↔ auto-check-off; cancels a running background check |
 | `remindLater` (Not now) | available / read-only-install | remind-later / chip hidden until a newer version |
@@ -367,7 +367,12 @@ times out counts as that round's check: About shows Try again and the next
 background check moves a day out. The schedule keeps running in the
 read-only or package-managed state (so a dismissed chip returns when a newer
 release appears) and after a successful update (the new version checks 60
-seconds after it opens, then daily). Remind later: 24 hours or the next launch.
+seconds after it opens, then daily). It also keeps running while an offer
+waits in `available` or `remind-later`: that check runs in place, so the chip
+and any reminder stay as they are, and a newer release replaces the older
+offer (ending a reminder for it) without the person having to install the
+older one first. Starting the download ends an in-place check. Remind later:
+24 hours or the next launch.
 
 ## Open questions
 

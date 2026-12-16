@@ -368,6 +368,62 @@ check('available never downloads or installs on its own', () => {
   eq(r.ctx.installed, '1.0.0', 'installed');
 });
 
+check('daily checks keep running while 1.1.0 is offered; publishing 1.2.0 replaces the offer', () => {
+  const a = M.reach('available');
+  const p = step(a, 'publishRelease', '1.2.0').ctx;
+  const t = step(p, 'tick', 24 * 3600000);
+  eq(t.ctx.state, 'available', 'check runs in place'); ok(t.effects.includes('network:check'), 'daily check request');
+  ok(chipButton(launcher(t.ctx)).includes('COINCUBE 1.1.0'), 'chip unchanged while checking');
+  const up = step(t.ctx, 'checkNow').ctx;
+  eq(up.checkMode, 'manual', 'a manual check takes over the background one'); refused(up, 'checkNow');
+  const n = step(t.ctx, 'serverReply', 'newer');
+  eq(n.ctx.state, 'available'); eq(n.ctx.offered, '1.2.0', 'offered');
+  ok(n.effects.includes('announce:polite:Update available'), 'announced');
+  ok(chipButton(launcher(n.ctx)).includes('COINCUBE 1.2.0') && about(n.ctx).includes('COINCUBE 1.2.0 is available'), 'copy names 1.2.0');
+  const d = drive(n.ctx, [['download'], ['progress', 42], ['downloadComplete'], ['verifyResult', 'pass']]).ctx;
+  eq(d.state, 'staged'); ok(about(d).includes('1.2.0'), 'stages 1.2.0');
+});
+check('the review scenario: 1.1.0 found, 1.2.0 published, seven days pass → 1.2.0 offered', () => {
+  const p = step(M.reach('available'), 'publishRelease', '1.2.0').ctx;
+  const r = drive(p, [['tick', 7 * 24 * 3600000]]);
+  ok(r.effects.includes('network:check'), 'a check ran');
+  eq(step(r.ctx, 'serverReply', 'newer').ctx.offered, '1.2.0', 'offered after seven days');
+  const l = drive(p, [['launch'], ['tick', 60000]]);
+  ok(l.effects.includes('network:check'), 'startup check after relaunch');
+  eq(step(l.ctx, 'serverReply', 'newer').ctx.offered, '1.2.0', 'offered after relaunch');
+});
+check('a check from remind-later keeps the reminder for the same release and ends it for a newer one', () => {
+  const r = step(M.reach('remind-later'), 'checkNow');
+  eq(r.ctx.state, 'remind-later'); ok(r.effects.includes('network:check'), 'manual check request');
+  const same = step(r.ctx, 'serverReply', 'newer').ctx;
+  eq(same.state, 'remind-later', 'same release'); eq(chipButton(launcher(same)), null, 'chip still hidden');
+  eq(same.dismissedUntil, r.ctx.dismissedUntil, 'reminder time kept');
+  const b = drive(same, [['publishRelease', '1.2.0'], ['tick', 24 * 3600000 - 1], ['checkNow'], ['serverReply', 'newer']]).ctx;
+  eq(b.state, 'available', 'newer release ends the reminder'); eq(b.offered, '1.2.0', 'offered');
+  ok(chipButton(launcher(b)).includes('COINCUBE 1.2.0'), 'chip back for 1.2.0');
+});
+check('a failed or hung check from a pending offer keeps the offer', () => {
+  const t = step(M.reach('available'), 'tick', 24 * 3600000).ctx;
+  const o = step(t, 'serverReply', 'offline');
+  eq(o.ctx.state, 'available'); eq(o.effects, [], 'silent background failure'); eq(o.ctx.offered, '1.1.0', 'offer kept');
+  const h = step(step(t, 'tick', 19999).ctx, 'tick', 1);
+  eq(h.ctx.state, 'available'); eq(h.effects, ['check:timeout'], 'silent timeout');
+  refused(h.ctx, 'serverReply', 'newer');
+  const m = step(step(M.reach('remind-later'), 'checkNow').ctx, 'serverReply', 'offline');
+  eq(m.ctx.state, 'remind-later'); ok(m.effects.includes('announce:polite:Couldn’t reach the update server'), 'manual failure announced');
+  const mt = step(step(step(M.reach('available'), 'checkNow').ctx, 'tick', 19999).ctx, 'tick', 1);
+  eq(mt.ctx.state, 'available', 'manual timeout keeps the offer'); ok(mt.effects.includes('check:timeout'), 'timed out');
+});
+check('a withdrawn offer returns to up-to-date; downloading ends an in-place check; auto-check off stops it', () => {
+  const w = step(step(M.reach('available'), 'checkNow').ctx, 'serverReply', 'same').ctx;
+  eq(w.state, 'up-to-date'); eq(w.offered, null, 'offer withdrawn');
+  const dl = step(step(M.reach('available'), 'checkNow').ctx, 'download').ctx;
+  eq(dl.state, 'downloading'); refused(dl, 'serverReply', 'newer');
+  const off = step(step(M.reach('available'), 'tick', 24 * 3600000).ctx, 'setAutoCheck', false).ctx;
+  refused(off, 'serverReply', 'newer');
+  ok(!drive(off, [['tick', 3 * 24 * 3600000]]).effects.includes('network:check'), 'no background check with automatic checks off');
+});
+
 group('Downloading and cancel');
 check('download progress shows on the chip and the panel', () => {
   const c = M.reach('downloading');
