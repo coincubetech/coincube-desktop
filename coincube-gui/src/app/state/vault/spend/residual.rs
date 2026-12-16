@@ -223,7 +223,7 @@ pub(crate) mod tests {
             "Add these coins too",
             "Leave these 2 coins on revealed addresses",
         ] {
-            assert!(shown.contains(needle), "{needle} missing");
+            assert!(shown.contains(needle), "{} missing", needle);
         }
         let short = coins[1].address.to_string();
         assert!(shown.contains(&format!("{}…", &short[..7])));

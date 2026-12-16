@@ -738,15 +738,17 @@ pub(crate) mod tests {
     /// Keychain name, and no claim of being quantum-proof.
     fn assert_copy_rules(panel: &Panel) {
         for string in panel.strings() {
-            assert!(!string.contains("Keychain"), "retired name in {string:?}");
+            assert!(!string.contains("Keychain"), "retired name in {:?}", string);
             let lower = string.to_lowercase();
             assert!(
                 !lower.contains("quantum-proof"),
-                "claims quantum-proof: {string:?}"
+                "claims quantum-proof: {:?}",
+                string
             );
             assert!(
                 !lower.contains("quantum proof"),
-                "claims quantum-proof: {string:?}"
+                "claims quantum-proof: {:?}",
+                string
             );
         }
     }

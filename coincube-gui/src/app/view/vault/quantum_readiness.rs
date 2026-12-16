@@ -308,7 +308,7 @@ mod tests {
             "Not checked",
             "Classical ECIES — PQ upgrade planned",
         ] {
-            assert!(failed.contains(needle), "{needle}");
+            assert!(failed.contains(needle), "{}", needle);
         }
 
         let taproot = draw(build_panel(
@@ -324,7 +324,7 @@ mod tests {
             "Keep this Vault for history",
             "Taproot",
         ] {
-            assert!(taproot.contains(needle), "{needle}");
+            assert!(taproot.contains(needle), "{}", needle);
         }
         for inspection in [&loading, &failed, &taproot] {
             assert!(!inspection.contains("Keychain"));

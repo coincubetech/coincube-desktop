@@ -939,7 +939,11 @@ mod chain_tests {
             let shown = draw(&state);
             assert!(shown.contains("Identity and policy"));
             for hidden in ["Quantum readiness", "Script type", OFF_CHAIN_STATUS] {
-                assert!(!shown.contains(hidden), "{hidden} shown with the flag off");
+                assert!(
+                    !shown.contains(hidden),
+                    "{} shown with the flag off",
+                    hidden
+                );
             }
             let legacy = WalletSettingsState::new(
                 dir.clone(),
@@ -979,7 +983,7 @@ mod chain_tests {
             OFF_CHAIN_STATUS,
             "Checked at block 874,312",
         ] {
-            assert!(shown.contains(needle), "{needle} missing");
+            assert!(shown.contains(needle), "{} missing", needle);
         }
         assert!(!shown.contains("Keychain"));
         // The cache's tip (0) differs from the checked block: refresh.
