@@ -7,8 +7,9 @@
 //! accompanying standalone workspace.
 //!
 //! Public API:
-//! - [`config::SparkConfig`]: reads `BREEZ_API_KEY` from env at build
-//!   time.
+//! - [`config::SparkConfig`]: finds the Breez API key at run time
+//!   (`BREEZ_API_KEY`, then a `breez-api-key` file beside the executable,
+//!   then the transitional compile-time value).
 //! - [`assets::SparkAsset`]: placeholder asset registry — BTC and
 //!   Lightning only for now.
 //! - [`client::SparkClient`]: cloneable subprocess handle, async

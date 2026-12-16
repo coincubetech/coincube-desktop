@@ -46,7 +46,9 @@ Other test surfaces: `cargo test -p coincube-gui --features integration-tests` h
 
 ### `.env` is baked in at compile time
 
-`coincube-gui/build.rs` loads the repo-root `.env` (gitignored; template `.env.example`) and re-emits every key as `rustc-env`, so `COINCUBE_API_URL`, `COINCUBE_CONNECT_GRPC_URL`, `BREEZ_API_KEY`, `COINCUBE_PASSKEY_RP_ID`, `COINCUBE_ENABLE_PASSKEY`, etc. are read via `env!`/`option_env!`. Changing `.env` requires a rebuild; `main.rs` also loads `.env` at runtime and runtime values win. Release builds panic at compile time if `COINCUBE_API_URL` is unset. Product feature flags are `const`s in `coincube-gui/src/feature_flags.rs` driven by these keys — they are not Cargo features (the only Cargo feature in the gui is `integration-tests`).
+`coincube-gui/build.rs` loads the repo-root `.env` (gitignored; template `.env.example`) and re-emits every key as `rustc-env`, so `COINCUBE_API_URL`, `COINCUBE_CONNECT_GRPC_URL`, `COINCUBE_PASSKEY_RP_ID`, `COINCUBE_ENABLE_PASSKEY`, etc. are read via `env!`/`option_env!`. Changing `.env` requires a rebuild. Debug builds also load `.env` at runtime in `main.rs` (release builds never do), and runtime values win where the code reads the variable at runtime, as `COINCUBE_API_URL` does. Release builds panic at compile time if `COINCUBE_API_URL` is unset. Product feature flags are `const`s in `coincube-gui/src/feature_flags.rs` driven by these keys — they are not Cargo features (the only Cargo feature in the gui is `integration-tests`).
+
+`BREEZ_API_KEY` is the exception: it is looked up at **run time** — process environment, then a `breez-api-key` file beside the executable (`Contents/Resources` in a macOS bundle), then the compile-time value as a transitional fallback (`coincube-gui/src/app/breez_spark/config.rs`). Release builds compile without it; debug and test builds still fall back to `DUMMY_BREEZ_API_KEY`, so test commands need no key. See `docs/SPARK_WALLET.md#breez-api-key`.
 
 ## Architecture
 
