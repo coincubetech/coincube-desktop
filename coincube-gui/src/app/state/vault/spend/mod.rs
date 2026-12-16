@@ -1,3 +1,5 @@
+mod residual;
+pub use residual::ResidualGate;
 mod step;
 
 use std::collections::HashSet;

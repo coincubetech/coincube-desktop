@@ -331,6 +331,7 @@ impl Fixture {
                 false,
                 // Advanced open, so the imported-wallet check sees its body.
                 scenario == "wallet_imported",
+                None,
             ),
             "node_local" => node_panel(self, false),
             "node_offline" => node_panel(self, true),
