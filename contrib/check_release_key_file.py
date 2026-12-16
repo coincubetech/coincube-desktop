@@ -6,8 +6,8 @@
 The expected key is read from BREEZ_API_KEY and is never printed. The check
 fails unless <stage-directory>/breez-api-key is a regular file whose trimmed
 content is non-empty and equals the key, and no other member of the tarball
-contains the key. The debug placeholder DUMMY_BREEZ_API_KEY (what releases.yml
-sets on a manual run) is refused: a tarball holding it would pass every other
+contains the key. The debug placeholder DUMMY_BREEZ_API_KEY (what
+releases.yml sets on a manual run) is refused: a tarball holding it would pass every other
 check and ship a Spark wallet that cannot authenticate. A tarball without the file ships a Spark wallet that reports
 "not configured" (docs/SPARK_WALLET.md#breez-api-key), and a binary that
 contains the key cannot be reproduced without it.

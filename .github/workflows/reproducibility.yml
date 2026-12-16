@@ -173,6 +173,12 @@ jobs:
           cp a/build-info.txt report/build-info-a.txt
           cp b/build-info.txt report/build-info-b.txt
           for f in $DIFFER; do
+            # The tarball repeats the binaries; when one of them already
+            # differs, its report says the same at the cost of a second run.
+            if [ "$f" = "coincube-desktop-check-$TARGET.tar.gz" ] && [ "$DIFFER" != "$f" ]; then
+              echo "### $f (skipped: a binary inside it already differs)" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
             status=0
             timeout 20m diffoscope --max-report-size 104857600 --max-text-report-size 10485760 \
               --html "report/$f.html" --text "report/$f.txt" "a/$f" "b/$f" || status=$?
