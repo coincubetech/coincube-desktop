@@ -13,9 +13,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_LTO: true
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-  # BREEZ_API_KEY is set only on the jobs that use it: `build` compiles it
-  # into the Linux and macOS packages (transitional), and the Windows
-  # packaging and verify jobs write and check the MSI's breez-api-key file.
+  # BREEZ_API_KEY is set only on the jobs that write or check a breez-api-key
+  # file: `build` (Linux tarball, macOS bundle) and the Windows packaging and
+  # verify jobs. No nightly binary is compiled with it.
   # The API URL and passkey flags come from contrib/release/build.env, loaded
   # by the `Load build settings` step of every job that compiles. Without
   # them the nightly DMG is the one artifact people actually install with the
@@ -62,6 +62,8 @@ jobs:
     # Empty on Linux, where it is not read.
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+      # Written into the Linux tarball and the macOS bundle as breez-api-key;
+      # each leg's build step empties it, so no binary is compiled with it.
       BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
 
     strategy:
@@ -161,8 +163,13 @@ jobs:
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config protobuf-compiler libdbus-1-dev libwebkit2gtk-4.1-dev
 
+      # Built without the Breez API key: the gui reads it at run time from
+      # the breez-api-key file the package step writes, so no Linux binary
+      # carries it.
       - name: Build Linux binaries
         if: matrix.platform == 'linux'
+        env:
+          BREEZ_API_KEY: ""
         run: |
           cargo build --package coincube-gui --bin coincube --profile minimal --target ${{ matrix.target }} --locked
           cargo build --package coincube-mcp --features adapter --profile minimal --target ${{ matrix.target }} --locked
@@ -173,7 +180,8 @@ jobs:
       # Both binaries ship inside one archive, in one directory. Two loose
       # assets would let a user extract them to different places and reproduce
       # the "Spark is not configured" bug the packaging fixes — the gui only
-      # finds the bridge as a sibling of its own executable. The tarball keeps
+      # finds the bridge as a sibling of its own executable, and reads
+      # breez-api-key from beside it too. The tarball keeps
       # executable permissions intact and is uploaded directly without a ZIP.
       - name: Package Linux archive
         if: matrix.platform == 'linux'
@@ -184,10 +192,19 @@ jobs:
           cp target/${{ matrix.target }}/minimal/coincube-mcp "$stage/"
           cp coincube-spark-bridge/target/${{ matrix.target }}/minimal/coincube-spark-bridge "$stage/"
           cp LICENCE README.md "$stage/"
+          printf '%s\n' "$BREEZ_API_KEY" > "$stage/breez-api-key"
+          chmod 644 "$stage/breez-api-key"
           tar czf "$stage.tar.gz" "$stage"
 
-          tar tzf "$stage.tar.gz" | grep -q "^$stage/coincube-spark-bridge$" \
-            || { echo "coincube-spark-bridge missing from $stage.tar.gz"; tar tzf "$stage.tar.gz"; exit 1; }
+          for member in coincube-spark-bridge breez-api-key; do
+            tar tzf "$stage.tar.gz" | grep -qx "$stage/$member" \
+              || { echo "$member missing from $stage.tar.gz"; tar tzf "$stage.tar.gz"; exit 1; }
+          done
+          # Fails unless breez-api-key holds the key (not empty, not the
+          # placeholder) and no other file in the tarball contains it. A
+          # tarball without it ships a Spark wallet that reports "not
+          # configured".
+          python3 contrib/check_release_key_file.py "$stage.tar.gz" "$stage"
 
           # It execs and answers on the protocol — no API key, no mnemonic and
           # no network; stdin EOF ends the run.
@@ -226,8 +243,13 @@ jobs:
           echo "$P12_BASE64" | base64 --decode > cert.p12
           echo "$P12_PASSWORD" > cert.pass
 
+      # Built without the Breez API key: the gui reads it at run time from
+      # the breez-api-key file the next step puts in the bundle, so no macOS
+      # binary carries it.
       - name: Build Coincube (macOS ${{ matrix.arch }})
         if: matrix.platform == 'macos'
+        env:
+          BREEZ_API_KEY: ""
         run: |
           rustup target add ${{ matrix.target }}
           PROTOC="$(brew --prefix)/bin/protoc"
@@ -298,6 +320,15 @@ jobs:
           # docs/MACOS_KEYCHAIN_ENTITLEMENT.md §4. The profile is sealed by the
           # signature, so it has to be in place before the signing step.
           cp contrib/release/macos/embedded.provisionprofile COINCUBE.app/Contents/embedded.provisionprofile
+
+          # The Breez API key, read by the gui at run time
+          # (docs/SPARK_WALLET.md#breez-api-key). In Resources/, not MacOS/:
+          # Contents/MacOS is a nested-code location, where a data file gets
+          # its signature in extended attributes that copying and archiving
+          # can drop (Apple TN2206). Sealed by the signature, so it too has to
+          # be in place before signing.
+          printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key
+          chmod 644 COINCUBE.app/Contents/Resources/breez-api-key
 
       # rcodesign's XML parser accepts things Apple's AMFI parser rejects —
       # most easily a double hyphen inside a comment, which XML forbids. CI
@@ -504,6 +535,17 @@ jobs:
           P12_FILE: cert.p12
           P12_PASSWORD_FILE: cert.pass
         run: contrib/release/macos/run-signed-device-secret-tests.sh
+
+      # A bundle without the key file ships a Spark wallet that reports "not
+      # configured", and codesign, notarization and the bridge check above
+      # all pass on it. Fails too if any file in the bundle contains the key,
+      # or if the key is empty or the DUMMY_BREEZ_API_KEY placeholder.
+      - name: Verify Breez key file is bundled (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          python3 contrib/check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key
+          codesign --verify --strict COINCUBE.app \
+            || { echo "the bundle signature does not verify (is the key file sealed?)"; exit 1; }
 
       - name: Notarize and staple app
         if: matrix.platform == 'macos'
