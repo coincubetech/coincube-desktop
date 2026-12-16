@@ -58,10 +58,14 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 export TZ=UTC LC_ALL=C
 
 # The cc crate also reads per-target and host variants (TARGET_CFLAGS,
-# CFLAGS_x86_64_unknown_linux_gnu, HOST_CXXFLAGS, ...).
+# CFLAGS_x86_64_unknown_linux_gnu, HOST_CXXFLAGS, ...), and the vendored
+# OpenSSL's Configure reads CPPFLAGS, LDFLAGS and LDLIBS. (A hyphenated
+# CFLAGS_x86_64-unknown-linux-gnu cannot be listed or unset from bash; none is
+# set on the CI runners.)
 # shellcheck disable=SC2207  # environment variable names contain no spaces
 cc_flag_vars=($(compgen -e | grep -E '^((TARGET|HOST)_)?C(XX)?FLAGS(_.+)?$' || true))
-for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS ${cc_flag_vars[@]+"${cc_flag_vars[@]}"}; do
+for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CPPFLAGS LDFLAGS LDLIBS \
+  ${cc_flag_vars[@]+"${cc_flag_vars[@]}"}; do
   if [ -n "${!var:-}" ]; then
     echo "warning: ignoring $var from the environment: the release recipe sets its own" >&2
   fi
