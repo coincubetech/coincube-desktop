@@ -1,0 +1,21 @@
+name: Load build settings
+description: >-
+  Validate contrib/release/build.env and export its settings to later steps of
+  the job. That file is the single source of truth for the build settings CI
+  compiles into COINCUBE Desktop (API URL and passkey flags); they used to be
+  repository Actions variables, which nobody outside the repository can see.
+inputs:
+  root:
+    description: Checkout to read contrib/release/build.env from.
+    required: false
+    default: .
+runs:
+  using: composite
+  steps:
+    - name: Export contrib/release/build.env
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      run: |
+        # windows-latest has `python`, not `python3`, on Git Bash's PATH.
+        py=$(command -v python3 || command -v python) || { echo "no python on PATH"; exit 1; }
+        "$py" contrib/release/load_build_env.py --github-env

@@ -37,9 +37,8 @@ concurrency:
   group: batch-${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'edited' && github.event.changes.base == null && github.run_id || 'candidate' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  COINCUBE_ENABLE_PASSKEY: ${{ vars.COINCUBE_ENABLE_PASSKEY }}
-  COINCUBE_PASSKEY_RP_ID: ${{ vars.COINCUBE_PASSKEY_RP_ID }}
+# Build settings (passkey flags) come from contrib/release/build.env, loaded
+# by the job's `Load build settings` step.
 
 jobs:
   # Explicit package/filter: default workspace members must not determine this
@@ -56,6 +55,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
       - name: Verify exact checked-out revision
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

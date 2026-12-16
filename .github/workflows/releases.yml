@@ -20,23 +20,13 @@ env:
   CARGO_PROFILE_RELEASE_LTO: true
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
   BREEZ_API_KEY: ${{ github.event_name == 'push' && secrets.BREEZ_API_KEY || 'DUMMY_BREEZ_API_KEY' }}
-  COINCUBE_API_URL: ${{ vars.COINCUBE_API_URL }}
-  # Build-time passkey flags. Read via `option_env!`, so they have to reach
-  # rustc through the process environment — `.env` is gitignored and does not
-  # exist on a runner, so `coincube-gui/build.rs` forwards nothing here.
-  #
-  # Workflow-level, not step-level: `env` at this scope merges with the
-  # step-level blocks (`PROTOC`, `TMPDIR`), so the macOS build step inherits
-  # both without touching them.
-  #
-  # These must be **repo-level** Actions variables. Mapped under an Environment
-  # instead, a job with no `environment:` key cannot see them, `${{ vars.X }}`
-  # expands to the empty string, and the runner exports the variable anyway —
-  # which `option_env!` reports as `Some("")`, not `None`. The `const _: () =
-  # assert!` in `coincube-gui/src/feature_flags.rs` fails the build in that
-  # case rather than shipping a binary whose RP id never matches the AASA.
-  COINCUBE_ENABLE_PASSKEY: ${{ vars.COINCUBE_ENABLE_PASSKEY }}
-  COINCUBE_PASSKEY_RP_ID: ${{ vars.COINCUBE_PASSKEY_RP_ID }}
+  # The API URL and passkey flags are compiled in (`env!`/`option_env!`), so
+  # they come from the tracked contrib/release/build.env, loaded by the `Load
+  # build settings` step of every job that compiles: anyone rebuilding a tag
+  # can see exactly what went into it. An empty passkey RP id with the flag on
+  # fails the build (the `const _: () = assert!` in
+  # coincube-gui/src/feature_flags.rs) rather than shipping a binary whose RP
+  # id never matches the AASA.
 
 jobs:
   release:
@@ -83,6 +73,11 @@ jobs:
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
 
       # Two LTO'd minimal-profile builds now share this runner (the gui and the
       # Spark bridge, which has its own target dir), on top of the restored
@@ -524,6 +519,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -909,6 +909,11 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
 
       - name: Download signed Windows MSI
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
