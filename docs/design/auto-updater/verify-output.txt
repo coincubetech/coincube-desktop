@@ -1,0 +1,98 @@
+Desktop auto-updater design: spec and mock verification (CDSK-70)
+
+Spec and mock declare the same states
+  ok    README lists the 16 state ids the mock declares, in the same order
+  ok    every declared state has a view in the mock, and no view is undeclared
+  ok    README state matrix has one row per fixture (23 with variants)
+  ok    the states the issue names all map to declared ids
+
+Spec copy, primary action and result match what the mock renders
+  ok    idle: chip, panel title, status line, primary action, result
+  ok    manual: chip, panel title, status line, primary action, result
+  ok    background: chip, panel title, status line, primary action, result
+  ok    autooff: chip, panel title, status line, primary action, result
+  ok    available.shown: chip, panel title, status line, primary action, result
+  ok    available.dismissed: chip, panel title, status line, primary action, result
+  ok    downloading: chip, panel title, status line, primary action, result
+  ok    verifying: chip, panel title, status line, primary action, result
+  ok    ready: chip, panel title, status line, primary action, result
+  ok    restarting: chip, panel title, status line, primary action, result
+  ok    blocked.psbt: chip, panel title, status line, primary action, result
+  ok    blocked.send: chip, panel title, status line, primary action, result
+  ok    blocked.kit: chip, panel title, status line, primary action, result
+  ok    updated: chip, panel title, status line, primary action, result
+  ok    offline: chip, panel title, status line, primary action, result
+  ok    paused: chip, panel title, status line, primary action, result
+  ok    verifyfail.signature: chip, panel title, status line, primary action, result
+  ok    verifyfail.checksum: chip, panel title, status line, primary action, result
+  ok    readonly.mac-dmg: chip, panel title, status line, primary action, result
+  ok    readonly.mac-perm: chip, panel title, status line, primary action, result
+  ok    readonly.linux-nix: chip, panel title, status line, primary action, result
+  ok    readonly.linux-pkg: chip, panel title, status line, primary action, result
+  ok    rolledback: chip, panel title, status line, primary action, result
+  ok    every line of body copy quoted in the spec is on the boards
+
+Mock surfaces
+  ok    mock.html is self-contained (no http or https reference anywhere)
+  ok    page has the state selector, both chrome boards and the About board
+  ok    selector (rail and narrow-page select) offers every fixture state
+  ok    one chrome slot: the chip sits left of the fixed controls in the Launcher and in a Cube
+  ok    chrome shows nothing when up to date, checking, offline or dismissed
+  ok    chip labels and tones match the design
+  ok    About: Software update and the automatic-check toggle sit above Build provenance
+  ok    narrow window: chip keeps icon, tooltip and accessible name, drops its words, keeps the progress line
+
+Checks: manual and silent background
+  ok    manual check that finds a release: Checking… in About only, then the chip appears
+  ok    manual check with nothing newer returns to up to date with a fresh time
+  ok    manual check offline: result stays in About with Try again; no chip; last-check date unchanged
+  ok    background check is silent while running and opens no panel when it finds a release
+  ok    failed background check is silent: no chip, no offline state, only the stale date
+  ok    automatic checks off: no background check runs; manual check still works; toggle returns to idle
+
+Update available and remind later
+  ok    available: highlights, release notes link, Download update and Not now
+  ok    Not now hides the chip in both contexts; About keeps the update, its dot and Download
+  ok    the chip returns on the next launch; downloading from About also brings it back
+
+Download, cancel and offline retry
+  ok    download runs in the background with progress on the chip and in About
+  ok    Cancel download: one click, no confirmation, partial file deleted, back to available
+  ok    connection drops mid-download: paused in warn tone, file kept, resumes by itself or on request
+  ok    quitting during a download discards it; the next launch starts from available
+
+Verifying, staging and Restart to update
+  ok    download → verifying (no actions) → staged; nothing is installed yet
+  ok    quitting does not install a staged update; Later only closes the panel
+  ok    only Restart to update installs: restart → restarting → updated, toast once
+  ok    Windows: the installer permission prompt is announced before and during restart, and nowhere on macOS
+  ok    install that does not complete: old version kept, Try again returns to ready
+
+Restart refusal during signing, send/broadcast and Recovery Kit changes
+  ok    PSBT signing: Restart to update is disabled, not hidden; pressing it is refused; it comes back without restarting
+  ok    Send / broadcast: Restart to update is disabled, not hidden; pressing it is refused; it comes back without restarting
+  ok    Recovery Kit change: Restart to update is disabled, not hidden; pressing it is refused; it comes back without restarting
+  ok    state is checked again at action time: an operation that starts as Restart is pressed still blocks it
+  ok    Try again after a failed install is held by the same guard
+
+Verification failure: no bypass
+  ok    signature failure: file deleted, assertive warning, no retry and no way to install
+  ok    checksum failure: one Download again, and a second failure removes it
+  ok    a retry that verifies is staged like any other download
+
+Read-only and package-managed installs: guidance instead of a download
+  ok    macOS: run from disk image: found before any download; panel explains; no Download action
+  ok    macOS: /Applications not writable: found before any download; panel explains; no Download action
+  ok    Linux: Nix: found before any download; panel explains; no Download action
+  ok    Linux: package manager: found before any download; panel explains; no Download action
+  ok    package commands: only the Nix variant shows one, and the fixtures flag it as a placeholder
+  ok    Windows never shows the read-only state: it updates through its installer
+
+Page wiring, driven through stand-in DOM objects (no browser)
+  ok    page opens on the fixture named in the URL and paints the selector, three boards, notes and copy table
+  ok    clicks, the selector, the toggle and Esc reach the model and repaint
+
+Spec sections
+  ok    README records placement, platform guidance, proposals and open questions
+
+All 71 checks passed.

@@ -1,0 +1,566 @@
+#!/usr/bin/env node
+/*
+ * Checks the Desktop auto-updater design (CDSK-70) from the terminal.
+ *
+ *   node docs/design/auto-updater/verify.js
+ *
+ * It needs Node only: no browser, release server, device or npm package.
+ * It reads README.md (the spec) and mock.html (the mock), runs the mock's own
+ * model and static fixtures in a Node VM, and checks that
+ *   1. the state ids, copy, primary actions and results in the spec match the mock;
+ *   2. the mock exposes the state selector, both chrome contexts and About;
+ *   3. simulated checks, cancel, staging, restart refusal and the failure and
+ *      fallback cases behave as the spec says.
+ * It also compares its own output with verify-output.txt, so the committed
+ * transcript cannot go stale. After an intended change, refresh it with
+ *   node docs/design/auto-updater/verify.js --update-output
+ */
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const DIR = __dirname;
+const read = name => fs.readFileSync(path.join(DIR, name), 'utf8');
+const readme = read('README.md');
+const html = read('mock.html');
+
+const lines = [];
+let passed = 0, failed = 0;
+function say(line){ lines.push(line); console.log(line); }
+function section(title){ say(''); say(title); }
+function check(name, fn){
+  try { fn(); passed += 1; say('  ok    ' + name); }
+  catch (err) { failed += 1; say('  FAIL  ' + name); say('        ' + String(err.message).split('\n').join('\n        ')); }
+}
+const same = (actual, expected, what) => assert.strictEqual(actual, expected, `${what}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+const list = a => JSON.stringify(Array.from(a));
+
+say('Desktop auto-updater design: spec and mock verification (CDSK-70)');
+
+/* ---------- load the mock: fixtures block and model, no DOM ---------- */
+const fixturesSrc = /<script type="application\/json" id="fixtures">([\s\S]*?)<\/script>/.exec(html);
+const scriptSrc = /<script id="mock-script">([\s\S]*?)<\/script>/.exec(html);
+if (!fixturesSrc || !scriptSrc) { say('  FAIL  mock.html must contain #fixtures and #mock-script'); process.exit(1); }
+const fixtures = JSON.parse(fixturesSrc[1]);
+const sandbox = { CDSK70_FIXTURES: fixtures };
+vm.runInNewContext(scriptSrc[1], sandbox, { filename: 'mock.html#mock-script' });
+const M = sandbox.CDSK70_MOCK;
+const NEW = fixtures.app.offered, CUR = fixtures.app.current;
+
+/* helpers over the model */
+function at(fixtureId, opts){
+  const p = fixtureId.split('.');
+  const ui = M.createUi();
+  M.dispatch(ui, { type: 'select', state: p[0], variant: p[1] });
+  assert.ok(!ui.rejected, 'selector rejected ' + fixtureId);
+  Object.entries(opts || {}).forEach(([k, v]) => {
+    if (k === 'plat') M.dispatch(ui, { type: 'setPlatform', value: v });
+    else if (k === 'win') M.dispatch(ui, { type: 'setWindow', value: v });
+    else M.dispatch(ui, { type: 'setEnv', key: k, value: v });
+    assert.ok(!ui.rejected, `could not set ${k}=${v}`);
+  });
+  return ui;
+}
+const go = (ui, type, extra) => M.dispatch(ui, Object.assign({ type }, extra || {}));
+const env = (ui, key, value) => go(ui, 'setEnv', { key, value });
+const d = ui => M.describe(ui);
+const labels = acts => acts.map(a => a.label);
+const chipIn = h => (/<button[^>]*data-chip="[LC]"[^>]*>[\s\S]*?<\/button>/.exec(h) || [null])[0];
+const CHIP_STATES = ['available', 'downloading', 'verifying', 'ready', 'blocked', 'paused', 'verifyfail', 'readonly', 'rolledback'];
+const QUIET_STATES = ['idle', 'manual', 'background', 'autooff', 'updated', 'offline'];
+
+/* ---------- parse the spec ---------- */
+function block(name){
+  const m = new RegExp(`<!-- ${name}:begin -->([\\s\\S]*?)<!-- ${name}:end -->`).exec(readme);
+  assert.ok(m, `README.md has no "${name}" block`);
+  return m[1];
+}
+function rows(name){
+  return block(name).split('\n').filter(l => /^\| `/.test(l)).map(l => l.replace(/^\|\s*/, '').replace(/\s*\|\s*$/, '').split(/\s+\|\s+/));
+}
+const unTick = s => s.replace(/^`|`$/g, '');
+
+section('Spec and mock declare the same states');
+const specStates = rows('state-ids').map(r => unTick(r[0]));
+const matrix = rows('state-matrix');
+check(`README lists the ${fixtures.states.length} state ids the mock declares, in the same order`, () => {
+  same(list(specStates), list(fixtures.states.map(s => s.id)), 'state ids');
+});
+check('every declared state has a view in the mock, and no view is undeclared', () => {
+  same(list(Array.from(M.views).sort()), list(fixtures.states.map(s => s.id).sort()), 'views');
+});
+check(`README state matrix has one row per fixture (${M.fixtureIds().length} with variants)`, () => {
+  same(list(matrix.map(r => unTick(r[0]))), list(M.fixtureIds()), 'fixture ids');
+});
+check('the states the issue names all map to declared ids', () => {
+  const need = ['idle', 'manual', 'background', 'available', 'available.dismissed', 'downloading', 'verifying', 'ready', 'blocked.psbt', 'blocked.send', 'blocked.kit', 'offline', 'paused', 'verifyfail.signature', 'verifyfail.checksum', 'readonly.mac-dmg', 'readonly.mac-perm', 'readonly.linux-nix', 'readonly.linux-pkg'];
+  const have = new Set(M.fixtureIds().concat(fixtures.states.map(s => s.id)));
+  need.forEach(id => assert.ok(have.has(id), 'missing ' + id));
+});
+
+section('Spec copy, primary action and result match what the mock renders');
+function primaryCell(p){
+  if (!p) return 'None';
+  return p.label + (p.disabled ? ' (disabled)' : '') + (p.ext ? ' (opens browser)' : '');
+}
+function afterPrimary(ui){
+  const p = d(ui).primary;
+  if (p && p.do && !p.disabled) go(ui, p.do);
+  else if (p && p.ext) go(ui, 'external', { ext: p.ext, label: p.label });
+  else go(ui, 'advance');
+  return ui.state;
+}
+matrix.forEach(r => {
+  const id = unTick(r[0]);
+  check(`${id}: chip, panel title, status line, primary action, result`, () => {
+    same(r.length, 7, 'matrix columns');
+    const ui = at(id), v = d(ui);
+    same(v.id, id, 'fixture id');
+    same(r[1], v.name, 'state name');
+    same(r[2], v.chip ? v.chip.label : '—', 'chip');
+    same(r[3], v.panelTitle || '—', 'panel title');
+    same(r[4], v.status || '—', 'status line');
+    same(r[5], primaryCell(v.primary), 'primary action');
+    const next = /`([a-z]+)`/.exec(r[6]);
+    assert.ok(next, 'the Result cell must start with a state id');
+    same(afterPrimary(ui), next[1], 'state after the primary action or the next event');
+    if (v.primary && v.chip && !v.overlay && !v.primary.disabled) assert.ok(labels(v.panelActions).includes(v.primary.label), 'the chip panel offers the same action as About');
+  });
+});
+check('every line of body copy quoted in the spec is on the boards', () => {
+  const parts = block('state-copy').split(/^#### /m).slice(1);
+  same(list(parts.map(p => unTick(p.split('\n')[0].trim()))), list(M.fixtureIds()), 'copy sections');
+  let n = 0;
+  parts.forEach(p => {
+    const id = unTick(p.split('\n')[0].trim());
+    const ui = at(id);
+    const hay = M.text(M.html.launcher(ui)) + ' ' + M.text(M.html.about(ui));
+    p.split('\n').filter(l => l.startsWith('> ')).forEach(l => {
+      n += 1;
+      assert.ok(hay.includes(l.slice(2).trim()), `${id}: not in the mock: ${l.slice(2)}`);
+    });
+  });
+  assert.ok(n >= M.fixtureIds().length, 'expected quoted copy for every fixture');
+});
+
+section('Mock surfaces');
+check('mock.html is self-contained (no http or https reference anywhere)', () => {
+  assert.ok(!/https?:\/\//i.test(html), 'found an absolute URL');
+  assert.ok(!/<link\b|@import|\bsrc=/i.test(html), 'found an external resource tag');
+});
+check('page has the state selector, both chrome boards and the About board', () => {
+  ['id="rail"', 'id="pickSel"', 'id="fLaunch" data-context="launcher"', 'id="fCube" data-context="cube"', 'id="fSet" data-context="about"', 'id="sim"', 'id="winSeg"', 'id="platSeg"', 'aria-live="polite"', 'aria-live="assertive"']
+    .forEach(s => assert.ok(html.includes(s), 'missing ' + s));
+});
+check('selector (rail and narrow-page select) offers every fixture state', () => {
+  const ui = M.createUi();
+  const rail = M.html.rail(ui), pick = M.html.pick(ui);
+  fixtures.states.forEach(s => {
+    assert.ok(rail.includes(`data-state="${s.id}"`), 'rail lacks ' + s.id);
+    assert.ok(pick.includes(`<option value="${s.id}"`), 'select lacks ' + s.id);
+  });
+  ['available', 'blocked', 'verifyfail', 'readonly'].forEach(s => assert.ok(M.html.variant(at(s)).includes('data-seg="variant"'), s + ' has no variant control'));
+});
+check('one chrome slot: the chip sits left of the fixed controls in the Launcher and in a Cube', () => {
+  M.fixtureIds().filter(id => CHIP_STATES.includes(id.split('.')[0]) && id !== 'available.dismissed').forEach(id => {
+    const ui = at(id);
+    const L = M.html.launcher(ui), C = M.html.cube(ui);
+    const order = (h, marks) => marks.map(m => h.indexOf(m));
+    const l = order(L, ['data-slot="update-chip"', 'data-chip="L"', '<b>Connect</b>', '<span>Settings</span>']);
+    const c = order(C, ['data-slot="update-chip"', 'data-chip="C"', 'class="ico"', '<b>Connect</b>', '<span>Settings</span>']);
+    [l, c].forEach(o => assert.ok(o.every((x, i) => x >= 0 && (i === 0 || x > o[i - 1])), id + ': wrong slot order'));
+    const norm = h => chipIn(h).replace(/data-chip="[LC]"/, '').replace(/aria-controls="pop-[LC]"/, '').replace(/aria-expanded="(true|false)"/, '');
+    same(norm(L), norm(C), id + ' chip in both contexts');
+  });
+});
+check('chrome shows nothing when up to date, checking, offline or dismissed', () => {
+  QUIET_STATES.concat(['available.dismissed']).forEach(id => {
+    const ui = at(id);
+    assert.ok(!chipIn(M.html.launcher(ui)) && !chipIn(M.html.cube(ui)), id + ' draws a chip');
+    same(d(ui).navDot, id === 'available.dismissed', id + ' About dot');
+  });
+});
+check('chip labels and tones match the design', () => {
+  const want = { available: ['Update available', 'plain'], downloading: ['Updating 42%', 'plain'], verifying: ['Verifying update', 'plain'], ready: ['Restart to update', 'ready'], blocked: ['Restart to update', 'ready'], paused: ['Update paused', 'warn'], verifyfail: ['Update blocked', 'bad'], readonly: ['Update available', 'plain'], rolledback: ['Update didn’t install', 'warn'] };
+  Object.entries(want).forEach(([s, [label, tone]]) => { const c = d(at(s)).chip; same(c.label, label, s); same(c.tone, tone, s + ' tone'); });
+});
+check('About: Software update and the automatic-check toggle sit above Build provenance', () => {
+  const A = M.html.about(at('idle'));
+  const o = ['COINCUBE Desktop version', 'data-row="software-update"', 'data-row="auto-check"', 'data-row="build-provenance"', 'Component versions'].map(m => A.indexOf(m));
+  assert.ok(o.every((x, i) => x >= 0 && (i === 0 || x > o[i - 1])), 'row order');
+  assert.ok(/IP address and the version it runs/.test(M.text(A)), 'toggle says what the server sees');
+  assert.ok(/id="autochk"[^>]* checked/.test(A), 'toggle on');
+  assert.ok(!/id="autochk"[^>]* checked/.test(M.html.about(at('autooff'))), 'toggle off in autooff');
+});
+check('narrow window: chip keeps icon, tooltip and accessible name, drops its words, keeps the progress line', () => {
+  M.fixtureIds().filter(id => CHIP_STATES.includes(id.split('.')[0]) && id !== 'available.dismissed').forEach(id => {
+    const wide = chipIn(M.html.launcher(at(id))), narrow = chipIn(M.html.cube(at(id, { win: 'narrow' })));
+    assert.ok(/class="lbl"/.test(wide), id + ': desktop chip has words');
+    assert.ok(!/class="lbl"|class="meta"/.test(narrow), id + ': narrow chip still has words');
+    assert.ok(/<svg/.test(narrow) && /aria-label="[^"]+"/.test(narrow) && /title="[^"]+"/.test(narrow), id + ': narrow chip lost icon or name');
+  });
+  assert.ok(/class="bar"/.test(chipIn(M.html.launcher(at('downloading', { win: 'narrow' })))), 'progress line');
+  same(/aria-label="([^"]+)"/.exec(chipIn(M.html.launcher(at('available', { win: 'narrow' }))))[1], `Update available: COINCUBE ${NEW}`, 'accessible name');
+});
+
+section('Checks: manual and silent background');
+check('manual check that finds a release: Checking… in About only, then the chip appears', () => {
+  const ui = at('idle', { release: 'newer' });
+  go(ui, 'check');
+  same(ui.state, 'manual', 'state'); same(d(ui).chip, null, 'chip while checking');
+  same(d(ui).primary.label, 'Checking…', 'button'); same(d(ui).primary.disabled, true, 'button disabled');
+  go(ui, 'advance');
+  same(ui.state, 'available', 'state'); same(d(ui).chip.label, 'Update available', 'chip');
+  same(ui.announce.text, 'Update available', 'announcement'); same(ui.announce.level, 'polite', 'politeness');
+  same(ui.file, 'none', 'nothing downloads by itself');
+});
+check('manual check with nothing newer returns to up to date with a fresh time', () => {
+  const ui = at('offline', { network: 'online', release: 'none' });
+  go(ui, 'check'); go(ui, 'advance');
+  same(ui.state, 'idle', 'state'); same(d(ui).status, `COINCUBE is up to date. Checked ${fixtures.clock.checkedNow}.`, 'status');
+});
+check('manual check offline: result stays in About with Try again; no chip; last-check date unchanged', () => {
+  const ui = at('idle', { network: 'offline', release: 'newer' });
+  const before = ui.lastChecked = fixtures.clock.checkedBefore;
+  go(ui, 'check'); go(ui, 'advance');
+  same(ui.state, 'offline', 'state'); same(d(ui).chip, null, 'chip');
+  same(d(ui).status, `Couldn’t reach the update server. Last checked ${before}.`, 'status');
+  same(d(ui).primary.label, 'Try again', 'action');
+  env(ui, 'network', 'online'); go(ui, 'check'); go(ui, 'advance');
+  same(ui.state, 'available', 'retry after reconnecting');
+});
+check('background check is silent while running and opens no panel when it finds a release', () => {
+  const ui = at('idle', { release: 'newer' });
+  go(ui, 'backgroundCheck');
+  same(ui.state, 'background', 'state'); same(d(ui).chip, null, 'chip while checking');
+  go(ui, 'advance');
+  same(ui.state, 'available', 'state');
+  assert.ok(chipIn(M.html.launcher(ui)) && chipIn(M.html.cube(ui)), 'chip in both contexts');
+  assert.ok(!M.html.launcher(ui).includes('data-pop=') && !M.html.cube(ui).includes('data-pop='), 'panel stays closed');
+});
+check('failed background check is silent: no chip, no offline state, only the stale date', () => {
+  const ui = at('idle', { network: 'offline' });
+  ui.lastChecked = fixtures.clock.checkedBefore;
+  go(ui, 'backgroundCheck'); go(ui, 'advance');
+  same(ui.state, 'idle', 'state'); same(d(ui).chip, null, 'chip'); same(ui.announce.text, 'Showing state: Up to date', 'no new announcement');
+  assert.ok(d(ui).status.includes(fixtures.clock.checkedBefore), 'stale date shown');
+});
+check('automatic checks off: no background check runs; manual check still works; toggle returns to idle', () => {
+  const ui = at('idle');
+  go(ui, 'toggleAuto', { on: false });
+  same(ui.state, 'autooff', 'state');
+  go(ui, 'backgroundCheck');
+  same(ui.rejected, true, 'background check refused'); same(ui.state, 'autooff', 'state unchanged');
+  go(ui, 'check'); same(ui.state, 'manual', 'manual check');
+  go(ui, 'advance'); same(ui.state, 'autooff', 'back to automatic checks off');
+  go(ui, 'toggleAuto', { on: true }); same(ui.state, 'idle', 'toggle on');
+});
+
+section('Update available and remind later');
+check('available: highlights, release notes link, Download update and Not now', () => {
+  const v = d(at('available'));
+  fixtures.app.highlights.forEach(h => { assert.ok(v.panelText.includes(h), 'panel lacks highlight'); assert.ok(v.aboutText.includes(h), 'About lacks highlight'); });
+  same(list(labels(v.panelActions)), list(['Release notes', 'Download update', 'Not now']), 'panel actions');
+  same(v.panelActions[0].ext, 'release-notes', 'release notes leave the app');
+});
+check('Not now hides the chip in both contexts; About keeps the update, its dot and Download', () => {
+  const ui = at('available');
+  go(ui, 'notNow');
+  same(M.fixtureId(ui), 'available.dismissed', 'fixture');
+  assert.ok(!chipIn(M.html.launcher(ui)) && !chipIn(M.html.cube(ui)), 'chip hidden');
+  same(d(ui).navDot, true, 'About dot'); same(d(ui).primary.label, 'Download update', 'About action');
+  same(d(ui).status, `COINCUBE ${NEW} is available. You have ${CUR}.`, 'status');
+});
+check('the chip returns on the next launch; downloading from About also brings it back', () => {
+  const ui = at('available.dismissed');
+  go(ui, 'relaunch'); same(M.fixtureId(ui), 'available.shown', 'after relaunch');
+  const u2 = at('available.dismissed');
+  go(u2, 'download'); same(u2.state, 'downloading', 'state'); same(d(u2).chip.label, 'Updating 42%', 'chip');
+});
+
+section('Download, cancel and offline retry');
+check('download runs in the background with progress on the chip and in About', () => {
+  const ui = at('available');
+  go(ui, 'download');
+  const v = d(ui);
+  same(ui.state, 'downloading', 'state'); same(ui.file, 'partial', 'file'); same(v.chip.progress, true, 'chip progress line');
+  assert.ok(/role="progressbar"[^>]*aria-valuenow="42"/.test(M.html.launcher(ui)), 'panel progress bar');
+  assert.ok(/role="progressbar"[^>]*aria-valuenow="42"/.test(M.html.about(ui)), 'About progress bar');
+  same(v.version, CUR, 'installed version unchanged');
+});
+check('Cancel download: one click, no confirmation, partial file deleted, back to available', () => {
+  const ui = at('downloading');
+  same(list(labels(d(ui).panelActions)), list(['Cancel download']), 'panel actions');
+  go(ui, 'cancel');
+  same(ui.state, 'available', 'state'); same(ui.file, 'none', 'partial file'); same(ui.rejected, false, 'accepted');
+  go(ui, 'cancel'); same(ui.rejected, true, 'nothing left to cancel');
+});
+check('connection drops mid-download: paused in warn tone, file kept, resumes by itself or on request', () => {
+  const ui = at('downloading');
+  env(ui, 'network', 'offline');
+  same(ui.state, 'paused', 'state'); same(ui.file, 'partial', 'file kept'); same(d(ui).chip.tone, 'warn', 'tone');
+  same(ui.announce.text, 'Download stopped', 'announcement');
+  go(ui, 'advance'); same(ui.rejected, true, 'still offline');
+  env(ui, 'network', 'online'); same(ui.state, 'downloading', 'auto resume');
+  const u2 = at('paused'); go(u2, 'resume'); same(u2.state, 'downloading', 'Resume download');
+  const u3 = at('paused'); go(u3, 'cancel'); same(u3.state, 'available', 'cancel from paused'); same(u3.file, 'none', 'file deleted');
+});
+check('quitting during a download discards it; the next launch starts from available', () => {
+  const ui = at('downloading'); go(ui, 'relaunch');
+  same(ui.state, 'available', 'state'); same(ui.file, 'none', 'file');
+});
+
+section('Verifying, staging and Restart to update');
+check('download → verifying (no actions) → staged; nothing is installed yet', () => {
+  const ui = at('downloading');
+  go(ui, 'advance');
+  same(ui.state, 'verifying', 'state'); same(d(ui).panelActions.length, 0, 'panel actions'); same(d(ui).aboutActions.length, 0, 'About actions');
+  go(ui, 'advance');
+  same(ui.state, 'ready', 'state'); same(ui.file, 'staged', 'file'); same(ui.announce.text, 'Update ready to install', 'announcement');
+  same(d(ui).version, CUR, 'installed version unchanged'); same(d(ui).chip.tone, 'ready', 'chip tone');
+});
+check('quitting does not install a staged update; Later only closes the panel', () => {
+  const ui = at('ready');
+  go(ui, 'later'); same(ui.state, 'ready', 'Later'); assert.ok(chipIn(M.html.launcher(ui)), 'chip stays');
+  go(ui, 'relaunch');
+  same(ui.state, 'ready', 'state after relaunch'); same(d(ui).version, CUR, 'version after relaunch'); same(ui.file, 'staged', 'file');
+});
+check('only Restart to update installs: restart → restarting → updated, toast once', () => {
+  const ui = at('ready');
+  const reach = new Set();
+  ['advance', 'later', 'relaunch', 'toggleChip', 'escape', 'copy', 'check', 'backgroundCheck', 'download', 'tryAgain'].forEach(t => { const u = at('ready'); go(u, t, { where: 'L' }); reach.add(u.state); });
+  same(list(reach), list(['ready']), 'states reachable from ready without Restart to update');
+  go(ui, 'restart');
+  same(ui.state, 'restarting', 'state'); same(d(ui).overlay, true, 'window-wide screen'); same(d(ui).panelTitle, 'Restarting to update', 'title');
+  go(ui, 'advance');
+  same(ui.state, 'updated', 'state'); same(d(ui).version, NEW, 'installed version'); same(d(ui).toast, true, 'toast'); same(d(ui).chip, null, 'chip');
+  go(ui, 'relaunch'); same(ui.state, 'idle', 'second launch'); same(d(ui).toast, false, 'toast shows once'); same(d(ui).version, NEW, 'version kept');
+  go(ui, 'check'); go(ui, 'advance'); same(ui.state, 'idle', 'no update offered for the version just installed');
+});
+check('Windows: the installer permission prompt is announced before and during restart, and nowhere on macOS', () => {
+  const prompt = 'Windows will ask once for permission';
+  ['ready', 'restarting'].forEach(s => {
+    assert.ok(M.text(M.html.launcher(at(s, { plat: 'win' }))).includes(prompt), s + ' on Windows');
+    assert.ok(!M.text(M.html.launcher(at(s, { plat: 'mac' }))).includes(prompt), s + ' on macOS');
+  });
+  assert.ok(M.text(M.html.about(at('ready', { plat: 'win' }))).includes('Windows will ask once for permission to run the installer.'), 'About on Windows');
+  assert.ok(d(at('rolledback', { plat: 'win' })).panelText.includes('If you said No to the Windows permission prompt, try again and choose Yes.'), 'declined prompt');
+});
+check('install that does not complete: old version kept, Try again returns to ready', () => {
+  const ui = at('ready', { installResult: 'rolledback' });
+  go(ui, 'restart'); go(ui, 'advance');
+  same(ui.state, 'rolledback', 'state'); same(d(ui).version, CUR, 'version'); same(d(ui).chip.tone, 'warn', 'tone');
+  go(ui, 'tryAgain'); same(ui.state, 'ready', 'Try again');
+});
+
+section('Restart refusal during signing, send/broadcast and Recovery Kit changes');
+Object.keys(fixtures.operations).forEach(op => {
+  const f = fixtures.operations[op];
+  check(`${f.label}: Restart to update is disabled, not hidden; pressing it is refused; it comes back without restarting`, () => {
+    const ui = at('ready');
+    env(ui, 'op', op);
+    same(M.fixtureId(ui), 'blocked.' + op, 'fixture');
+    const v = d(ui);
+    [v.panelActions, v.aboutActions].forEach(a => { const r = a.find(x => x.label === 'Restart to update'); assert.ok(r, 'button hidden'); same(r.disabled, true, 'button disabled'); });
+    same(v.panelTitle, f.title, 'title'); same(v.status, f.status, 'status');
+    assert.ok(labels(v.panelActions).includes(f.go) && labels(v.aboutActions).includes(f.go), 'button to go to the operation');
+    go(ui, 'restart');
+    same(ui.rejected, true, 'refused'); same(ui.state, 'blocked', 'state'); same(d(ui).version, CUR, 'nothing installed');
+    env(ui, 'op', 'none');
+    same(ui.state, 'ready', 'state when the operation ends'); same(ui.announce.text, 'You can restart to update now.', 'announcement');
+    same(d(ui).primary.disabled, false, 'button enabled again');
+  });
+});
+check('state is checked again at action time: an operation that starts as Restart is pressed still blocks it', () => {
+  const ui = at('ready');
+  env(ui, 'opRace', true); env(ui, 'op', 'send');
+  same(ui.state, 'ready', 'the view has not seen the operation'); same(d(ui).primary.disabled, false, 'button still enabled');
+  go(ui, 'restart');
+  same(ui.rejected, true, 'refused at action time'); same(M.fixtureId(ui), 'blocked.send', 'fixture');
+  go(ui, 'advance'); same(ui.state, 'ready', 'operation ends');
+  go(ui, 'restart'); same(ui.state, 'restarting', 'restart once nothing is running');
+});
+check('Try again after a failed install is held by the same guard', () => {
+  const ui = at('rolledback', { op: 'kit' });
+  go(ui, 'tryAgain'); same(M.fixtureId(ui), 'blocked.kit', 'fixture');
+});
+
+section('Verification failure: no bypass');
+const BYPASS = /install|continue|anyway|skip|ignore|override|proceed|trust|restart/i;
+function noBypass(ui, allowed){
+  const v = d(ui);
+  v.panelActions.concat(v.aboutActions).forEach(a => {
+    assert.ok(allowed.includes(a.label), 'unexpected action: ' + a.label);
+    if (a.label !== 'Download again') assert.ok(!BYPASS.test(a.label), 'bypass wording: ' + a.label);
+  });
+  ['restart', 'download', 'resume', 'tryAgain', 'cancel', 'later'].forEach(t => {
+    const u = at(M.fixtureId(ui)); u.retriesLeft = ui.retriesLeft; go(u, t);
+    same(u.state, 'verifyfail', t + ' must not leave the failure state'); same(u.file, 'none', t + ' must not bring the file back');
+  });
+}
+check('signature failure: file deleted, assertive warning, no retry and no way to install', () => {
+  const ui = at('downloading', { verify: 'signature' });
+  go(ui, 'advance'); go(ui, 'advance');
+  same(M.fixtureId(ui), 'verifyfail.signature', 'fixture'); same(ui.file, 'none', 'file deleted');
+  same(ui.announce.level, 'assertive', 'announced assertively'); same(d(ui).chip.label, 'Update blocked', 'chip'); same(d(ui).version, CUR, 'version');
+  noBypass(ui, ['Copy details', 'What this means']);
+  go(ui, 'downloadAgain'); same(ui.rejected, true, 'no retry after a signature failure');
+  assert.ok(d(ui).panelText.includes('Install COINCUBE only from coincube.io.'), 'caution');
+});
+check('checksum failure: one Download again, and a second failure removes it', () => {
+  const ui = at('downloading', { verify: 'checksum' });
+  go(ui, 'advance'); go(ui, 'advance');
+  same(M.fixtureId(ui), 'verifyfail.checksum', 'fixture'); same(ui.file, 'none', 'file deleted');
+  noBypass(ui, ['Download again', 'Copy details', 'What this means']);
+  go(ui, 'downloadAgain'); same(ui.state, 'downloading', 'retry');
+  go(ui, 'advance'); go(ui, 'advance');
+  same(ui.state, 'verifyfail', 'second failure'); same(ui.file, 'none', 'file deleted again');
+  noBypass(ui, ['Copy details', 'What this means']);
+  go(ui, 'downloadAgain'); same(ui.rejected, true, 'no second retry');
+});
+check('a retry that verifies is staged like any other download', () => {
+  const ui = at('verifyfail.checksum');
+  go(ui, 'downloadAgain'); env(ui, 'verify', 'pass'); go(ui, 'advance'); go(ui, 'advance');
+  same(ui.state, 'ready', 'state'); same(ui.file, 'staged', 'file');
+});
+
+section('Read-only and package-managed installs: guidance instead of a download');
+Object.keys(fixtures.installs).filter(k => k !== 'writable').forEach(k => {
+  const r = fixtures.installs[k];
+  check(`${r.label}: found before any download; panel explains; no Download action`, () => {
+    const ui = at('idle', { release: 'newer', install: k });
+    go(ui, 'check'); go(ui, 'advance');
+    same(M.fixtureId(ui), 'readonly.' + k, 'fixture'); same(ui.file, 'none', 'nothing downloaded'); same(ui.plat, r.plat, 'platform');
+    const v = d(ui);
+    same(v.chip.label, 'Update available', 'chip'); same(v.panelTitle, r.title, 'title');
+    v.panelActions.concat(v.aboutActions).forEach(a => assert.ok(!/download update|restart/i.test(a.label), 'offers ' + a.label));
+    go(ui, 'download'); same(ui.rejected, true, 'download refused'); same(ui.state, 'readonly', 'state');
+    go(ui, 'notNow'); same(d(ui).chip, null, 'Not now hides the chip'); same(d(ui).navDot, true, 'About still shows it');
+    go(ui, 'relaunch'); same(d(ui).chip, null, 'hidden until a newer version, not just the next launch');
+  });
+});
+check('package commands: only the Nix variant shows one, and the fixtures flag it as a placeholder', () => {
+  Object.keys(fixtures.installs).forEach(k => {
+    const r = fixtures.installs[k];
+    if (k === 'writable') return;
+    const shown = /<code>/.test(M.html.launcher(at('readonly.' + k)) + M.html.about(at('readonly.' + k)));
+    same(shown, !!r.cmd, k + ' command box');
+    if (r.cmd) same(r.cmdPlaceholder, true, k + ' command must be flagged as unconfirmed');
+  });
+  same(!!fixtures.installs['linux-pkg'].cmd, false, 'generic package manager has no command');
+  assert.ok(/placeholder/i.test(block('platform-guidance')), 'README says the Nix command is a placeholder');
+});
+check('Windows never shows the read-only state: it updates through its installer', () => {
+  const ui = at('readonly.mac-dmg');
+  go(ui, 'setPlatform', { value: 'win' });
+  same(ui.state, 'available', 'state'); same(ui.env.install, 'writable', 'install');
+  assert.ok(!Object.values(fixtures.installs).some(r => r.plat === 'win'), 'no Windows read-only fixture');
+});
+
+section('Page wiring, driven through stand-in DOM objects (no browser)');
+/* Runs the page half of the mock script against minimal stand-ins for document and window,
+   then fires the same events a click, key press or control change would. It proves the
+   handlers reach the model and repaint every board; it does not lay anything out. */
+function openPage(hash){
+  const els = {}, handlers = {}, timers = [], calls = { theme: null, hash: null };
+  const el = id => els[id] || (els[id] = { id, innerHTML: '', textContent: '', style: {}, dataset: {}, classList: { toggle(){} }, querySelector(){ return null; }, getBoundingClientRect(){ return { left: 0, width: 0 }; }, focus(){} });
+  el('fixtures').textContent = fixturesSrc[1];
+  const page = {
+    document: { getElementById: el, querySelector(){ return null; }, querySelectorAll(){ return []; }, addEventListener(t, f){ handlers[t] = f; }, activeElement: null, body: null,
+      documentElement: { setAttribute(k, v){ calls.theme = v; }, removeAttribute(){ calls.theme = null; } } },
+    window: { addEventListener(){} },
+    location: { hash: hash || '' },
+    history: { replaceState(a, b, h){ calls.hash = h; } },
+    localStorage: { getItem(){ return null; }, setItem(){} },
+    setTimeout(f){ timers.push(f); return timers.length; }, clearTimeout(){}
+  };
+  vm.runInNewContext(scriptSrc[1], page, { filename: 'mock.html#mock-script' });
+  const target = props => {
+    const t = Object.assign({ dataset: {}, disabled: false, textContent: '' }, props);
+    t.closest = sel => sel.split(',').some(s => { const m = /^\[data-([a-z]+)(?:="([^"]+)")?\]$/.exec(s.trim()); return m && m[1] in t.dataset && (!m[2] || t.dataset[m[1]] === m[2]); }) ? t : null;
+    return t;
+  };
+  return {
+    el, calls, timers,
+    click: dataset => handlers.click({ target: target({ dataset }) }),
+    change: props => handlers.change({ target: target(props) }),
+    key: key => handlers.keydown({ key })
+  };
+}
+check('page opens on the fixture named in the URL and paints the selector, three boards, notes and copy table', () => {
+  const p = openPage('#blocked.send');
+  same(p.el('stName').textContent, 'Restart refused', 'heading'); same(p.calls.hash, '#blocked.send', 'URL fragment');
+  assert.ok(p.el('rail').innerHTML.includes('data-state="blocked" aria-current="true"'), 'rail marks the state');
+  assert.ok(p.el('fLaunch').innerHTML.includes('Wait for the payment to send'), 'Launcher panel');
+  assert.ok(p.el('fCube').innerHTML.includes('data-chip="C"'), 'Cube chip');
+  assert.ok(p.el('fSet').innerHTML.includes('Waiting for a payment from “Spending” to finish broadcasting.'), 'About status');
+  assert.ok(p.el('notes').innerHTML.includes('<dt>Re-check</dt>') && p.el('sim').innerHTML.includes('data-env="op"'), 'notes and simulation strip');
+  same((p.el('copyTable').innerHTML.match(/<tr>/g) || []).length, M.fixtureIds().length + 1, 'copy table rows');
+  same(openPage('#nonsense').el('stName').textContent, 'Update available', 'unknown fragment falls back to the default');
+});
+check('clicks, the selector, the toggle and Esc reach the model and repaint', () => {
+  const p = openPage('');
+  p.click({ state: 'idle' });
+  same(p.el('stName').textContent, 'Up to date', 'rail click');
+  p.click({ do: 'check' });
+  assert.ok(p.el('fSet').innerHTML.includes('Checking for updates…'), 'manual check started'); same(p.timers.length, 1, 'check answers by timer');
+  p.change({ dataset: { env: 'release' }, value: 'newer' });
+  p.timers[0]();
+  same(p.el('stName').textContent, 'Update available', 'check result'); same(p.el('live').textContent, 'Update available', 'polite announcement');
+  assert.ok(p.el('fLaunch').innerHTML.includes('data-pop="L"'), 'panel open');
+  p.key('Escape');
+  assert.ok(!p.el('fLaunch').innerHTML.includes('data-pop="L"') && p.el('fLaunch').innerHTML.includes('data-chip="L"'), 'Esc closes the panel, chip stays');
+  p.click({ chip: 'C' });
+  assert.ok(p.el('fCube').innerHTML.includes('data-pop="C"'), 'chip opens the panel inside a Cube');
+  p.click({ do: 'download' }); p.click({ do: 'advance' });
+  p.change({ dataset: { env: 'verify' }, value: 'signature' }); p.click({ do: 'advance' });
+  same(p.el('stName').textContent, 'Security check failed', 'failed verification'); same(p.el('alert').textContent, 'This update failed a security check', 'assertive announcement');
+  p.click({ ext: 'verification-help' }, 'What this means');
+  assert.ok(p.el('sim').innerHTML.includes('opens in the system browser'), 'external link only reports');
+  p.change({ id: 'pickSel', value: 'idle' });
+  p.change({ id: 'autochk', checked: false });
+  same(p.el('stName').textContent, 'Automatic checks off', 'toggle off');
+  p.change({ name: 'win', value: 'narrow' }); p.change({ id: 'pickSel', value: 'ready' });
+  assert.ok(/class="uchip ready icon"/.test(p.el('fLaunch').innerHTML), 'narrow chip');
+  p.change({ name: 'plat', value: 'win' });
+  assert.ok(p.el('fSet').innerHTML.includes('Windows will ask once for permission to run the installer.'), 'platform switch');
+  p.change({ dataset: { race: '' }, checked: true }); p.change({ dataset: { env: 'op' }, value: 'psbt' });
+  same(p.el('stName').textContent, 'Ready to restart', 'operation not yet seen');
+  p.click({ do: 'restart' });
+  same(p.el('stName').textContent, 'Restart refused', 'restart refused at the click');
+  p.change({ dataset: { seg: 'variant' }, value: 'kit' });
+  assert.ok(p.el('fSet').innerHTML.includes('Finish the Recovery Kit first'), 'variant control');
+  p.change({ name: 'theme', value: 'dark' }); same(p.calls.theme, 'dark', 'theme');
+});
+
+section('Spec sections');
+check('README records placement, platform guidance, proposals and open questions', () => {
+  ['## Placement', '### Launcher / Home', '### Inside an open Cube', '### Settings › This device › About', '### Narrow window', '## State matrix', '## Platform guidance', '## Proposed defaults', '## Open questions', '## Verification']
+    .forEach(hd => assert.ok(readme.includes('\n' + hd + '\n'), 'missing heading: ' + hd));
+  const g = block('platform-guidance');
+  ['disk image', '/Applications', 'package', 'Windows'].forEach(w => assert.ok(g.includes(w), 'platform guidance lacks ' + w));
+  const q = block('open-questions');
+  ['Tor', 'Automatic-check default', 'restart holds'].forEach(w => assert.ok(q.includes(w), 'open questions lack ' + w));
+});
+
+/* ---------- transcript ---------- */
+say('');
+say(failed ? `${failed} failed, ${passed} passed` : `All ${passed} checks passed.`);
+const OUT = path.join(DIR, 'verify-output.txt');
+const transcript = lines.join('\n') + '\n';
+if (process.argv.includes('--update-output')) {
+  if (failed) { console.log('Not writing verify-output.txt while checks fail.'); process.exit(1); }
+  fs.writeFileSync(OUT, transcript);
+  console.log('Wrote verify-output.txt');
+} else if (!failed) {
+  const saved = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf8') : null;
+  if (saved !== transcript) {
+    console.log('verify-output.txt does not match this run. Refresh it with: node docs/design/auto-updater/verify.js --update-output');
+    process.exit(1);
+  }
+  console.log('verify-output.txt matches this run.');
+}
+process.exit(failed ? 1 : 0);

@@ -1,0 +1,1188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desktop auto-updater: interactive mock (CDSK-70)</title>
+<!--
+  Self-contained: no network requests, no build step. Open the file directly.
+  Fonts fall back to the system UI font when IBM Plex is not installed.
+  The spec is README.md in this directory. `node docs/design/auto-updater/verify.js`
+  runs the same model and fixtures as this page, without a browser.
+-->
+<style>
+/* Tokens: the approved Unified Settings boards (.tenshu / .tenshu.light), unchanged. */
+:root{
+  --bg:#faf9f6;--panel:#ffffff;--rail:#ede8e0;--ink:#202020;--muted:#575a54;--line:#c4beb4;--selected:#f7e3cc;
+  --good:#23613b;--warn:#77450b;--bad:#8f2e1d;--focus:#1d5fb8;--accent:#f3821d;--acc-ink:#a14d00;--on-accent:#1a1208;
+  --hover:rgba(32,32,32,.05);--rule:rgba(32,32,32,.10);--floor:#efebe3;--face:#d6cfc2;--skel:#ece7de;
+  --bad-bg:#fbe6e0;--warn-bg:#f8ead6;--scrim:rgba(250,249,246,.82);--shadow:0 12px 32px rgba(70,52,30,.22);
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#161716;--panel:#202020;--rail:#111211;--ink:#f5f0e8;--muted:#b9bbb5;--line:#424242;--selected:#36291e;
+    --good:#8bdfab;--warn:#f3b465;--bad:#ffad9b;--focus:#8fc1ff;--acc-ink:#f59a45;
+    --hover:rgba(245,240,232,.06);--rule:rgba(245,240,232,.10);--floor:#1b1c1a;--face:#2e2f2c;--skel:#2c2d2b;
+    --bad-bg:#3a1f19;--warn-bg:#35281a;--scrim:rgba(17,18,17,.84);--shadow:0 12px 32px rgba(0,0,0,.45);
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#161716;--panel:#202020;--rail:#111211;--ink:#f5f0e8;--muted:#b9bbb5;--line:#424242;--selected:#36291e;
+  --good:#8bdfab;--warn:#f3b465;--bad:#ffad9b;--focus:#8fc1ff;--acc-ink:#f59a45;
+  --hover:rgba(245,240,232,.06);--rule:rgba(245,240,232,.10);--floor:#1b1c1a;--face:#2e2f2c;--skel:#2c2d2b;
+  --bad-bg:#3a1f19;--warn-bg:#35281a;--scrim:rgba(17,18,17,.84);--shadow:0 12px 32px rgba(0,0,0,.45);
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:'IBM Plex Sans',system-ui,sans-serif;font-size:14px;line-height:1.45;font-variant-numeric:tabular-nums}
+::selection{background:var(--selected);color:var(--ink)}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+a{color:var(--ink);text-decoration-color:var(--accent);text-underline-offset:3px}
+button,input,select{font:inherit;color:inherit}
+svg{flex:none}
+.muted{color:var(--muted)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.mono{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:13px}
+@media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
+
+/* ---------- review page shell ---------- */
+.ph{padding:32px 32px 8px;max-width:1520px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:flex-end;gap:16px 32px}
+.ph h1{margin:0;font-size:28px;font-weight:600;line-height:1.2;letter-spacing:-.01em}
+.ph p{margin:6px 0 0;color:var(--muted);max-width:68ch}
+.ph .grow{flex:1;min-width:280px}
+.gctl{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center}
+.wrap{display:grid;grid-template-columns:220px minmax(0,1fr);gap:32px;max-width:1520px;margin:0 auto;padding:16px 32px 72px}
+.rail{position:sticky;top:16px;align-self:start;display:flex;flex-direction:column;gap:18px}
+.rail h3{margin:0 0 6px;padding:0 10px;font-size:12px;font-weight:600;color:var(--muted)}
+.rail ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.rail button{display:flex;align-items:center;gap:10px;width:100%;height:34px;padding:0 10px;border:0;border-radius:8px;background:none;cursor:pointer;text-align:left;font-size:13px}
+.rail button:hover{background:var(--hover)}
+.rail button[aria-current="true"]{background:var(--selected);font-weight:600}
+.rail .pip{width:8px;height:8px;border-radius:50%;background:transparent;border:1px solid var(--line);flex:none}
+.rail .pip.chip{background:var(--accent);border-color:var(--accent)}
+.rail .pip.warn{background:var(--warn);border-color:var(--warn)}
+.rail .pip.bad{background:var(--bad);border-color:var(--bad)}
+.rail .legend{padding:0 10px;font-size:12px;color:var(--muted);line-height:1.5}
+.rail .legend span{display:inline-flex;align-items:center;gap:6px;margin-right:10px}
+.pick{display:none}
+.pick select{width:100%;height:40px;border:1px solid var(--line);border-radius:8px;background:var(--panel);padding:0 10px}
+
+.sh{display:flex;flex-wrap:wrap;align-items:flex-start;gap:12px 24px;margin-bottom:16px}
+.sh .grow{flex:1;min-width:280px}
+.sh h2{margin:0;font-size:22px;font-weight:600;line-height:1.3}
+.sh p{margin:4px 0 0;color:var(--muted);max-width:72ch}
+
+/* simulation strip: what the next simulated event will find. Mock only, not app UI. */
+.sim{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px 16px;margin:0 0 20px;padding:12px 14px;border:1px dashed var(--line);border-radius:8px;font-size:12px}
+.sim label{display:flex;flex-direction:column;gap:3px;color:var(--muted)}
+.sim label.chk{flex-direction:row;align-items:center;gap:6px;height:30px}
+.sim select{height:30px;border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:0 6px;font-size:13px;color:var(--ink)}
+.sim .btn{height:30px}
+.sim .simlog{flex-basis:100%;margin:0;color:var(--ink);min-height:18px}
+.sim .simlog b{font-weight:600;color:var(--muted)}
+
+/* segmented control, as the Settings boards */
+.seg{display:inline-flex;flex-wrap:wrap;margin:0;padding:2px;border:1px solid var(--line);border-radius:8px;gap:2px;min-inline-size:0}
+.seg legend{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+.seg input{position:absolute;opacity:0;width:1px;height:1px;margin:0}
+.seg label{position:relative;display:inline-flex;align-items:center;height:28px;padding:0 10px;border-radius:6px;border:1px solid transparent;cursor:pointer;font-size:13px;white-space:nowrap}
+.seg label:hover{background:var(--hover)}
+.seg input:checked + label{background:var(--selected);border-color:var(--accent);font-weight:600}
+.seg input:focus-visible + label{outline:2px solid var(--focus);outline-offset:2px;z-index:1}
+
+.boards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+.board{margin:0;min-width:0}
+.board.wide{grid-column:1 / -1}
+.board figcaption{display:flex;align-items:baseline;gap:10px;margin:0 0 8px;font-size:13px;font-weight:600}
+.board figcaption span{font-weight:400;color:var(--muted)}
+.scroller{overflow-x:auto;border-radius:12px;box-shadow:0 0 0 1px var(--rule)}
+.frame{position:relative;background:var(--bg);overflow:hidden;border-radius:12px}
+
+/* ---------- app chrome (shared top bar, as P-Overview / U-Device) ---------- */
+.top{height:64px;display:flex;align-items:center;gap:16px;padding:0 20px;background:var(--rail);border-bottom:1px solid var(--rule);position:relative;z-index:3}
+.brand{display:flex;align-items:center;gap:8px}
+.brand svg{width:20px;height:20px}
+.brand b{font-family:'Space Grotesk','IBM Plex Sans',system-ui,sans-serif;font-weight:700;font-size:15px;line-height:1;letter-spacing:.08em}
+.grow{flex:1;min-width:0}
+.tr{display:flex;align-items:center;gap:8px;min-width:0}
+.ico{width:32px;height:32px;display:grid;place-items:center;border:0;border-radius:8px;background:none;color:var(--muted)}
+.ico svg{width:16px;height:16px}
+.cc{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:none;font-size:13px;white-space:nowrap;min-width:0}
+.cc svg{width:16px;height:16px;color:var(--muted)}
+.cc b{font-weight:600}
+.cc .d{color:var(--muted);overflow:hidden;text-overflow:ellipsis;max-width:120px}
+.cc .si{color:var(--acc-ink);font-weight:600}
+.setb{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;border:0;border-radius:8px;background:none;font-size:13px;font-weight:500;white-space:nowrap}
+.setb svg{width:18px;height:18px}
+
+/* the update control: one chip, left of the fixed trio, present only while there is something to act on */
+.uchip{position:relative;display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 11px 0 9px;border:1px solid var(--line);border-radius:8px;background:none;cursor:pointer;font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;flex:none}
+.uchip:hover{background:var(--hover)}
+.uchip svg{width:16px;height:16px;color:var(--acc-ink)}
+.uchip .meta{color:var(--muted);font-weight:400}
+.uchip .bar{position:absolute;left:0;bottom:0;height:2px;width:var(--p,0%);background:var(--accent)}
+.uchip.ready{border-color:var(--accent);background:var(--selected);font-weight:600}
+.uchip.warn svg{color:var(--warn)}
+.uchip.bad{border-color:var(--bad);color:var(--bad)}
+.uchip.bad svg{color:var(--bad)}
+.uchip[aria-expanded="true"]{background:var(--selected)}
+/* narrow window (below 960px): icon, tooltip and accessible name only; the 2px progress line stays */
+.uchip.icon{width:32px;padding:0;justify-content:center}
+.chromef.narrow{min-width:0;width:560px;max-width:100%}
+.spin{animation:spin 1s linear infinite;transform-origin:50% 50%}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+.stage{position:relative;height:392px;overflow:hidden}
+.bk{position:absolute;inset:0;pointer-events:none;opacity:.5}
+.floor{position:absolute;left:0;right:0;bottom:56px;top:44%;background:var(--floor);clip-path:polygon(12% 0,88% 0,100% 100%,0 100%)}
+.cubes{position:absolute;top:70px;left:0;right:0;display:flex;justify-content:center;gap:28px;color:var(--muted)}
+.cubes svg{width:96px;height:110px}
+.bbar{position:absolute;left:0;right:0;bottom:0;height:56px;background:var(--rail);border-top:1px solid var(--rule);display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:0 20px}
+.bbar i{display:block;height:28px;width:110px;border:1px solid var(--line);border-radius:8px}
+.side{position:absolute;left:0;top:0;bottom:0;width:164px;background:var(--rail);border-right:1px solid var(--rule);padding:16px 12px;display:flex;flex-direction:column;gap:10px}
+.side i,.cnt i{display:block;height:10px;border-radius:5px;background:var(--skel)}
+.cnt{position:absolute;left:196px;right:28px;top:28px;display:flex;flex-direction:column;gap:14px}
+.cnt .big{height:28px;width:46%;border-radius:6px}
+.cnt .blk{height:96px;border-radius:12px}
+.quiet{position:absolute;right:20px;top:14px;max-width:270px;text-align:right;font-size:12px;color:var(--muted)}
+
+/* panel under the chip: non-modal, same build as the Connect panel */
+.pop{position:absolute;top:8px;right:12px;z-index:5;width:340px;max-width:calc(100% - 24px);padding:16px;border-radius:12px;background:var(--panel);box-shadow:var(--shadow);font-size:13px}
+.pop h4{margin:0;font-size:15px;font-weight:600;line-height:1.35}
+.pop .m{margin:2px 0 0;color:var(--muted)}
+.pop p{margin:10px 0 0}
+.pop ul{margin:10px 0 0;padding-left:18px}
+.pop li{margin:3px 0}
+.pop .acts{margin-top:14px}
+.pop .ft{margin:12px 0 0;padding-top:10px;border-top:1px solid var(--rule);color:var(--muted);font-size:12px}
+.pop .hd{display:flex;gap:10px;align-items:flex-start}
+.pop .hd svg{width:20px;height:20px;margin-top:1px}
+.pop.bad{box-shadow:var(--shadow),inset 0 0 0 1px var(--bad)}
+.caution{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:var(--bad-bg);color:var(--ink)}
+.cmd{display:flex;align-items:center;gap:8px;margin-top:10px;padding:6px 6px 6px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)}
+.cmd code{flex:1;font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12.5px;overflow-x:auto;white-space:nowrap}
+.cmd .btn{height:28px;padding:0 8px}
+
+.prog{height:6px;border-radius:3px;background:var(--skel);overflow:hidden;margin-top:12px}
+.prog i{display:block;height:100%;width:var(--p,0%);background:var(--accent);border-radius:3px}
+.progl{display:flex;justify-content:space-between;gap:12px;margin-top:6px;font-size:12px;color:var(--muted)}
+
+.toast{position:absolute;right:20px;bottom:72px;z-index:5;width:320px;max-width:calc(100% - 40px);padding:12px 14px;border-radius:12px;background:var(--panel);box-shadow:var(--shadow);display:flex;gap:10px;font-size:13px}
+.toast svg{width:18px;height:18px;color:var(--good);margin-top:1px}
+.toast b{display:block;font-weight:600}
+.toast .x{margin-left:auto;align-self:flex-start;width:24px;height:24px;display:grid;place-items:center;border:0;background:none;border-radius:6px;color:var(--muted);cursor:pointer}
+.toast .x svg{width:14px;height:14px;color:currentColor;margin:0}
+
+.over{position:absolute;inset:0;z-index:9;background:var(--scrim);display:grid;place-items:center;padding:16px}
+.over .card{width:min(380px,100%);padding:22px 22px 20px;border-radius:12px;background:var(--panel);box-shadow:var(--shadow);text-align:left}
+.over h4{margin:12px 0 0;font-size:17px;font-weight:600}
+.over p{margin:6px 0 0;color:var(--muted);font-size:13px}
+.over ol{margin:14px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:8px;font-size:13px}
+.over li{display:flex;align-items:center;gap:8px}
+.over li svg{width:16px;height:16px}
+.over li.done{color:var(--muted)}
+.over li.done svg{color:var(--good)}
+.over li.now svg{color:var(--acc-ink)}
+.over li.next{color:var(--muted)}
+.over .big svg{width:28px;height:28px;color:var(--acc-ink)}
+
+/* ---------- Settings sheet (U-Device one-frame values, scaled to fit the board) ---------- */
+.sheetf{min-width:860px;background:var(--panel)}
+.shead{height:88px;display:flex;align-items:center;gap:16px;padding:0 24px 0 28px;border-bottom:1px solid var(--rule)}
+.shead h3{margin:0;font-size:26px;font-weight:600;line-height:1.25}
+.shead p{margin:2px 0 0;font-size:13px;color:var(--muted)}
+.tg{display:inline-flex;padding:2px;gap:2px;border:1px solid var(--line);border-radius:8px}
+.tg span{display:inline-flex;align-items:center;height:30px;padding:0 12px;border-radius:6px;font-size:13px;border:1px solid transparent}
+.tg span.on{background:var(--selected);border-color:var(--accent);font-weight:600}
+.btn{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:none;cursor:pointer;font-size:13px;font-weight:500;color:var(--ink);white-space:nowrap;text-decoration:none}
+.btn svg{width:16px;height:16px}
+.btn:hover{border-color:var(--muted)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.primary:hover{background:#ff9a3f;border-color:#ff9a3f}
+.btn[disabled]{cursor:not-allowed;opacity:1;color:var(--muted);border-color:var(--line);background:transparent}
+.btn.primary[disabled]{background:var(--skel);border-color:var(--skel);color:var(--muted)}
+.btn.close{height:36px;font-size:14px;gap:6px;padding:0 12px 0 10px}
+.linkbtn{display:inline-flex;align-items:center;gap:5px;border:0;background:none;padding:2px 0;color:var(--ink);text-decoration:underline;text-decoration-color:var(--accent);text-underline-offset:3px;cursor:pointer;font-size:13px;white-space:nowrap}
+.linkbtn svg{width:14px;height:14px}
+.acts{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.sbody{display:flex;min-height:540px}
+.nav{width:232px;flex:none;padding:16px 12px;border-right:1px solid var(--rule);display:flex;flex-direction:column;gap:6px}
+.ni{display:flex;align-items:center;gap:10px;height:40px;padding:0 12px;border-radius:8px;font-size:14px}
+.ni svg{width:18px;height:18px;color:var(--muted)}
+.ni.on{background:var(--selected);font-weight:600}
+.ni.on svg{color:var(--accent)}
+.ni .ndot{margin-left:auto;width:8px;height:8px;border-radius:50%;background:var(--accent)}
+.content{flex:1;min-width:0;padding:28px 40px 40px}
+.sec{max-width:700px}
+.sec h4{margin:0 0 16px;font-size:20px;font-weight:600;line-height:1.3}
+.rows{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto 92px;align-items:center;column-gap:24px;min-height:64px;padding:14px 0;border-bottom:1px solid var(--line)}
+.row .lbl{font-weight:500;display:block}
+.row .dsc{display:block;font-size:13px;color:var(--muted);margin-top:2px;max-width:60ch}
+.row .ctl{display:flex;align-items:center;gap:8px;justify-self:end}
+.val{font-size:13px;white-space:nowrap}
+.scope{justify-self:end;display:inline-flex;align-items:center;height:20px;padding:0 6px;border:1px solid var(--line);border-radius:4px;font-size:12px;color:var(--muted);white-space:nowrap}
+.stt{display:flex;align-items:flex-start;gap:6px;font-size:13px;margin-top:3px}
+.stt svg{width:16px;height:16px;margin-top:1px}
+.t-ok{color:var(--good)}.t-muted{color:var(--muted)}.t-warn{color:var(--warn)}.t-bad{color:var(--bad)}.t-acc{color:var(--acc-ink)}
+.stt .tx{color:var(--ink)}
+.det{grid-column:1 / -1;margin:12px 0 2px;padding:14px 16px;border-radius:8px;background:var(--selected);font-size:13px}
+.det.plain{background:var(--bg);border:1px solid var(--rule)}
+.det.bad{background:var(--bad-bg)}
+.det.warn{background:var(--warn-bg)}
+.det b{display:block;font-weight:600;font-size:14px}
+.det p{margin:6px 0 0;max-width:66ch}
+.det p.first{margin:0}
+.det ul{margin:8px 0 0;padding-left:18px}
+.det li{margin:2px 0}
+.det .acts{margin-top:12px}
+.det .prog.first{margin-top:0}
+.sw{appearance:none;-webkit-appearance:none;flex:none;position:relative;width:40px;height:24px;margin:0;border-radius:12px;border:1px solid var(--muted);background:transparent;cursor:pointer;transition:background .15s}
+.sw::before{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:var(--muted);transition:transform .15s}
+.sw:checked{background:var(--accent);border-color:var(--accent)}
+.sw:checked::before{transform:translateX(16px);background:var(--on-accent)}
+.swst{font-size:13px;color:var(--muted);min-width:24px}
+
+/* ---------- notes ---------- */
+.notes{margin-top:28px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 40px}
+.notes div{padding:12px 0;border-top:1px solid var(--rule)}
+.notes dt{font-size:12px;font-weight:600;color:var(--muted)}
+.notes dd{margin:3px 0 0;max-width:68ch}
+.doc{max-width:1520px;margin:0 auto;padding:0 32px 80px;display:grid;grid-template-columns:220px minmax(0,1fr);gap:32px}
+.doc section{grid-column:2;padding-top:32px;border-top:1px solid var(--line)}
+.doc h2{margin:0 0 4px;font-size:20px;font-weight:600}
+.doc > section > p{margin:0 0 16px;color:var(--muted);max-width:72ch}
+table.copy{width:100%;border-collapse:collapse;font-size:13px}
+table.copy th,table.copy td{text-align:left;vertical-align:top;padding:9px 12px 9px 0;border-top:1px solid var(--rule)}
+table.copy th{font-size:12px;font-weight:600;color:var(--muted)}
+table.copy td:first-child{white-space:nowrap;font-weight:500}
+.tblw{overflow-x:auto}
+
+@media (max-width:1480px){.boards{grid-template-columns:minmax(0,1fr)}}
+.chromef{min-width:600px}
+@media (max-width:900px){
+  .wrap,.doc{grid-template-columns:minmax(0,1fr);padding-left:16px;padding-right:16px;gap:16px}
+  .ph{padding:24px 16px 8px}
+  .rail{display:none}
+  .pick{display:block}
+  .doc section{grid-column:1}
+  .notes{grid-template-columns:minmax(0,1fr)}
+}
+</style>
+</head>
+<body>
+
+<header class="ph">
+  <div class="grow">
+    <h1>Desktop auto-updater</h1>
+    <p>CDSK-70, for Robert’s sign-off. Where the update control lives in the top bar and in Settings › This device › About, and what it says in every state. Pick a state on the left; the three boards change together, and the buttons on the boards work. Synthetic data: installed 1.0.0, offered 1.1.0. Nothing here contacts a server.</p>
+  </div>
+  <div class="gctl">
+    <fieldset class="seg" id="winSeg"><legend>Window width</legend></fieldset>
+    <fieldset class="seg" id="platSeg"><legend>Platform</legend></fieldset>
+    <fieldset class="seg" id="themeSeg"><legend>Theme</legend></fieldset>
+  </div>
+</header>
+
+<div class="wrap">
+  <nav class="rail" aria-label="Fixture states" id="rail"></nav>
+  <main>
+    <div class="pick"><label class="sr" for="pickSel">Fixture state</label><select id="pickSel"></select></div>
+    <div class="sh">
+      <div class="grow"><h2 id="stName"></h2><p id="stLine"></p></div>
+      <div id="variant"></div>
+    </div>
+    <div id="sim"></div>
+    <div class="boards">
+      <figure class="board"><figcaption>Launcher <span>top bar, signed out of Connect</span></figcaption><div class="scroller"><div class="frame chromef" id="fLaunch" data-context="launcher"></div></div></figure>
+      <figure class="board"><figcaption>Inside a Cube <span>top bar, signed in</span></figcaption><div class="scroller"><div class="frame chromef" id="fCube" data-context="cube"></div></div></figure>
+      <figure class="board wide"><figcaption>Settings › This device › About <span>same sheet from the Launcher or a Cube</span></figcaption><div class="scroller"><div class="frame" id="fSet" data-context="about"></div></div></figure>
+    </div>
+    <dl class="notes" id="notes"></dl>
+  </main>
+</div>
+
+<div class="doc">
+  <section>
+    <h2>Copy for every state</h2>
+    <p>Exact strings for the chip, the panel title and the Settings status line, read from the same fixtures as the boards. Body copy is on the boards above. Decisions, platform guidance and open questions are in README.md next to this file.</p>
+    <div class="tblw"><table class="copy" id="copyTable"></table></div>
+  </section>
+</div>
+
+<div class="sr" aria-live="polite" id="live"></div>
+<div class="sr" role="alert" aria-live="assertive" id="alert"></div>
+
+<!-- Static fixtures. verify.js reads this block and compares its state ids with README.md. -->
+<script type="application/json" id="fixtures">
+{
+  "schema": 1,
+  "issue": "CDSK-70",
+  "initialState": "available",
+  "app": {
+    "current": "1.0.0",
+    "offered": "1.1.0",
+    "released": "9 December 2026",
+    "highlights": [
+      "Vault sync is faster on wallets with many addresses",
+      "Connect live updates reconnect after the computer wakes",
+      "Fixes a crash when exporting a descriptor with a long label"
+    ]
+  },
+  "clock": {
+    "checkedNow": "today at 09:41",
+    "checkedBefore": "9 December 2026",
+    "checkedAutoOff": "2 December 2026",
+    "updatedAt": "today at 10:16"
+  },
+  "download": { "percent": 42, "timeLeft": "About 1 minute left" },
+  "platforms": {
+    "mac": { "label": "macOS", "sizeMb": 91.4, "file": ".app bundle" },
+    "win": { "label": "Windows", "sizeMb": 84.7, "file": "signed .msi" },
+    "linux": { "label": "Linux", "sizeMb": 96.2, "file": "tarball" }
+  },
+  "windows": {
+    "desktop": { "label": "Desktop width" },
+    "narrow": { "label": "Narrow window" }
+  },
+  "chipCollapseBelowPx": 960,
+  "environment": {
+    "defaults": { "network": "online", "release": "newer", "install": "writable", "verify": "pass", "op": "none", "installResult": "ok" },
+    "controls": [
+      { "key": "network", "label": "Network", "options": [["online", "Online"], ["offline", "Offline"]] },
+      { "key": "release", "label": "A check finds", "options": [["newer", "A newer signed release"], ["none", "Nothing newer"]] },
+      { "key": "install", "label": "Install location", "from": "installs" },
+      { "key": "verify", "label": "Verification", "options": [["pass", "Passes"], ["signature", "Signature fails"], ["checksum", "Checksum fails"]] },
+      { "key": "op", "label": "Running in the wallet", "from": "operations", "none": "Nothing sensitive" },
+      { "key": "installResult", "label": "Install", "options": [["ok", "Completes"], ["rolledback", "Doesn’t complete"]] }
+    ]
+  },
+  "operations": {
+    "psbt": {
+      "label": "PSBT signing",
+      "title": "Finish signing first",
+      "body": "A transaction in “Family Vault” is being signed. Restarting now would cut off your signing device, so COINCUBE waits until signing is finished or cancelled.",
+      "go": "Go to transaction",
+      "status": "Waiting for signing in “Family Vault” to finish."
+    },
+    "send": {
+      "label": "Send / broadcast",
+      "title": "Wait for the payment to send",
+      "body": "A payment from “Spending” is being broadcast. COINCUBE can restart as soon as the network has it.",
+      "go": "Go to Send",
+      "status": "Waiting for a payment from “Spending” to finish broadcasting."
+    },
+    "kit": {
+      "label": "Recovery Kit change",
+      "title": "Finish the Recovery Kit first",
+      "body": "Your Passkey Recovery Kit is being changed. Restarting now could leave it half-saved, so COINCUBE waits until the change is finished or cancelled.",
+      "go": "Go to Recovery Kit",
+      "status": "Waiting for your Recovery Kit change to finish."
+    }
+  },
+  "installs": {
+    "writable": { "label": "COINCUBE can replace itself", "plat": null },
+    "mac-dmg": {
+      "label": "macOS: run from disk image", "plat": "mac",
+      "title": "Move COINCUBE to Applications to update",
+      "body": "COINCUBE is running from its disk image, which can’t be changed. Quit COINCUBE, drag it into Applications and open it from there. After that it can update itself.",
+      "link": { "label": "Get {offered} from coincube.io", "style": "linkbtn" }
+    },
+    "mac-perm": {
+      "label": "macOS: /Applications not writable", "plat": "mac",
+      "title": "COINCUBE can’t replace itself on this Mac",
+      "body": "Your macOS account isn’t allowed to change /Applications/COINCUBE.app. Get the signed {offered} installer from coincube.io, or ask the Mac’s administrator to update it.",
+      "link": { "label": "Get {offered} from coincube.io", "style": "btn" }
+    },
+    "linux-nix": {
+      "label": "Linux: Nix", "plat": "linux",
+      "title": "Update COINCUBE with Nix",
+      "body": "Nix installed COINCUBE, so Nix needs to update it. Run:",
+      "cmd": "nix profile upgrade coincube",
+      "cmdPlaceholder": true
+    },
+    "linux-pkg": {
+      "label": "Linux: package manager", "plat": "linux",
+      "title": "Update COINCUBE with your package manager",
+      "body": "Your system’s package manager installed COINCUBE, and COINCUBE can’t change its own files. Update it there to get {offered}, or get the signed tarball from coincube.io.",
+      "link": { "label": "coincube.io downloads", "style": "linkbtn" }
+    }
+  },
+  "states": [
+    { "id": "idle", "group": "Nothing pending", "name": "Up to date", "pip": "",
+      "line": "Settings shows the version and when it last checked. The top bar shows nothing.",
+      "env": { "release": "none" }, "lastChecked": "checkedNow" },
+    { "id": "manual", "group": "Nothing pending", "name": "Checking, by hand", "pip": "",
+      "line": "The person pressed Check for updates. Feedback stays where they pressed it.",
+      "lastChecked": "checkedBefore" },
+    { "id": "background", "group": "Nothing pending", "name": "Checking, automatically", "pip": "",
+      "line": "At startup (after 60 seconds) and once a day while open. Silent unless it finds something.",
+      "lastChecked": "checkedBefore" },
+    { "id": "autooff", "group": "Nothing pending", "name": "Automatic checks off", "pip": "",
+      "line": "For privacy or Tor users. COINCUBE never contacts the update server on its own.",
+      "env": { "release": "none" }, "lastChecked": "checkedAutoOff" },
+    { "id": "available", "group": "Update", "name": "Update available", "pip": "chip",
+      "line": "A newer signed release exists. The chip appears; nothing downloads until someone asks.",
+      "variants": { "legend": "Chip", "options": [["shown", "Chip shown"], ["dismissed", "After “Not now”"]] } },
+    { "id": "downloading", "group": "Update", "name": "Downloading", "pip": "chip",
+      "line": "Runs in the background. The wallet stays fully usable; cancel at any time." },
+    { "id": "verifying", "group": "Update", "name": "Verifying", "pip": "chip",
+      "line": "A few seconds: Ed25519 signature on the manifest, then SHA-256 of the file." },
+    { "id": "ready", "group": "Update", "name": "Ready to restart", "pip": "chip",
+      "line": "Verified and staged. The chip becomes the Restart to update action." },
+    { "id": "restarting", "group": "Restart", "name": "Restarting", "pip": "chip",
+      "line": "After Restart to update. Covers the whole window until COINCUBE quits." },
+    { "id": "blocked", "group": "Restart", "name": "Restart refused", "pip": "chip",
+      "line": "Restart to update pressed while something sensitive is running. The app says what and waits.",
+      "variants": { "legend": "Running", "from": "operations" } },
+    { "id": "updated", "group": "Restart", "name": "Updated", "pip": "",
+      "line": "First launch on the new version. One toast, then quiet again.",
+      "env": { "release": "none" } },
+    { "id": "offline", "group": "Problems", "name": "Offline: check failed", "pip": "",
+      "line": "A check couldn’t reach the server. Shown only where someone asked.",
+      "env": { "network": "offline" }, "lastChecked": "checkedBefore" },
+    { "id": "paused", "group": "Problems", "name": "Offline: download stopped", "pip": "warn",
+      "line": "The connection dropped mid-download. COINCUBE keeps what it has.",
+      "env": { "network": "offline" } },
+    { "id": "verifyfail", "group": "Problems", "name": "Security check failed", "pip": "bad",
+      "line": "Signature or SHA-256 mismatch. The file is gone; there is no way to install it.",
+      "variants": { "legend": "Failure", "options": [["signature", "Signature (Ed25519)"], ["checksum", "Checksum (SHA-256)"]] } },
+    { "id": "readonly", "group": "Problems", "name": "Can’t update in place", "pip": "chip",
+      "line": "Mounted DMG, a non-writable /Applications, or a package-managed Linux install.",
+      "variants": { "legend": "Install", "from": "installs" } },
+    { "id": "rolledback", "group": "Problems", "name": "Install didn’t complete", "pip": "warn",
+      "line": "The install stopped (UAC declined, disk full, swap failed). COINCUBE reopened on the old version.",
+      "env": { "installResult": "rolledback" } }
+  ]
+}
+</script>
+
+<script id="mock-script">
+(function(root){
+'use strict';
+
+/* =====================================================================
+   Model. No DOM in this half: it turns fixtures plus a ui object into
+   HTML strings and applies simulated actions. verify.js runs it in Node.
+   ===================================================================== */
+function createMock(F){
+
+/* ---------- icons: one 1.5 stroke set on a 24 grid ---------- */
+const P = {
+  down:'<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/>',
+  check:'<circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.2 2.4 2.4 4.6-5"/>',
+  spin:'<path class="spin" d="M12 3.5a8.5 8.5 0 1 1-8.5 8.5"/>',
+  restart:'<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4v4.5H15"/>',
+  wifi:'<path d="M4 9.5a12 12 0 0 1 16 0M7 13a7.5 7.5 0 0 1 10 0M10 16.5a3 3 0 0 1 4 0"/><path d="M3.5 3.5l17 17"/>',
+  shield:'<path d="M12 3.5 5 6v5.5c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9V6z"/><path d="M12 8.5v4.5M12 16v.01"/>',
+  alert:'<path d="M12 4 3 19.5h18z"/><path d="M12 10v4.5M12 17v.01"/>',
+  pkg:'<path d="M4.5 8.5h15v11h-15zM3.5 4.5h17v4h-17zM10 12h4"/>',
+  ext:'<path d="M14 4.5h5.5V10M19.5 4.5 11 13M17 14v5.5H4.5V7H10"/>',
+  copy:'<path d="M8.5 8.5h11v11h-11zM15.5 8.5v-4h-11v11h4"/>',
+  lock:'<rect x="5.5" y="10.5" width="13" height="9" rx="1.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>',
+  x:'<path d="M6 6l12 12M18 6 6 18"/>',
+  info:'<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.01"/>',
+  pause:'<circle cx="12" cy="12" r="8.5"/><path d="M10 9v6M14 9v6"/>',
+  dot:'<circle cx="12" cy="12" r="3"/>',
+  cube:'<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/>',
+  eye:'<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.75"/>',
+  user:'<circle cx="12" cy="8.5" r="4"/><path d="M4.5 20.5c1-3.7 3.9-5.7 7.5-5.7s6.5 2 7.5 5.7"/>',
+  gear:'<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="6.5"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
+  grid:'<rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/>',
+  code:'<path d="m8.5 7-5 5 5 5M15.5 7l5 5-5 5"/>',
+  pulse:'<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>',
+  chev:'<path d="m7 10 5 5 5-5"/>'
+};
+const I = (n, cls) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${cls?` class="${cls}"`:''}>${P[n]}</svg>`;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+/* ---------- fixtures ---------- */
+const NEW = F.app.offered, CUR = F.app.current;
+const HL = F.app.highlights;
+const PLAT = F.platforms;
+const FLOWS = F.operations;
+const INST = F.installs;
+const SF = {};
+F.states.forEach(s => { SF[s.id] = s; });
+const ORDER = F.states.map(s => s.id);
+const DEF_ENV = F.environment.defaults;
+const PCT = F.download.percent;
+
+const tpl = s => String(s).replace(/\{offered\}/g, NEW).replace(/\{current\}/g, CUR);
+const mb = n => n.toFixed(1)+' MB';
+const size = ui => PLAT[ui.plat].sizeMb;
+const got = ui => size(ui)*PCT/100;
+const isWin = ui => ui.plat==='win';
+
+/* Options for a variant or simulation control that lists a fixture table. */
+function optionsOf(spec){
+  if(spec.options) return spec.options.map(o => ({id:o[0], label:o[1]}));
+  if(spec.from==='operations') return (spec.none?[{id:'none', label:spec.none}]:[]).concat(Object.keys(FLOWS).map(k => ({id:k, label:FLOWS[k].label})));
+  if(spec.from==='installs') return Object.keys(INST).filter(k => spec.key || k!=='writable').map(k => ({id:k, label:INST[k].label}));
+  return [];
+}
+function variantsOf(id){ return SF[id].variants ? optionsOf(SF[id].variants) : null; }
+/* Every fixture the selector can show: `state` or `state.variant`. */
+function fixtureIds(){
+  const out = [];
+  ORDER.forEach(id => { const v = variantsOf(id); if(v) v.forEach(o => out.push(id+'.'+o.id)); else out.push(id); });
+  return out;
+}
+
+/* One button. `do` is a simulated action; `ext` is a link that would leave the app. */
+function btn(label, o){
+  o = o || {};
+  return `<button type="button" class="${o.cls||'btn'}"${o.do?` data-do="${o.do}"`:''}${o.ext?` data-ext="${o.ext}"`:''}${o.primary?' data-primary':''}${o.disabled?' disabled aria-disabled="true"':''}${o.attrs?' '+o.attrs:''}>${o.icon?I(o.icon):''}${label}${o.ext?I('ext'):''}</button>`;
+}
+const notes = btn('Release notes', {cls:'linkbtn', ext:'release-notes'});
+function cmdBox(c, ui, primary){ return `<div class="cmd"><code>${esc(c)}</code>${btn(ui.copied?'Copied':'Copy', {do:'copy', icon:'copy', primary:primary})}</div>`; }
+function progress(cls){ return `<div class="prog${cls?' '+cls:''}" style="--p:${PCT}%" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${PCT}"><i></i></div>`; }
+function installLink(r, primary){ return r.link ? btn(tpl(r.link.label), {cls:r.link.style, ext:'downloads', primary:primary}) : ''; }
+function canRetry(ui){ return ui.vkind==='checksum' && ui.retriesLeft>0; }
+function failActs(ui, primary){
+  return (canRetry(ui)?btn('Download again', {do:'downloadAgain', primary:primary}):'')
+    + btn(ui.copied?'Copied':'Copy details', {do:'copy', icon:'copy'})
+    + btn('What this means', {cls:'linkbtn', ext:'verification-help'});
+}
+
+/* ---------- states ----------
+   chip: null = nothing in the top bar. Names, groups and one-line summaries are in the fixtures. */
+const V = {
+  idle:{
+    status:ui=>({t:'ok', i:'check', tx:`COINCUBE is up to date. Checked ${ui.lastChecked}.`}),
+    ctl:()=>btn('Check for updates', {do:'check', primary:true}),
+    notes:()=>[['Top bar','Nothing. No dot on Settings either.'],['Settings','Status line plus “Check for updates”. The last-check time is always shown so a silent failure is visible to anyone who looks.'],['Leaves when','A check finds a newer signed release.']]},
+  manual:{
+    status:()=>({t:'acc', i:'spin', tx:'Checking for updates…'}),
+    ctl:()=>btn('Checking…', {disabled:true, primary:true}),
+    notes:()=>[['Top bar','Nothing while checking. If an update is found, the chip appears.'],['Settings','Button disables and reads “Checking…”; the status line has the spinner. Result replaces the line in place, with a polite announcement.'],['Timing','Gives up after 20 seconds and shows the offline state.']]},
+  background:{
+    quiet:()=>'Background check running. Nothing is drawn here.',
+    status:()=>({t:'acc', i:'spin', tx:'Checking for updates…'}),
+    ctl:()=>btn('Checking…', {disabled:true, primary:true}),
+    notes:()=>[['Top bar','Nothing, ever, while checking.'],['Settings','Same line as a manual check if About happens to be open; otherwise nobody sees it.'],['On failure','Silent. Only the “Last checked” date in About shows it.']]},
+  autooff:{
+    status:ui=>({t:'muted', i:'info', tx:`Automatic checks are off. Last checked ${ui.lastChecked}.`}),
+    ctl:()=>btn('Check for updates', {do:'check', primary:true}),
+    notes:()=>[['Top bar','Nothing.'],['Settings','Toggle off; the status line says so and keeps the last check date. Manual checks still work.'],['Default','On for new installs. The description names what the server sees.']]},
+
+  available:{
+    chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${NEW}`},
+    quiet:ui=> ui.dismissed ? 'Dismissed with “Not now”. The chip returns on next launch or after 24 hours.' : '',
+    pop:ui=>`<h4 id="pt">COINCUBE ${NEW} is available</h4><p class="m">You have ${CUR} · Released ${F.app.released} · ${mb(size(ui))}</p>
+      <ul>${HL.map(h=>`<li>${h}</li>`).join('')}</ul>
+      <p>${notes}</p>
+      <div class="acts">${btn('Download update', {cls:'btn primary', do:'download'})}${btn('Not now', {do:'notNow'})}</div>
+      <p class="ft">Nothing installs until you restart. Every download is checked against COINCUBE’s release signing key first.</p>`,
+    status:()=>({t:'acc', i:'down', tx:`COINCUBE ${NEW} is available. You have ${CUR}.`}),
+    ctl:()=>btn('Download update', {cls:'btn primary', do:'download', primary:true}),
+    det:ui=>`<div class="det plain"><b>What’s in ${NEW}</b><ul>${HL.map(h=>`<li>${h}</li>`).join('')}</ul><div class="acts">${notes}<span class="muted">Released ${F.app.released} · ${mb(size(ui))}</span></div></div>`,
+    navDot:true,
+    notes:()=>[['Top bar','Chip “Update available” with the download icon in accent. Panel shows version, size, three highlights, release notes link, Download and Not now.'],['Settings','Status line, primary “Download update”, highlights below. About in the left menu gets the accent dot.'],['Not now','Hides the chip until the next launch or 24 hours, whichever comes first. About keeps showing the update.'],['Never','Downloads or installs on its own.']]},
+  downloading:{
+    chip:()=>({cls:'', i:'down', label:'Updating', meta:PCT+'%', p:PCT, aria:`Downloading COINCUBE ${NEW}, ${PCT} percent`}),
+    pop:ui=>`<h4 id="pt">Downloading COINCUBE ${NEW}</h4>
+      ${progress()}
+      <div class="progl"><span>${mb(got(ui))} of ${mb(size(ui))}</span><span>${F.download.timeLeft}</span></div>
+      <p>Keep using your wallet. Nothing is installed until you choose to restart.</p>
+      <div class="acts">${btn('Cancel download', {do:'cancel'})}</div>
+      <p class="ft">Cancelling deletes the part already downloaded.</p>`,
+    status:()=>({t:'acc', i:'down', tx:`Downloading COINCUBE ${NEW}…`}),
+    ctl:()=>btn('Cancel download', {do:'cancel', primary:true}),
+    det:ui=>`<div class="det plain">${progress('first')}<div class="progl"><span>${PCT}% · ${mb(got(ui))} of ${mb(size(ui))}</span><span>${F.download.timeLeft}</span></div><p>Keep using your wallet. Nothing is installed until you choose to restart.</p></div>`,
+    navDot:true,
+    notes:()=>[['Top bar',`Chip reads “Updating ${PCT}%” with a 2px accent line filling its bottom edge. Width doesn’t change as the number grows (tabular figures, fixed slot).`],['Cancel','Immediate, no confirm. Deletes the partial file and returns to Update available.'],['Quit while downloading','Download stops and is discarded; next launch starts from Update available.']]},
+  verifying:{
+    chip:()=>({cls:'', i:'spin', label:'Verifying update', aria:'Verifying the update'}),
+    pop:()=>`<h4 id="pt">Checking the download</h4><p>COINCUBE is confirming the signature and checksum before it can install ${NEW}. This takes a few seconds.</p>`,
+    status:()=>({t:'acc', i:'spin', tx:'Verifying the download…'}),
+    ctl:()=>'',
+    navDot:true,
+    notes:()=>[['Top bar','Chip with spinner; panel has no actions.'],['Pass','Goes straight to Ready to restart, with a polite “Update ready to install”.'],['Fail','Goes to Security check failed. The file is already deleted when that screen shows.']]},
+  ready:{
+    chip:()=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${NEW}`}),
+    pop:ui=>`<h4 id="pt">COINCUBE ${NEW} is ready to install</h4>
+      <p>Downloaded and verified. Restarting takes about a minute: your Cubes lock, COINCUBE closes, installs ${NEW} and opens again.</p>
+      ${isWin(ui)?'<p>Windows will ask once for permission to run the COINCUBE installer.</p>':''}
+      <div class="acts">${btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart'})}${btn('Later', {do:'later'})}</div>
+      <p class="ft">If you quit instead, the update waits. It only installs when you press Restart to update.</p>`,
+    status:()=>({t:'ok', i:'check', tx:`COINCUBE ${NEW} is downloaded and verified.`}),
+    ctl:()=>btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', primary:true}),
+    det:ui=>`<div class="det"><p class="first">Restarting takes about a minute: your Cubes lock, COINCUBE closes, installs ${NEW} and opens again. You’ll unlock your Cubes as usual.${isWin(ui)?' Windows will ask once for permission to run the installer.':''}</p></div>`,
+    navDot:true,
+    notes:()=>[['Top bar','Chip in the selected style (accent border, warm fill): the one moment the chrome asks for attention. “Later” closes the panel; the chip stays.'],['Click Restart','Checks for sensitive work, then shows the restarting screen and quits. macOS swaps the .app atomically; Windows hands off to msiexec with one UAC prompt; Linux swaps in place.'],['Quit instead','Nothing installs. The chip is back on next launch, still verified (re-checked before install).']]},
+
+  restarting:{
+    chip:()=>({cls:'ready', i:'restart', label:'Restart to update', aria:''}),
+    over:true,
+    status:()=>({t:'ok', i:'check', tx:`COINCUBE ${NEW} is downloaded and verified.`}),
+    ctl:()=>'',
+    notes:ui=>[['Screen','Window-wide scrim and one card listing the steps. No cancel once Cubes start locking.'],['Windows',isWin(ui)?'The UAC prompt appears over this screen. Saying No returns to “Install didn’t complete”.':'On Windows the UAC prompt appears over this screen; saying No returns to “Install didn’t complete”.'],['Next launch','Opens on the new version and shows the Updated toast once.']]},
+  blocked:{
+    chip:()=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${NEW}`}),
+    pop:ui=>{const f=FLOWS[ui.env.op]; return `<div class="hd">${I('lock','t-warn')}<div><h4 id="pt">${f.title}</h4></div></div>
+      <p>${f.body}</p>
+      <div class="acts">${btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', disabled:true, attrs:'aria-describedby="whyb"'})}${btn(f.go, {do:'goToOperation'})}</div>
+      <p class="ft" id="whyb">Restart to update comes back by itself when this is done.</p>`;},
+    status:ui=>({t:'warn', i:'lock', tx:FLOWS[ui.env.op].status}),
+    ctl:()=>btn('Restart to update', {cls:'btn primary', do:'restart', icon:'restart', disabled:true, primary:true}),
+    det:ui=>{const f=FLOWS[ui.env.op]; return `<div class="det warn"><b>${f.title}</b><p>${f.body}</p><div class="acts">${btn(f.go, {do:'goToOperation'})}</div></div>`;},
+    navDot:true,
+    notes:()=>[['Rule','Restart is disabled, never hidden. One sentence says what is running and where; one button goes there.'],['Re-check','The guard runs again at the instant of restart, so a flow started after the click still stops it.'],['When it ends','The button enables in place and a polite announcement says “You can restart to update now.” No automatic restart.']]},
+  updated:{
+    status:()=>({t:'ok', i:'check', tx:`Updated to ${NEW} ${F.clock.updatedAt}. COINCUBE is up to date.`}),
+    ctl:()=>btn('Check for updates', {do:'check', primary:true}),
+    notes:()=>[['Top bar',`No chip. A toast in the usual toast spot: “COINCUBE updated to ${NEW}”, What’s new link, close. Hides after 10 seconds or on close.`],['Settings',`Version row reads ${NEW}; status line says when it updated. Component versions show the new daemon and bridge numbers.`],['Once','The toast shows on the first launch only.']]},
+
+  offline:{
+    quiet:()=>'A failed background check adds nothing here.',
+    status:ui=>({t:'warn', i:'wifi', tx:`Couldn’t reach the update server. Last checked ${ui.lastChecked}.`}),
+    ctl:()=>btn('Try again', {do:'check', primary:true}),
+    det:()=>`<div class="det plain"><p class="first">Check that this computer is online, then try again. If you use a VPN or proxy, check that it’s connected.</p></div>`,
+    notes:()=>[['Manual check','Result appears in the status line where the person pressed the button, with “Try again”.'],['Background check','Silent. The next daily check tries again.'],['Not used','No toast, no chip, no red: being offline is normal for some wallets.']]},
+  paused:{
+    chip:()=>({cls:'warn', i:'pause', label:'Update paused', aria:'Update download stopped'}),
+    pop:ui=>`<h4 id="pt">Download stopped</h4>
+      ${progress()}
+      <div class="progl"><span>${mb(got(ui))} of ${mb(size(ui))}</span><span>Waiting for a connection</span></div>
+      <p>The connection dropped. COINCUBE will carry on by itself when it’s back, or you can resume now.</p>
+      <div class="acts">${btn('Resume download', {cls:'btn primary', do:'resume'})}${btn('Cancel download', {do:'cancel'})}</div>`,
+    status:()=>({t:'warn', i:'pause', tx:`Download stopped at ${PCT}%. Waiting for a connection.`}),
+    ctl:()=>btn('Resume download', {cls:'btn primary', do:'resume', primary:true}),
+    det:ui=>`<div class="det plain"><p class="first">${mb(got(ui))} of ${mb(size(ui))} downloaded. COINCUBE will carry on by itself when the connection is back.</p><div class="acts">${btn('Cancel download', {do:'cancel'})}</div></div>`,
+    navDot:true,
+    notes:()=>[['Top bar','Chip in warn tone, “Update paused”. Not red: nothing is wrong with the update.'],['Retry','Resumes automatically when the network returns (HTTP range); “Resume download” forces it now.'],['Integrity','A resumed file is verified exactly like a fresh one.']]},
+  verifyfail:{
+    chip:()=>({cls:'bad', i:'shield', label:'Update blocked', aria:'Update blocked: failed a security check'}),
+    popCls:'bad',
+    pop:ui=>{const sig=ui.vkind==='signature'; return `<div class="hd">${I('shield','t-bad')}<h4 id="pt">This update failed a security check</h4></div>
+      <p>${sig?'The update’s signature doesn’t match COINCUBE’s release key.':'The downloaded file doesn’t match the checksum in COINCUBE’s signed release list, so it may be damaged or altered.'} COINCUBE deleted it and installed nothing. Your Cubes, wallets and keys are not affected.</p>
+      <p class="caution">Install COINCUBE only from coincube.io. Don’t open files or links anyone sends you to “fix” this.</p>
+      <div class="acts">${failActs(ui, false)}</div>
+      <p class="ft">${canRetry(ui)?'If it fails again, stop and send the copied details to support.':'COINCUBE will check again tomorrow.'}</p>`;},
+    status:()=>({t:'bad', i:'shield', tx:`Update ${NEW} failed a security check and was deleted.`}),
+    ctl:()=>'',
+    det:ui=>{const sig=ui.vkind==='signature'; return `<div class="det bad"><b>Nothing was installed</b><p>${sig?'The update’s signature doesn’t match COINCUBE’s release key.':'The downloaded file doesn’t match the checksum in COINCUBE’s signed release list.'} Your Cubes, wallets and keys are not affected. Install COINCUBE only from coincube.io.</p><div class="acts">${failActs(ui, true)}</div></div>`;},
+    navDot:true,
+    notes:()=>[['No bypass','No Install anyway, Continue, Details-then-install, or a setting to skip verification. The file is deleted before this shows.'],['Checksum','“Download again” once (a damaged download is plausible). A second failure removes it.'],['Signature','No retry. The next daily check fetches a fresh manifest. Copy details gives version, platform, which check failed, manifest key ID and UTC time; never file paths or wallet data.']]},
+  readonly:{
+    chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${NEW}`},
+    quiet:ui=> ui.dismissed ? 'Dismissed with “Not now”. The chip returns when a newer version appears.' : '',
+    pop:ui=>{const r=INST[ui.env.install]; return `<div class="hd">${I('pkg','t-acc')}<h4 id="pt">${r.title}</h4></div><p class="m">COINCUBE ${NEW} is available. You have ${CUR}.</p>
+      <p>${tpl(r.body)}</p>${r.cmd?cmdBox(r.cmd, ui, false):''}
+      <div class="acts">${installLink(r, false)}${notes}${btn('Not now', {do:'notNow'})}</div>`;},
+    status:ui=>({t:'acc', i:'pkg', tx:`COINCUBE ${NEW} is available. ${INST[ui.env.install].title}.`}),
+    ctl:()=>'',
+    det:ui=>{const r=INST[ui.env.install]; return `<div class="det plain"><p class="first">${tpl(r.body)}</p>${r.cmd?cmdBox(r.cmd, ui, true):''}<div class="acts">${installLink(r, true)}${notes}</div></div>`;},
+    navDot:true,
+    notes:()=>[['Detected','Before any download: a mounted volume, a write test on the install directory, or a package-manager or Nix store path. Nothing is downloaded.'],['Top bar','Same “Update available” chip; the panel explains instead of offering Download.'],['Not now','Hides the chip until a newer version appears, since the person can’t act inside COINCUBE.'],['Windows','Doesn’t occur: Windows always updates through the signed .msi.'],['Nix command','A placeholder from the design pass, not a confirmed command. See the open questions in README.md. The generic package-manager variant shows no command.']]},
+  rolledback:{
+    chip:()=>({cls:'warn', i:'alert', label:'Update didn’t install', aria:`Update to ${NEW} didn’t install`}),
+    pop:ui=>`<h4 id="pt">${NEW} didn’t install</h4>
+      <p>Something stopped the install, so COINCUBE kept ${CUR}. Nothing in your Cubes changed.</p>
+      ${isWin(ui)?'<p>If you said No to the Windows permission prompt, try again and choose Yes.</p>':''}
+      <div class="acts">${btn('Try again', {cls:'btn primary', do:'tryAgain'})}${btn('Get the installer from coincube.io', {cls:'linkbtn', ext:'downloads'})}</div>`,
+    status:()=>({t:'warn', i:'alert', tx:`${NEW} didn’t install. You’re still on ${CUR}.`}),
+    ctl:()=>btn('Try again', {cls:'btn primary', do:'tryAgain', primary:true}),
+    navDot:true,
+    notes:()=>[['Why it’s safe','macOS and Linux swap atomically and keep the old app until the new one launches; Windows MSI rolls back on failure.'],['Try again','Uses the already-verified file (re-verified first), so it returns to Ready to restart.'],['Tone','Warn, not red: the person’s wallet is exactly as it was.']]}
+};
+
+/* ---------- ui object and simulated actions ---------- */
+function announce(ui, level, text){ ui.announce = {level:level, text:text, n:(ui.announce?ui.announce.n:0)+1}; }
+function reject(ui, why){ ui.rejected = true; ui.note = why; return ui; }
+function variantOf(ui){
+  switch(ui.state){
+    case 'available': return ui.dismissed?'dismissed':'shown';
+    case 'blocked': return ui.env.op;
+    case 'verifyfail': return ui.vkind;
+    case 'readonly': return ui.env.install;
+    default: return null;
+  }
+}
+function fixtureId(ui){ const v = variantOf(ui); return v ? ui.state+'.'+v : ui.state; }
+
+function applyVariant(ui, v){
+  switch(ui.state){
+    case 'available': ui.dismissed = v==='dismissed'; ui.open = {L:!ui.dismissed, C:false}; break;
+    case 'blocked': ui.env.op = v; break;
+    case 'verifyfail': ui.env.verify = v; ui.vkind = v; ui.copied = false; ui.retriesLeft = 1; break;
+    case 'readonly': ui.env.install = v; ui.plat = INST[v].plat; ui.copied = false; break;
+  }
+}
+const FILE_AT = {downloading:'partial', paused:'partial', verifying:'downloaded', ready:'staged', blocked:'staged', restarting:'staged', rolledback:'staged'};
+function select(ui, id, variant){
+  if(!SF[id]) return reject(ui, 'Unknown fixture state: '+id);
+  const sf = SF[id];
+  ui.state = id;
+  ui.env = Object.assign({}, DEF_ENV, sf.env||{}, {opRace:false});
+  ui.auto = id!=='autooff';
+  ui.dismissed = false; ui.copied = false; ui.retriesLeft = 1; ui.vkind = 'signature';
+  ui.open = {L:true, C:false};
+  ui.installed = id==='updated' ? NEW : CUR;
+  ui.toast = id==='updated';
+  ui.file = FILE_AT[id] || 'none';
+  ui.lastChecked = F.clock[sf.lastChecked||'checkedNow'];
+  ui.origin = id==='manual' ? 'manual' : id==='background' ? 'background' : null;
+  const vs = variantsOf(id);
+  if(vs) applyVariant(ui, vs.some(o => o.id===variant) ? variant : vs[0].id);
+  ui.note = 'Fixture: '+fixtureId(ui);
+  announce(ui, 'polite', 'Showing state: '+sf.name);
+  return ui;
+}
+function createUi(){
+  const ui = {plat:'mac', win:'desktop', theme:'auto', announce:null, rejected:false, note:''};
+  select(ui, F.initialState);
+  ui.announce = null;
+  return ui;
+}
+
+/* A staged update is `ready` when nothing sensitive runs and `blocked` when something does.
+   env.opRace models an operation that starts between drawing the button and the click:
+   the view has not seen it yet, so only the check at action time can catch it. */
+function observeOp(ui){
+  if(ui.state==='ready' && ui.env.op!=='none' && !ui.env.opRace){ ui.state = 'blocked'; ui.note = FLOWS[ui.env.op].label+' started. Restart to update is disabled.'; }
+  else if(ui.state==='blocked' && ui.env.op==='none'){ ui.state = 'ready'; ui.env.opRace = false; ui.note = 'The operation ended. Restart to update is enabled again; nothing restarts by itself.'; announce(ui, 'polite', 'You can restart to update now.'); }
+}
+function stage(ui){
+  ui.file = 'staged'; ui.state = 'ready'; ui.note = 'Signature and checksum passed. The update is staged.';
+  announce(ui, 'polite', 'Update ready to install');
+  observeOp(ui);
+}
+function found(ui){
+  ui.dismissed = false;
+  if(ui.env.install==='writable'){ ui.state = 'available'; }
+  else { ui.state = 'readonly'; ui.plat = INST[ui.env.install].plat; }
+  announce(ui, 'polite', 'Update available');
+}
+function finishCheck(ui){
+  const manual = ui.origin==='manual';
+  ui.origin = null;
+  if(ui.env.network==='offline'){
+    if(manual){ ui.state = 'offline'; ui.note = 'Manual check failed: the update server was not reachable.'; }
+    else { ui.state = 'idle'; ui.note = 'Background check failed silently. Only the last-checked date shows it.'; }
+    return ui;
+  }
+  ui.lastChecked = F.clock.checkedNow;
+  if(ui.env.release==='newer' && ui.installed!==NEW){
+    found(ui);
+    ui.open = {L:manual, C:false};
+    ui.note = (manual?'Manual':'Background')+' check found COINCUBE '+NEW+'.';
+  } else {
+    ui.state = ui.auto ? 'idle' : 'autooff';
+    ui.note = (manual?'Manual':'Background')+' check found nothing newer.';
+  }
+  return ui;
+}
+
+function dispatch(ui, a){
+  ui.rejected = false; ui.note = '';
+  const s = ui.state, env = ui.env;
+  switch(a.type){
+    case 'select': return select(ui, a.state, a.variant);
+    case 'variant': {
+      const vs = variantsOf(s);
+      if(!vs || !vs.some(o => o.id===a.value)) return reject(ui, 'No such variant here.');
+      applyVariant(ui, a.value); ui.note = 'Fixture: '+fixtureId(ui); return ui;
+    }
+    case 'setWindow': if(!F.windows[a.value]) return reject(ui, 'Unknown window width.'); ui.win = a.value; return ui;
+    case 'setPlatform': {
+      if(!PLAT[a.value]) return reject(ui, 'Unknown platform.');
+      ui.plat = a.value;
+      const r = INST[env.install];
+      if(r.plat && r.plat!==a.value){
+        const k = Object.keys(INST).find(k => INST[k].plat===a.value);
+        env.install = (s==='readonly' && k) ? k : 'writable';
+        if(s==='readonly' && !k){ ui.state = 'available'; ui.note = PLAT[a.value].label+' always updates through its installer, so the read-only state does not occur.'; }
+      }
+      return ui;
+    }
+    case 'setEnv': {
+      if(a.key==='opRace'){ env.opRace = !!a.value; observeOp(ui); return ui; }
+      const c = F.environment.controls.find(c => c.key===a.key);
+      if(!c || !optionsOf(c).some(o => o.id===a.value)) return reject(ui, 'Unknown simulation value.');
+      env[a.key] = a.value;
+      if(a.key==='op') observeOp(ui);
+      if(a.key==='install'){
+        if(INST[a.value].plat) ui.plat = INST[a.value].plat;
+        if(s==='available' && a.value!=='writable') ui.state = 'readonly';
+        if(s==='readonly' && a.value==='writable') ui.state = 'available';
+        ui.copied = false;
+      }
+      if(a.key==='verify' && s==='verifyfail' && a.value!=='pass'){ ui.vkind = a.value; ui.copied = false; ui.retriesLeft = 1; }
+      if(a.key==='network'){
+        if(s==='downloading' && a.value==='offline'){ ui.state = 'paused'; ui.note = 'The connection dropped. The partial file is kept.'; announce(ui, 'polite', 'Download stopped'); }
+        if(s==='paused' && a.value==='online'){ ui.state = 'downloading'; ui.note = 'The connection is back. The download carried on by itself.'; }
+      }
+      return ui;
+    }
+    case 'toggleAuto':
+      ui.auto = !!a.on;
+      if(!ui.auto && (s==='idle' || s==='background')){ ui.state = 'autooff'; ui.origin = null; }
+      if(ui.auto && s==='autooff') ui.state = 'idle';
+      ui.note = 'Automatic checks are '+(ui.auto?'on':'off')+'.';
+      return ui;
+
+    case 'check':
+      if(['idle','autooff','updated','offline'].indexOf(s)<0) return reject(ui, 'Check for updates is not offered in this state.');
+      ui.state = 'manual'; ui.origin = 'manual'; ui.toast = false; ui.note = 'Manual check started.';
+      return ui;
+    case 'backgroundCheck':
+      if(!ui.auto) return reject(ui, 'Automatic checks are off, so no background check runs.');
+      if(['idle','updated','offline'].indexOf(s)<0) return reject(ui, 'A background check only starts when nothing is pending.');
+      ui.state = 'background'; ui.origin = 'background'; ui.toast = false; ui.note = 'Background check started. The top bar shows nothing.';
+      return ui;
+
+    case 'download':
+      if(s!=='available') return reject(ui, 'Download is not offered in this state.');
+      ui.state = 'downloading'; ui.file = 'partial'; ui.dismissed = false; ui.open = {L:true, C:false}; ui.note = 'Download started in the background.';
+      return ui;
+    case 'cancel':
+      if(s!=='downloading' && s!=='paused') return reject(ui, 'There is no download to cancel.');
+      ui.state = 'available'; ui.file = 'none'; ui.note = 'Download cancelled. The partial file was deleted without asking.';
+      return ui;
+    case 'resume':
+      if(s!=='paused') return reject(ui, 'There is no stopped download to resume.');
+      env.network = 'online'; ui.state = 'downloading'; ui.note = 'Download resumed (the simulated retry reaches the server).';
+      return ui;
+    case 'downloadAgain':
+      if(s!=='verifyfail' || !canRetry(ui)) return reject(ui, 'Download again is not offered: only one retry, and only after a checksum failure.');
+      ui.retriesLeft -= 1; ui.state = 'downloading'; ui.file = 'partial'; ui.copied = false; ui.note = 'Downloading again. This is the only retry.';
+      return ui;
+
+    case 'restart':
+      if(s!=='ready' && s!=='blocked') return reject(ui, 'Restart to update is not offered in this state.');
+      if(ui.file!=='staged') return reject(ui, 'No verified update is staged.');
+      if(env.op!=='none'){
+        /* Checked at action time, whatever the button looked like. */
+        ui.state = 'blocked'; ui.rejected = true; env.opRace = false; ui.open = {L:true, C:false};
+        ui.note = 'Restart refused at the moment of the click: '+FLOWS[env.op].label+' is running.';
+        return ui;
+      }
+      ui.state = 'restarting'; ui.open = {L:false, C:false}; ui.note = 'Nothing sensitive is running. Locking Cubes and restarting.';
+      return ui;
+    case 'tryAgain':
+      if(s!=='rolledback') return reject(ui, 'Try again is not offered in this state.');
+      ui.state = 'ready'; ui.note = 'The staged file was verified again.'; observeOp(ui);
+      return ui;
+    case 'goToOperation':
+      if(s!=='blocked') return reject(ui, 'Nothing sensitive is running.');
+      ui.open = {L:false, C:false}; ui.note = 'Mock: the app would show '+FLOWS[env.op].label+'. The update stays staged.';
+      return ui;
+
+    case 'notNow':
+      if(s!=='available' && s!=='readonly') return reject(ui, 'Not now is not offered in this state.');
+      ui.dismissed = true; ui.open = {L:false, C:false};
+      ui.note = s==='available' ? 'Chip hidden until the next launch or 24 hours. About still shows the update.' : 'Chip hidden until a newer version appears. About still shows the update.';
+      return ui;
+    case 'later': ui.open = {L:false, C:false}; ui.note = 'Panel closed. The chip stays.'; return ui;
+    case 'escape': ui.open = {L:false, C:false}; return ui;
+    case 'toggleChip':
+      if(a.where!=='L' && a.where!=='C') return reject(ui, 'Unknown chrome context.');
+      ui.open[a.where] = !ui.open[a.where];
+      return ui;
+    case 'copy': ui.copied = true; ui.note = 'Copied.'; return ui;
+    case 'dismissToast': ui.toast = false; return ui;
+    case 'external': ui.note = 'Mock: “'+a.label+'” opens in the system browser. Nothing in the app changes.'; return ui;
+
+    case 'relaunch':
+      if(s==='restarting') return reject(ui, 'The app is already restarting.');
+      env.op = 'none'; env.opRace = false; ui.open = {L:false, C:false};
+      if(s==='downloading' || s==='paused' || s==='verifying'){ ui.state = 'available'; ui.file = 'none'; ui.note = 'Quit and reopened. The unfinished download was discarded.'; }
+      else if(s==='ready' || s==='blocked'){ ui.state = 'ready'; ui.note = 'Quit and reopened. Nothing was installed; the staged update still waits for Restart to update.'; }
+      else if(s==='available'){ ui.dismissed = false; ui.note = 'Quit and reopened. The chip is back.'; }
+      else if(s==='updated'){ ui.state = 'idle'; ui.toast = false; ui.note = 'Quit and reopened. The Updated toast shows once only.'; }
+      else if(s==='manual' || s==='background'){ ui.state = ui.auto?'idle':'autooff'; ui.origin = null; ui.note = 'Quit and reopened. The check was dropped.'; }
+      else ui.note = 'Quit and reopened. Nothing changed.';
+      return ui;
+
+    /* The next thing the simulated world does, given the simulation settings. */
+    case 'advance':
+      if(s==='manual' || s==='background') return finishCheck(ui);
+      if(s==='downloading'){
+        if(env.network==='offline'){ ui.state = 'paused'; ui.note = 'The connection dropped. The partial file is kept.'; announce(ui, 'polite', 'Download stopped'); }
+        else { ui.state = 'verifying'; ui.file = 'downloaded'; ui.note = 'Download finished. Verifying.'; }
+        return ui;
+      }
+      if(s==='paused'){
+        if(env.network==='offline') return reject(ui, 'Still offline. The download waits.');
+        ui.state = 'downloading'; ui.note = 'The connection is back. The download carried on by itself.';
+        return ui;
+      }
+      if(s==='verifying'){
+        if(env.verify==='pass'){ stage(ui); return ui; }
+        ui.vkind = env.verify; ui.file = 'none'; ui.state = 'verifyfail'; ui.copied = false; ui.open = {L:true, C:false};
+        ui.note = (ui.vkind==='signature'?'Signature':'Checksum')+' check failed. The file was deleted. There is no way to install it.';
+        announce(ui, 'assertive', 'This update failed a security check');
+        return ui;
+      }
+      if(s==='restarting'){
+        if(env.installResult==='ok'){ ui.state = 'updated'; ui.installed = NEW; ui.file = 'none'; ui.toast = true; ui.note = 'Installed '+NEW+' and reopened.'; }
+        else { ui.state = 'rolledback'; ui.open = {L:true, C:false}; ui.note = 'The install stopped. COINCUBE reopened on '+CUR+'.'; }
+        return ui;
+      }
+      if(s==='blocked'){ env.op = 'none'; observeOp(ui); return ui; }
+      return reject(ui, 'Nothing is in progress in this state.');
+  }
+  return reject(ui, 'Unknown action: '+a.type);
+}
+
+/* ---------- chrome ---------- */
+function chipOf(ui){ const v = V[ui.state]; return v.chip ? v.chip(ui) : null; }
+function chipHTML(ui, where){
+  const c = chipOf(ui); if(!c) return '';
+  const v = V[ui.state];
+  const open = !!ui.open[where] && !!v.pop && !v.over;
+  const narrow = ui.win==='narrow';
+  const name = c.aria || (c.label+(c.meta?' '+c.meta:''));
+  return `<button type="button" class="uchip ${c.cls}${narrow?' icon':''}" data-chip="${where}" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="pop-${where}" aria-label="${esc(name)}" title="${esc(name)}"${c.p!=null?` style="--p:${c.p}%"`:''}>${I(c.i)}${narrow?'':`<span class="lbl">${c.label}</span>${c.meta?`<span class="meta">${c.meta}</span>`:''}`}${c.p!=null?'<i class="bar"></i>':''}</button>`;
+}
+function popHTML(ui, where){
+  const v = V[ui.state];
+  if(!chipOf(ui) || !v.pop || !ui.open[where] || v.over) return '';
+  return `<div class="pop ${v.popCls||''}" role="dialog" aria-labelledby="pt-${where}" id="pop-${where}" data-pop="${where}">${v.pop(ui).replace('id="pt"',`id="pt-${where}"`).replace(/id="whyb"/g,`id="whyb-${where}"`).replace(/aria-describedby="whyb"/g,`aria-describedby="whyb-${where}"`)}</div>`;
+}
+function overHTML(ui){
+  if(!V[ui.state].over) return '';
+  return `<div class="over"><div class="card" role="alertdialog" aria-label="Restarting to update"><span class="big">${I('restart')}</span><h4>Restarting to update</h4><p>COINCUBE will open again on ${NEW} in about a minute.</p>
+  <ol><li class="done">${I('check')}Checked that nothing sensitive is running</li><li class="now">${I('spin')}Locking your Cubes</li><li class="next">${I('dot')}${isWin(ui)?'Handing over to the Windows installer':'Closing and installing '+NEW}</li><li class="next">${I('dot')}Opening COINCUBE ${NEW}</li></ol>
+  ${isWin(ui)?'<p>Windows will ask once for permission to run the COINCUBE installer.</p>':''}</div></div>`;
+}
+function toastHTML(ui){
+  if(!ui.toast) return '';
+  return `<div class="toast" role="status">${I('check')}<div><b>COINCUBE updated to ${NEW}</b>${btn('What’s new', {cls:'linkbtn', ext:'release-notes'})}</div><button type="button" class="x" data-do="dismissToast" aria-label="Close">${I('x')}</button></div>`;
+}
+function quietHTML(ui){ const v = V[ui.state]; const q = v.quiet ? v.quiet(ui) : ''; return q ? `<p class="quiet">${q}</p>` : ''; }
+
+/* Launcher / Home: [chip] [Connect] [Settings]. */
+function launcher(ui){
+  const cube = `<svg viewBox="0 0 96 110" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M48 6 90 30v50L48 104 6 80V30z"/><path d="M6 30l42 24 42-24M48 54v50"/></svg>`;
+  return `<div class="top"><span class="brand">${I('cube')}<b>COINCUBE</b></span><span class="grow"></span>
+    <div class="tr" data-slot="update-chip">${chipHTML(ui,'L')}<span class="cc">${I('user')}<b>Connect</b><span class="muted" aria-hidden="true">·</span><span class="si">Sign in</span></span><span class="setb">${I('gear')}<span>Settings</span></span></div></div>
+    <div class="stage"><div class="bk" aria-hidden="true"><div class="floor"></div><div class="cubes">${cube}${cube}${cube}</div><div class="bbar"><i></i><i style="width:200px"></i></div></div>
+    ${quietHTML(ui)}${popHTML(ui,'L')}${toastHTML(ui)}</div>${overHTML(ui)}`;
+}
+/* Inside an open Cube: [chip] [eye] [Connect] [Settings]. Same slot, same chip. */
+function incube(ui){
+  return `<div class="top"><span class="brand">${I('cube')}<b>COINCUBE</b></span><span class="grow"></span>
+    <div class="tr" data-slot="update-chip">${chipHTML(ui,'C')}<span class="ico" aria-hidden="true">${I('eye')}</span><span class="cc">${I('user')}<b>Connect</b><span class="muted" aria-hidden="true">·</span><span class="d">alex@example.test</span>${I('chev')}</span><span class="setb">${I('gear')}<span>Settings</span></span></div></div>
+    <div class="stage"><div class="bk" aria-hidden="true"><div class="side"><i style="width:70%"></i><i></i><i style="width:80%"></i><i style="width:60%"></i><i style="width:75%"></i></div><div class="cnt"><i class="big"></i><i class="blk"></i><i style="width:70%"></i><i style="width:55%"></i><i class="blk" style="height:64px"></i></div></div>
+    ${quietHTML(ui)}${popHTML(ui,'C')}${toastHTML(ui)}</div>${overHTML(ui)}`;
+}
+
+/* ---------- Settings › This device › About ---------- */
+function settings(ui){
+  const v = V[ui.state];
+  const s = v.status(ui);
+  const nav = [['sun','Appearance'],['grid','Launcher'],['eye','Balances & motion'],['code','Developer'],['pulse','Diagnostics'],['info','About']];
+  return `<div class="sheetf"><div class="shead"><div class="grow"><h3>Settings</h3><p>These settings apply to this device, not to any Cube or account.</p></div>
+    <span class="tg" aria-hidden="true"><span>Connect</span><span class="on">This device</span></span>
+    <span class="btn close">${I('x')}Close</span></div>
+    <div class="sbody"><div class="nav" aria-hidden="true">${nav.map(n=>`<div class="ni${n[1]==='About'?' on':''}">${I(n[0])}<span>${esc(n[1])}</span>${n[1]==='About'&&v.navDot?'<span class="ndot" title="Update waiting"></span>':''}</div>`).join('')}</div>
+    <div class="content"><div class="sec"><h4>About</h4><ul class="rows">
+      <li class="row"><span><span class="lbl">COINCUBE Desktop version</span><span class="dsc">Installed on this device</span></span><span class="ctl val">${ui.installed}</span><span class="scope">This device</span></li>
+      <li class="row" data-row="software-update"><span><span class="lbl">Software update</span><span class="stt t-${s.t}" role="status">${I(s.i)}<span class="tx">${s.tx}</span></span></span><span class="ctl">${v.ctl(ui)}</span><span class="scope">This device</span>${v.det?v.det(ui):''}</li>
+      <li class="row" data-row="auto-check"><span><label class="lbl" for="autochk">Automatically check for updates</label><span class="dsc" id="autod">Asks the COINCUBE update server once a day while COINCUBE is open. The server sees this computer’s IP address and the version it runs. Turn off to check only when you choose.</span></span><span class="ctl"><input type="checkbox" role="switch" class="sw" id="autochk" aria-describedby="autod"${ui.auto?' checked':''}><span class="swst">${ui.auto?'On':'Off'}</span></span><span class="scope">This device</span></li>
+      <li class="row" data-row="build-provenance"><span><span class="lbl">Build provenance</span><span class="dsc">Which build this is, and whether it was reproduced</span></span><span class="ctl val muted">Unavailable</span><span class="scope">This device</span></li>
+      <li class="row"><span><span class="lbl">Component versions</span><span class="dsc">Wallet daemon and Spark bridge</span></span><span class="ctl"></span><span class="scope">This device</span></li>
+      <li class="row"><span><span class="lbl">Open-source licenses</span><span class="dsc">Licenses for the software COINCUBE Desktop is built on</span></span><span class="ctl"><span class="linkbtn">View licenses</span></span><span class="scope">This device</span></li>
+    </ul></div></div></div></div>${overHTML(ui)}`;
+}
+
+/* ---------- review controls ---------- */
+function segHTML(name, legend, opts, cur){
+  return `<fieldset class="seg" data-seg="${name}"><legend>${esc(legend)}</legend>${opts.map(o=>`<input type="radio" name="v-${name}" id="v-${name}-${o.id}" value="${o.id}"${o.id===cur?' checked':''}><label for="v-${name}-${o.id}">${esc(o.label)}</label>`).join('')}</fieldset>`;
+}
+function variantHTML(ui){
+  const vs = variantsOf(ui.state);
+  return vs ? segHTML('variant', SF[ui.state].variants.legend, vs, variantOf(ui)) : '';
+}
+function groups(){
+  const g = [];
+  F.states.forEach(s => { let e = g.find(x => x.name===s.group); if(!e){ e = {name:s.group, states:[]}; g.push(e); } e.states.push(s); });
+  return g;
+}
+/* The fixture state selector: a rail on wide pages, a select on narrow ones. */
+function railHTML(ui){
+  return groups().map(g=>`<div><h3>${esc(g.name)}</h3><ul>${g.states.map(s=>`<li><button type="button" data-state="${s.id}" aria-current="${s.id===ui.state}"><span class="pip ${s.pip}" aria-hidden="true"></span>${esc(s.name)}</button></li>`).join('')}</ul></div>`).join('')
+   + `<p class="legend"><span><span class="pip chip"></span>chip</span><span><span class="pip warn"></span>warn</span><span><span class="pip bad"></span>security</span><br>No dot: nothing in the top bar.</p>`;
+}
+function pickHTML(ui){
+  return groups().map(g=>`<optgroup label="${esc(g.name)}">${g.states.map(s=>`<option value="${s.id}"${s.id===ui.state?' selected':''}>${esc(s.name)}</option>`).join('')}</optgroup>`).join('');
+}
+function simHTML(ui){
+  return `<div class="sim" role="group" aria-label="Simulation (mock only)">`
+    + F.environment.controls.map(c=>`<label>${esc(c.label)}<select data-env="${c.key}">${optionsOf(c).map(o=>`<option value="${o.id}"${ui.env[c.key]===o.id?' selected':''}>${esc(o.label)}</option>`).join('')}</select></label>`).join('')
+    + `<label class="chk"><input type="checkbox" data-race${ui.env.opRace?' checked':''}>It starts at the instant Restart is pressed</label>`
+    + btn('Next event', {do:'advance'}) + btn('Background check', {do:'backgroundCheck'}) + btn('Quit and reopen', {do:'relaunch'})
+    + `<p class="simlog"><b>Last event:</b> ${esc(ui.note||'none')}</p></div>`;
+}
+
+/* ---------- structured reading of a rendered state (copy table, verify.js) ---------- */
+const ENT = {'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"'};
+function text(html){ return String(html).replace(/<svg[\s\S]*?<\/svg>/g,'').replace(/<[^>]+>/g,' ').replace(/&(amp|lt|gt|quot);/g, m => ENT[m]).replace(/\s+/g,' ').trim(); }
+function buttons(html){
+  const out = []; const re = /<button\b([^>]*)>([\s\S]*?)<\/button>/g; let m;
+  while((m = re.exec(html))){
+    const at = m[1]; if(/data-chip=/.test(at)) continue;
+    const d = /data-do="([^"]+)"/.exec(at), e = /data-ext="([^"]+)"/.exec(at), al = /aria-label="([^"]+)"/.exec(at);
+    out.push({label: text(m[2]) || (al?al[1]:''), do: d?d[1]:null, ext: e?e[1]:null, disabled: /\sdisabled\b/.test(at), primary: /\sdata-primary\b/.test(at)});
+  }
+  return out;
+}
+function describe(ui){
+  const v = V[ui.state];
+  const over = !!v.over;
+  const c = over ? null : chipOf(ui);
+  const popH = (c && v.pop) ? v.pop(ui) : '';
+  const h = /<h4 id="pt">([\s\S]*?)<\/h4>/.exec(popH);
+  const aboutH = v.ctl(ui) + (v.det ? v.det(ui) : '');
+  const about = buttons(aboutH);
+  return {
+    id: fixtureId(ui), state: ui.state, variant: variantOf(ui), name: SF[ui.state].name,
+    chip: c ? {label: c.label+(c.meta?' '+c.meta:''), tone: c.cls||'plain', name: c.aria||c.label, progress: c.p!=null} : null,
+    panelTitle: over ? 'Restarting to update' : ui.toast ? `COINCUBE updated to ${NEW}` : h ? text(h[1]) : null,
+    panelText: text(popH), panelActions: buttons(popH),
+    status: over ? null : v.status(ui).tx, tone: v.status(ui).t,
+    aboutText: text(aboutH), aboutActions: about,
+    primary: about.find(a => a.primary) || null,
+    navDot: !!v.navDot, overlay: over, toast: !!ui.toast, version: ui.installed, auto: ui.auto, file: ui.file
+  };
+}
+function copyTableHTML(){
+  const rows = fixtureIds().map(fid => {
+    const p = fid.split('.'); const ui = createUi(); select(ui, p[0], p[1]); const d = describe(ui);
+    const opt = p[1] ? (variantsOf(p[0]).find(o => o.id===p[1])||{}).label : '';
+    return `<tr><td>${esc(d.name)}${opt?`<br><span class="muted">${esc(opt)}</span>`:''}</td><td>${esc(d.chip?d.chip.label:'—')}</td><td>${esc(d.panelTitle||'—')}</td><td>${esc(d.status||'—')}</td></tr>`;
+  });
+  return `<thead><tr><th>State</th><th>Top bar chip</th><th>Panel title</th><th>Settings status line</th></tr></thead><tbody>${rows.join('')}</tbody>`;
+}
+
+return {
+  fixtures: F, stateIds: ORDER.slice(), fixtureIds: fixtureIds, variantsOf: variantsOf, optionsOf: optionsOf,
+  createUi: createUi, dispatch: dispatch, describe: describe, fixtureId: fixtureId, text: text, buttons: buttons,
+  html: {launcher: launcher, cube: incube, about: settings, rail: railHTML, pick: pickHTML, sim: simHTML, variant: variantHTML, copyTable: copyTableHTML},
+  notes: ui => V[ui.state].notes(ui), views: Object.keys(V)
+};
+}
+
+/* =====================================================================
+   Page. Everything below needs a browser.
+   ===================================================================== */
+function mount(M){
+  const F = M.fixtures;
+  const ui = M.createUi();
+  const $ = id => document.getElementById(id);
+  let timer = null, lastN = 0;
+
+  function globalSegs(){
+    const seg = (name, opts, cur) => opts.map(o=>`<input type="radio" name="${name}" id="${name}-${o[0]}" value="${o[0]}"${o[0]===cur?' checked':''}><label for="${name}-${o[0]}">${o[1]}</label>`).join('');
+    $('winSeg').innerHTML = '<legend>Window width</legend>'+seg('win', Object.keys(F.windows).map(k=>[k, F.windows[k].label]), ui.win);
+    $('platSeg').innerHTML = '<legend>Platform</legend>'+seg('plat', Object.keys(F.platforms).map(k=>[k, F.platforms[k].label]), ui.plat);
+    $('themeSeg').innerHTML = '<legend>Theme</legend>'+seg('theme', [['auto','System'],['dark','Dark'],['light','Light']], ui.theme);
+  }
+  /* The panel hangs under its chip and shifts left to stay inside the window. */
+  function placePops(){
+    ['L','C'].forEach(w=>{
+      const f = $(w==='L'?'fLaunch':'fCube'); const chip = f.querySelector('[data-chip]'); const pop = f.querySelector('[data-pop]');
+      if(!chip || !pop) return;
+      const fr = f.getBoundingClientRect(), cr = chip.getBoundingClientRect();
+      const left = Math.max(12, Math.min(cr.left-fr.left, fr.width-pop.offsetWidth-12));
+      pop.style.right = 'auto'; pop.style.left = left+'px';
+    });
+  }
+  function focusKey(el){
+    if(!el || el===document.body) return null;
+    if(el.id) return '#'+el.id;
+    if(el.dataset.chip) return `[data-chip="${el.dataset.chip}"]`;
+    if(el.dataset.env) return `[data-env="${el.dataset.env}"]`;
+    if(el.dataset.state) return `#rail [data-state="${el.dataset.state}"]`;
+    const host = el.closest('[data-pop],#fSet,#sim'); if(!host || !el.dataset.do) return null;
+    const hs = host.id ? '#'+host.id : `[data-pop="${host.dataset.pop}"]`;
+    return `${hs} [data-do="${el.dataset.do}"]`;
+  }
+  function render(){
+    const key = focusKey(document.activeElement);
+    const st = F.states.find(s => s.id===ui.state);
+    $('stName').textContent = st.name;
+    $('stLine').textContent = st.line;
+    $('variant').innerHTML = M.html.variant(ui);
+    $('sim').innerHTML = M.html.sim(ui);
+    $('rail').innerHTML = M.html.rail(ui);
+    $('pickSel').innerHTML = M.html.pick(ui);
+    ['fLaunch','fCube'].forEach(id => $(id).classList.toggle('narrow', ui.win==='narrow'));
+    $('fLaunch').innerHTML = M.html.launcher(ui);
+    $('fCube').innerHTML = M.html.cube(ui);
+    $('fSet').innerHTML = M.html.about(ui);
+    $('notes').innerHTML = M.notes(ui).map(n=>`<div><dt>${n[0]}</dt><dd>${n[1]}</dd></div>`).join('');
+    document.querySelectorAll('input[name="plat"]').forEach(i => { i.checked = i.value===ui.plat; });
+    document.querySelectorAll('input[name="win"]').forEach(i => { i.checked = i.value===ui.win; });
+    placePops();
+    if(ui.announce && ui.announce.n!==lastN){
+      lastN = ui.announce.n;
+      $(ui.announce.level==='assertive'?'alert':'live').textContent = ui.announce.text;
+    }
+    if(key){ const again = document.querySelector(key); if(again) again.focus(); }
+    try{ history.replaceState(null, '', '#'+M.fixtureId(ui)); }catch(e){}
+  }
+  function act(a){
+    clearTimeout(timer);
+    M.dispatch(ui, a);
+    /* A manual check answers by itself after a moment; every other step waits for "Next event". */
+    if(ui.state==='manual') timer = setTimeout(() => { if(ui.state==='manual'){ M.dispatch(ui, {type:'advance'}); render(); } }, 1600);
+    render();
+  }
+
+  document.addEventListener('click', e=>{
+    const st = e.target.closest('[data-state]'); if(st){ act({type:'select', state:st.dataset.state}); return; }
+    const chip = e.target.closest('[data-chip]'); if(chip){ act({type:'toggleChip', where:chip.dataset.chip}); return; }
+    const d = e.target.closest('[data-do]'); if(d){ if(!d.disabled) act({type:d.dataset.do}); return; }
+    const x = e.target.closest('[data-ext]'); if(x){ act({type:'external', ext:x.dataset.ext, label:x.textContent.trim()}); return; }
+    if((ui.open.L || ui.open.C) && e.target.closest('.chromef') && !e.target.closest('[data-pop]')) act({type:'escape'});
+  });
+  document.addEventListener('keydown', e=>{
+    if(e.key==='Escape' && (ui.open.L || ui.open.C)){
+      const w = ui.open.L ? 'L' : 'C';
+      act({type:'escape'});
+      const c = document.querySelector(`[data-chip="${w}"]`); if(c) c.focus();
+    }
+  });
+  document.addEventListener('change', e=>{
+    const t = e.target;
+    if(t.name==='plat'){ act({type:'setPlatform', value:t.value}); return; }
+    if(t.name==='win'){ act({type:'setWindow', value:t.value}); return; }
+    if(t.name==='theme'){
+      ui.theme = t.value;
+      if(t.value==='auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', t.value);
+      try{ localStorage.setItem('cdsk70-theme', t.value); }catch(err){}
+      return;
+    }
+    if(t.id==='pickSel'){ act({type:'select', state:t.value}); return; }
+    if(t.id==='autochk'){ act({type:'toggleAuto', on:t.checked}); return; }
+    if(t.dataset.env){ act({type:'setEnv', key:t.dataset.env, value:t.value}); return; }
+    if('race' in t.dataset){ act({type:'setEnv', key:'opRace', value:t.checked}); return; }
+    if(t.closest('[data-seg="variant"]')){ act({type:'variant', value:t.value}); }
+  });
+  window.addEventListener('resize', placePops);
+
+  try{ const th = localStorage.getItem('cdsk70-theme'); if(th==='dark' || th==='light'){ ui.theme = th; document.documentElement.setAttribute('data-theme', th); } }catch(e){}
+  const h = decodeURIComponent((location.hash||'').slice(1)).split('.');
+  if(M.stateIds.indexOf(h[0])>=0){ M.dispatch(ui, {type:'select', state:h[0], variant:h[1]}); ui.announce = null; }
+  globalSegs();
+  $('copyTable').innerHTML = M.html.copyTable();
+  render();
+}
+
+if(typeof document==='undefined'){
+  root.CDSK70_MOCK = createMock(root.CDSK70_FIXTURES);
+} else {
+  mount(createMock(JSON.parse(document.getElementById('fixtures').textContent)));
+}
+})(typeof globalThis!=='undefined' ? globalThis : this);
+</script>
+</body>
+</html>
