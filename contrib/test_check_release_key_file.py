@@ -55,6 +55,11 @@ class KeyFileTests(unittest.TestCase):
     def test_empty_expected_key_fails(self):
         self.assertIn("empty", self.problems({"breez-api-key": KEY.encode()}, key="")[0])
 
+    def test_placeholder_key_fails(self):
+        placeholder = checker.PLACEHOLDER
+        problems = self.problems({"breez-api-key": placeholder.encode()}, key=placeholder)
+        self.assertIn("placeholder", problems[0])
+
     def test_cli_never_prints_the_key(self):
         with tempfile.TemporaryDirectory() as d:
             tarball = build(d, {"coincube": KEY.encode(), "breez-api-key": KEY.encode()})

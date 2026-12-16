@@ -20,8 +20,13 @@
 # - CONST_RANDOM_SEED fixes the value const-random (via rust-ini) otherwise
 #   draws at compile time.
 # - --remap-path-prefix and -ffile-prefix-map rewrite the checkout and Cargo
-#   home paths that panic locations and C sources embed, so two checkouts at
-#   different paths can produce the same bytes.
+#   home paths that panic locations and C sources embed. That is not enough
+#   for two checkouts at different paths to give the same bytes: the vendored
+#   OpenSSL also records its compiler flags (these prefix maps included) and
+#   its absolute build directory as strings. Building at one fixed path is the
+#   lasting fix; reproducibility.yml shows what still differs.
+# - RUSTFLAGS, CFLAGS and CXXFLAGS from the caller are ignored (with a
+#   warning), so a local flag such as -C target-cpu=native cannot slip in.
 # - A repository-root .env is refused: coincube-gui/build.rs bakes every key in
 #   it into the binary.
 #
@@ -52,14 +57,27 @@ export CARGO_PROFILE_RELEASE_LTO=true
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 export TZ=UTC LC_ALL=C
 
+for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CFLAGS CXXFLAGS; do
+  if [ -n "${!var:-}" ]; then
+    echo "warning: ignoring $var from the environment: the release recipe sets its own" >&2
+  fi
+  unset "$var"
+done
+
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 cargo_home="$(cd "$cargo_home" && pwd -P)"
 src="$(pwd -P)"
-remap="--remap-path-prefix=$src=/coincube-desktop --remap-path-prefix=$cargo_home=/cargo"
-export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$remap"
+# CFLAGS is split on whitespace, so a path with a space would break the maps.
+case "$src$cargo_home" in
+  *[[:space:]]*)
+    echo "refusing to build: the checkout or Cargo home path contains whitespace ($src, $cargo_home)" >&2
+    exit 1
+    ;;
+esac
+export RUSTFLAGS="--remap-path-prefix=$src=/coincube-desktop --remap-path-prefix=$cargo_home=/cargo"
 prefix_map="-ffile-prefix-map=$src=/coincube-desktop -ffile-prefix-map=$cargo_home=/cargo"
-export CFLAGS="${CFLAGS:+$CFLAGS }$prefix_map"
-export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$prefix_map"
+export CFLAGS="$prefix_map"
+export CXXFLAGS="$prefix_map"
 
 echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH ($(date -u -d "@$SOURCE_DATE_EPOCH" 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH"))"
 echo "CONST_RANDOM_SEED=$CONST_RANDOM_SEED"

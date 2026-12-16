@@ -80,9 +80,9 @@ jobs:
         uses: ./.github/actions/load-build-env
 
       # Two LTO'd minimal-profile builds now share this runner (the gui and the
-      # Spark bridge, which has its own target dir), on top of the restored
-      # target/ cache. nightly.yml already had to reclaim this space for one of
-      # them; ubuntu-latest's ~14 GB does not stretch to two. Linux only — the
+      # Spark bridge, which has its own target dir), built cold: the Linux leg
+      # restores no target/ cache. nightly.yml already had to reclaim this space
+      # for one of them; ubuntu-latest's ~14 GB does not stretch to two. Linux only — the
       # macOS and Windows runners have headroom and lack these paths.
       - name: Free disk space (Linux)
         if: matrix.platform == 'linux'
@@ -177,6 +177,8 @@ jobs:
           # contains the key (contrib/check_release_key_file.py). A tarball
           # without the file ships a Spark wallet that reports "not
           # configured", and no signing or bridge check below would notice.
+          # It also refuses DUMMY_BREEZ_API_KEY, which a workflow_dispatch run
+          # gets in place of the secret.
           contrib/release/linux/package.sh ${{ matrix.target }} ${{ env.COINCUBE_VERSION }}
           python3 contrib/check_release_tarball.py "$stage.tar.gz" "$stage/coincube-mcp"
 

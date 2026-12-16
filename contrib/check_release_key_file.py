@@ -6,7 +6,9 @@
 The expected key is read from BREEZ_API_KEY and is never printed. The check
 fails unless <stage-directory>/breez-api-key is a regular file whose trimmed
 content is non-empty and equals the key, and no other member of the tarball
-contains the key. A tarball without the file ships a Spark wallet that reports
+contains the key. The debug placeholder DUMMY_BREEZ_API_KEY (what releases.yml
+sets on a manual run) is refused: a tarball holding it would pass every other
+check and ship a Spark wallet that cannot authenticate. A tarball without the file ships a Spark wallet that reports
 "not configured" (docs/SPARK_WALLET.md#breez-api-key), and a binary that
 contains the key cannot be reproduced without it.
 """
@@ -15,6 +17,7 @@ import sys
 import tarfile
 
 KEY_FILE = "breez-api-key"
+PLACEHOLDER = "DUMMY_BREEZ_API_KEY"
 CHUNK = 1 << 20
 
 
@@ -35,6 +38,8 @@ def check(tarball, stage, key):
     key = key.strip()
     if not key:
         return ["BREEZ_API_KEY is empty, so there is nothing to check the key file against"]
+    if key == PLACEHOLDER:
+        return [f"BREEZ_API_KEY is the debug placeholder {PLACEHOLDER}, not a real key"]
     needle = key.encode()
     problems = []
     key_member = f"{stage}/{KEY_FILE}"
