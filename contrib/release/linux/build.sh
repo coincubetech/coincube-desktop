@@ -39,7 +39,10 @@ if [ -e .env ]; then
   exit 1
 fi
 
-eval "$(python3 contrib/release/load_build_env.py --shell)"
+# Assign first: a failing loader then stops the script (set -e), where
+# `eval "$(...)"` alone would carry on with no settings.
+settings="$(python3 contrib/release/load_build_env.py --shell)"
+eval "$settings"
 
 unset BREEZ_API_KEY
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git show -s --format=%ct HEAD)}"
