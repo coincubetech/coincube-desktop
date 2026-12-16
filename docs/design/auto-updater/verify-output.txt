@@ -63,15 +63,19 @@ ok - macOS: run from disk image: check finds an update → guidance, no Download
 ok - macOS: /Applications not writable: check finds an update → guidance, no Download, nothing fetched
 ok - Linux: Nix: check finds an update → guidance, no Download, nothing fetched
 ok - Linux: package manager: check finds an update → guidance, no Download, nothing fetched
+ok - package-managed Linux guidance names no package command: no command box, no Copy button, no invocation in the mock or the spec
 ok - Windows: the installer permission prompt is announced before restart, during it, and after a declined prompt
 
 # Every reachable state
-    2619 distinct app states, 94284 transitions tried, all 16 states reached
+    2619 distinct app states, 107379 transitions tried, all 16 states reached
 ok - from every fixture, by any sequence of actions and events: the installed version changes only via Restart to update with nothing sensitive running
 
 # Page wiring
 ok - page script fills the selector and three boards from the fixtures, follows #hash, and routes clicks to the model
+ok - readonly:mac-dmg: clicking the primary “Get 1.1.0 from coincube.io” through the page’s click listener shows the simulated open and changes nothing else
+    309 clicks; link buttons: release-notes (Release notes, What’s new); security-check-help (What this means); downloads (Get 1.1.0 from coincube.io, coincube.io downloads, Get the installer from coincube.io)
+ok - every enabled button drawn on the page, in every fixture, does something observable when clicked through the page’s click listener
 
 # Recorded output
 ok - verify-output.txt is the output of this run
-48 checks passed, 0 failed
+51 checks passed, 0 failed

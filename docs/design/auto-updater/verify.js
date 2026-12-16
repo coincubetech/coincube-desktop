@@ -242,9 +242,14 @@ check('every enabled button drawn in any fixture does something, and each state�
     for (const s of ['launcher', 'cube']) {
       const u = clone(ui); u.open = { L: true, C: true };
       for (const b of buttons(draw(u, s))) {
-        assert(b.do || b.link, `${where}: button “${b.label}” on ${s} does nothing`);
+        assert(b.do || b.disabled, `${where}: button “${b.label}” on ${s} has no action the page can route`);
+        if (b.link) eq(b.do, 'open:' + b.link, `${where}: link button “${b.label}” on ${s} is not wired to its simulated open`);
         if (b.do && !b.disabled) { const r = M.dispatch(clone(u), b.do); assert(r.ok, `${where}: “${b.label}” (${b.do}) on ${s} was refused: ${r.refused}`); }
       }
+    }
+    for (const b of buttons(draw(ui, 'about'))) {
+      assert(b.do || b.disabled, `${where}: About button “${b.label}” has no action the page can route`);
+      if (b.link) eq(b.do, 'open:' + b.link, `${where}: About link button “${b.label}” is not wired to its simulated open`);
     }
     for (const b of buttons(draw(ui, 'about'))) if (b.do && !b.disabled) { const r = M.dispatch(clone(ui), b.do); assert(r.ok, `${where}: About “${b.label}” was refused: ${r.refused}`); }
     for (const b of buttons(M.page.simHTML(ui))) { const r = M.dispatch(clone(ui), b.do); assert(r.ok, `${where}: simulated “${b.label}” was refused: ${r.refused}`); }
@@ -432,7 +437,8 @@ check('connection drops mid-download: “Update paused” keeps the partial file
 });
 
 section('Verification failure: no bypass');
-const INSTALL_PATHS = ['restart', 'download', 'resume', 'tryAgain', 'later', 'sim:verified', 'sim:installed', 'sim:downloaded', 'sim:reconnected'];
+const INSTALL_PATHS = ['restart', 'download', 'resume', 'tryAgain', 'later', 'open:downloads', 'open:release-notes', 'sim:verified', 'sim:installed', 'sim:downloaded', 'sim:reconnected'];
+const HELP = 'open:security-check-help';   // “What this means”: explains the failure in the browser; it is not a way to install
 function assertNoBypass(ui, allowed) {
   const u = clone(ui); u.open = { L: true, C: true };
   const acts = Array.from(new Set(buttons(drawAll(u)).filter(b => b.do && !b.disabled).map(b => b.do).filter(a => !a.startsWith('toggleChip') && a !== 'toggleAuto')));
@@ -447,16 +453,16 @@ check('signature failure: file deleted, announced assertively, no retry, no inst
   eq(statusLine(ui), 'Update 1.1.0 failed a security check and was deleted.');
   openPanel(ui, 'launcher');
   assert(draw(ui, 'launcher').includes('Install COINCUBE only from coincube.io.'));
-  assertNoBypass(ui, ['copy']);
+  assertNoBypass(ui, ['copy', HELP]);
   const r = M.dispatch(ui, 'downloadAgain'); eq(r.ok, false); eq(r.refused, 'no-retry');
 });
 check('checksum failure: one “Download again”, verified the same way; a second failure removes it', () => {
   const ui = M.createUI('verifying'); simulate(ui, 'sim:badChecksum');
-  eq(M.fixtureId(ui), 'verifyfail:checksum'); assertNoBypass(ui, ['copy', 'downloadAgain']);
+  eq(M.fixtureId(ui), 'verifyfail:checksum'); assertNoBypass(ui, ['copy', 'downloadAgain', HELP]);
   assert(press(ui, 'about', 'Download again').ok); eq(ui.state, 'downloading'); eq(ui.progress, 0);
   simulate(ui, 'sim:downloaded'); eq(ui.state, 'verifying', 'the second download is verified too');
   simulate(ui, 'sim:badChecksum');
-  eq(M.fixtureId(ui), 'verifyfail:checksum-repeat'); assertNoBypass(ui, ['copy']);
+  eq(M.fixtureId(ui), 'verifyfail:checksum-repeat'); assertNoBypass(ui, ['copy', HELP]);
   const r = M.dispatch(ui, 'downloadAgain'); eq(r.ok, false); eq(r.refused, 'no-retry');
 });
 check('after a failure the next daily check starts clean and can offer the release again', () => {
@@ -482,6 +488,22 @@ for (const key of Object.keys(M.RO)) {
     assert(draw(ui, 'about').includes(M.RO[key].title), 'About keeps the guidance');
   });
 }
+// A shell or package-manager invocation: a tool name followed by a subcommand or flag.
+const PKG_COMMAND = /\b(?:sudo|nix(?:-env|-channel)?|nixos-rebuild|home-manager|apt(?:-get)?|dnf|yum|pacman|zypper|flatpak|snap|brew|rpm|dpkg)\s+(?:-{1,2}[A-Za-z]|profile|install|upgrade|update|refresh|switch|env)\b/;
+check('package-managed Linux guidance names no package command: no command box, no Copy button, no invocation in the mock or the spec', () => {
+  assert(PKG_COMMAND.test('nix profile upgrade coincube') && PKG_COMMAND.test('sudo apt-get install coincube') && !PKG_COMMAND.test('Update COINCUBE with Nix, the same way you installed it'), 'the command pattern is wrong');
+  for (const key of Object.keys(M.RO)) {
+    const ui = M.createUI('readonly:' + key); ui.open = { L: true, C: true };
+    const all = drawAll(ui);
+    assert(!/<code\b|<pre\b|<kbd\b|class="cmd"/.test(all), `${key}: draws a command box`);
+    assert(!labels(all).some(l => /^cop(y|ied)/i.test(l)), `${key}: offers a Copy button`);
+    eq(M.dispatch(clone(ui), 'copy').ok, false, `${key}: “copy” must be refused`);
+    const m = PKG_COMMAND.exec(M.text(all)); assert(!m, `${key}: guidance contains a command: ${m && m[0]}`);
+    assert(M.RO[key].cmd === undefined, `${key}: fixture carries a command`);
+    const p = M.describe('readonly:' + key).primary; eq(p.link, 'downloads', `${key}: primary action`);
+  }
+  for (const [name, src] of [['mock.html', html], ['README.md', readme]]) { const m = PKG_COMMAND.exec(src); assert(!m, `${name} contains a package command: ${m && m[0]}`); }
+});
 check('Windows: the installer permission prompt is announced before restart, during it, and after a declined prompt', () => {
   const says = (id, plat, s) => { const ui = M.createUI(id); M.setPlatform(ui, plat); return drawAll(ui).includes(s); };
   assert(says('ready', 'win', 'Windows will ask once for permission to run the COINCUBE installer.'));
@@ -496,10 +518,10 @@ check('Windows: the installer permission prompt is announced before restart, dur
  * ===================================================================== */
 section('Every reachable state');
 check('from every fixture, by any sequence of actions and events: the installed version changes only via Restart to update with nothing sensitive running', () => {
-  const ACTIONS = ['check', 'download', 'cancel', 'resume', 'downloadAgain', 'notNow', 'later', 'restart', 'goToOp', 'tryAgain', 'copy', 'toggleAuto', 'toggleChip:L', 'toggleChip:C', 'closePanel', 'closeToast',
+  const ACTIONS = ['check', 'download', 'cancel', 'resume', 'downloadAgain', 'notNow', 'later', 'restart', 'goToOp', 'tryAgain', 'copy', 'open:release-notes', 'open:downloads', 'open:security-check-help', 'open:bogus', 'open', 'toggleAuto', 'toggleChip:L', 'toggleChip:C', 'closePanel', 'closeToast',
     'sim:bgCheck', 'sim:found', 'sim:none', 'sim:unreachable', 'sim:downloaded', 'sim:dropped', 'sim:reconnected', 'sim:verified', 'sim:badSignature', 'sim:badChecksum',
     'sim:opStart:psbt', 'sim:opStart:send', 'sim:opStart:kit', 'sim:opEnd', 'sim:installed', 'sim:installFailed', 'sim:dayPassed', 'sim:relaunch', 'bogus', 'sim:bogus'];
-  const key = ui => { const k = clone(ui); delete k.live; delete k.theme; delete k.win; delete k.copied; return JSON.stringify(k); };
+  const key = ui => { const k = clone(ui); delete k.live; delete k.notice; delete k.theme; delete k.win; delete k.copied; return JSON.stringify(k); };
   const seen = new Set(), queue = [];
   const add = ui => { const k = key(ui); if (!seen.has(k)) { seen.add(k); queue.push(ui); } };
   for (const id of M.FIXTURE_IDS) for (const plat of PLATS) { const ui = M.createUI(id); if (M.setPlatform(ui, plat)) add(ui); }
@@ -512,6 +534,7 @@ check('from every fixture, by any sequence of actions and events: the installed 
       const r = M.dispatch(to, a); edges++;
       const at = `${M.fixtureId(from)} --${a}--> ${to.state}`;
       if (!r.ok && !(a === 'restart' && /^active-operation:/.test(r.refused || ''))) eq(JSON.stringify(to), before, `${at}: a refused action changed state`);
+      if (a.startsWith('open')) eq(key(to), key(from), `${at}: a link changed the app's state`);
       if (to.installed !== from.installed) assert(from.state === 'restarting' && a === 'sim:installed', `${at}: version changed outside the restart path`);
       if (to.state === 'restarting' && from.state !== 'restarting') assert(a === 'restart' && r.ok && !from.op && from.staged, `${at}: entered restarting without a clear Restart to update`);
       if (to.staged && !from.staged) assert(from.state === 'verifying' && a === 'sim:verified', `${at}: staged without passing verification`);
@@ -532,18 +555,48 @@ check('from every fixture, by any sequence of actions and events: the installed 
  * 5. The page script boots against a stand-in document (still no browser)
  * ===================================================================== */
 section('Page wiring');
-check('page script fills the selector and three boards from the fixtures, follows #hash, and routes clicks to the model', () => {
+/** Boot the page script against a stand-in document. Returns its elements and the listeners it registered. */
+function bootPage(hash) {
   const els = {};
   const el = id => (els[id] ||= { id, innerHTML: '', textContent: '', className: '', value: '', style: {}, dataset: {}, focus() {}, querySelector: () => null, getBoundingClientRect: () => ({ left: 0, width: 0 }), setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; } });
   const handlers = {}; const timers = [];
   const document = { getElementById: el, documentElement: el('html'), activeElement: null, querySelector: () => null, querySelectorAll: () => [], addEventListener: (t, f) => { handlers[t] = f; } };
   const ctx = vm.createContext({
-    document, location: { hash: '#blocked:send' }, history: { replaceState(a, b, url) { ctx.location.hash = url; } },
+    document, location: { hash }, history: { replaceState(a, b, url) { ctx.location.hash = url; } },
     localStorage: { getItem: () => null, setItem() {} }, setTimeout: (f, ms) => { timers.push({ f, ms }); }, decodeURIComponent
   });
   ctx.window = { addEventListener() {} };
   vm.runInContext(script('updater-model'), ctx);
   vm.runInContext(script('updater-page'), ctx, { filename: 'mock.html#updater-page' });
+  return { els, handlers, timers, ctx };
+}
+/**
+ * Stand-in for a click on one <button> the page has drawn. The event target is built from that
+ * button's own attributes, and closest() answers the selectors the page's click listener asks
+ * for from those attributes alone, so a button the listener does not route does nothing here too.
+ */
+function drawnButtons(page, boardId) {
+  const list = [];
+  const re = /<button\b([^>]*)>([\s\S]*?)<\/button>/g;
+  let m;
+  while ((m = re.exec(page.els[boardId].innerHTML))) {
+    const attrs = m[1], dataset = {};
+    attrs.replace(/\bdata-([a-z-]+)="([^"]*)"/g, (all, k, v) => { dataset[k.replace(/-([a-z])/g, (x, c) => c.toUpperCase())] = v; return all; });
+    list.push({ board: boardId, label: M.text(m[2]) || attr(attrs, 'aria-label') || '', dataset, disabled: /\bdisabled\b/.test(attrs) });
+  }
+  return list;
+}
+function clickDrawn(page, b) {
+  const target = { tagName: 'BUTTON', dataset: b.dataset, disabled: b.disabled };
+  target.closest = sel => {
+    const m = /^(button)?\[data-([a-z-]+)\]$/.exec(sel);
+    if (!m) throw new Error(`the page asked for a selector this stand-in does not model: ${sel}`);
+    return m[2].replace(/-([a-z])/g, (x, c) => c.toUpperCase()) in b.dataset ? target : null;
+  };
+  page.handlers.click({ target });
+}
+check('page script fills the selector and three boards from the fixtures, follows #hash, and routes clicks to the model', () => {
+  const { els, handlers, timers, ctx } = bootPage('#blocked:send');
   eq(els.stId.textContent, 'blocked:send', 'opens on the fixture named in the URL');
   for (const id of M.FIXTURE_IDS) assert(els.pickSel.innerHTML.includes(`<option value="${id}"`), `selector lacks ${id}`);
   assert(els.rail.innerHTML.includes('data-fixture="idle"') && els.fLaunch.innerHTML.includes('uchip') && els.fCube.innerHTML.includes('uchip') && els.fSet.innerHTML.includes('Software update'), 'boards not drawn');
@@ -559,6 +612,62 @@ check('page script fills the selector and three boards from the fixtures, follow
   assert(els.scL.className.includes('narrow') && els.scC.className.includes('narrow') && els.fCube.innerHTML.includes('ico-only'), 'narrow window not applied');
   handlers.change({ target: { id: 'pickSel', value: 'verifyfail:signature', dataset: {} } }); eq(els.stId.textContent, 'verifyfail:signature');
   handlers.keydown({ key: 'Escape' }); assert(!els.fLaunch.innerHTML.includes('data-pop'), 'Esc closes the panel');
+});
+check('readonly:mac-dmg: clicking the primary “Get 1.1.0 from coincube.io” through the page’s click listener shows the simulated open and changes nothing else', () => {
+  const page = bootPage('#readonly:mac-dmg'), { els } = page;
+  eq(els.stId.textContent, 'readonly:mac-dmg'); eq(els.notice.innerHTML, '', 'no result is shown before a click');
+  for (const board of ['fLaunch', 'fSet']) {
+    page.handlers.change({ target: { id: 'pickSel', value: 'readonly:mac-dmg', dataset: {} } });
+    eq(els.notice.innerHTML, '', 'reselecting the fixture clears the result');
+    const b = drawnButtons(page, board).find(x => x.label === 'Get 1.1.0 from coincube.io');
+    assert(b && !b.disabled, `${board}: the download-site button is not drawn`);
+    const before = els[board].innerHTML;
+    clickDrawn(page, b);
+    assert(els.notice.innerHTML.includes('data-notice="open:downloads"'), `${board}: the click showed nothing`);
+    eq(M.text(els.notice.innerHTML), 'Simulated: the system browser would open the coincube.io downloads page. The mock opened nothing and downloaded nothing.');
+    eq(els.live.textContent, 'Simulated: the system browser would open the coincube.io downloads page. The mock opened nothing and downloaded nothing.', 'announced politely');
+    eq(els.stId.textContent, 'readonly:mac-dmg', 'still the same fixture'); eq(els[board].innerHTML, before, 'the app surface is unchanged');
+  }
+  clickDrawn(page, drawnButtons(page, 'fLaunch').find(x => x.label === 'Not now'));
+  eq(els.notice.innerHTML, '', 'the next action clears the result');
+  eq(page.timers.length, 0, 'no timers');
+});
+check('every enabled button drawn on the page, in every fixture, does something observable when clicked through the page’s click listener', () => {
+  const page = bootPage(''), { els } = page;
+  const BOARDS = ['fLaunch', 'fCube', 'fSet', 'sim'];
+  const snapshot = () => JSON.stringify(['stId', 'notice', 'fLaunch', 'fCube', 'fSet', 'sim', 'live', 'liveA'].map(id => els[id] ? els[id].innerHTML + '\u0000' + els[id].textContent : ''));
+  const select = (id, openCube) => {
+    page.handlers.change({ target: { id: 'pickSel', value: id, dataset: {} } });
+    if (openCube) { const chip = drawnButtons(page, 'fCube').find(b => (b.dataset.do || '').startsWith('toggleChip:')); if (chip && !chip.disabled) clickDrawn(page, chip); }
+    eq(els.stId.textContent, id, 'fixture selected');
+  };
+  let clicks = 0; const linkClicks = {};
+  for (const id of M.FIXTURE_IDS) for (const openCube of [false, true]) {
+    select(id, openCube);
+    const drawn = BOARDS.flatMap(board => drawnButtons(page, board));
+    for (let i = 0; i < drawn.length; i++) {
+      select(id, openCube);
+      const b = BOARDS.flatMap(board => drawnButtons(page, board))[i];
+      const where = `${id}: “${b.label}” on ${b.board}`;
+      const before = snapshot();
+      clickDrawn(page, b); clicks++;
+      if (b.disabled) { eq(snapshot(), before, `${where}: a disabled button did something`); continue; }
+      assert(snapshot() !== before, `${where}: the click did nothing`);
+      if (b.dataset.link) {
+        const what = M.LINKS[b.dataset.link]; assert(what, `${where}: unknown link target ${b.dataset.link}`);
+        assert(els.notice.innerHTML.includes(`data-notice="open:${b.dataset.link}"`) && M.text(els.notice.innerHTML).includes(what.what), `${where}: the simulated open is not shown`);
+        eq(els.stId.textContent, id, `${where}: a link changed the fixture`);
+        (linkClicks[b.dataset.link] ||= new Set()).add(b.label);
+      }
+    }
+  }
+  eq(Object.keys(linkClicks).sort().join(' '), Object.keys(M.LINKS).sort().join(' '), 'link targets clicked');
+  for (const l of ['Release notes', 'What’s new', 'What this means', 'Get 1.1.0 from coincube.io', 'coincube.io downloads', 'Get the installer from coincube.io'])
+    assert(Object.values(linkClicks).some(s => s.has(l)), `link button “${l}” was never clicked`);
+  page.handlers.change({ target: { id: 'pickSel', value: 'blocked:kit', dataset: {} } });
+  clickDrawn(page, drawnButtons(page, 'fSet').find(b => b.label === 'Go to Recovery Kit'));
+  assert(els.notice.innerHTML.includes('data-notice="navigate:kit"'), '“Go to Recovery Kit” shows no simulated result');
+  out(`    ${clicks} clicks; link buttons: ${Object.entries(linkClicks).map(([to, s]) => `${to} (${Array.from(s).join(', ')})`).join('; ')}`);
 });
 
 /* =====================================================================

@@ -163,8 +163,6 @@ svg{flex:none}
 .pop .hd svg{width:20px;height:20px;margin-top:1px}
 .pop.bad{box-shadow:var(--shadow),inset 0 0 0 1px var(--bad)}
 .caution{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:var(--bad-bg);color:var(--ink)}
-.cmd{display:flex;align-items:center;gap:8px;margin-top:10px;padding:6px 6px 6px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)}
-.cmd code{flex:1;font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12.5px;overflow-x:auto;white-space:nowrap}
 
 .prog{height:6px;border-radius:3px;background:var(--skel);overflow:hidden;margin-top:12px}
 .prog i{display:block;height:100%;width:var(--p,0%);background:var(--accent);border-radius:3px}
@@ -310,6 +308,7 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
       <div id="variant"></div>
     </div>
     <div class="sim" id="sim" role="group" aria-label="Simulated events"></div>
+    <div class="sim" id="notice" aria-label="Simulated result"></div>
     <div class="boards">
       <figure class="board"><figcaption>Launcher <span>top bar, signed out of Connect</span></figcaption><div class="scroller" id="scL"><div class="frame chromef" id="fLaunch" data-surface="launcher"></div></div></figure>
       <figure class="board"><figcaption>Inside a Cube <span>top bar, signed in</span></figcaption><div class="scroller" id="scC"><div class="frame chromef" id="fCube" data-surface="cube"></div></div></figure>
@@ -361,7 +360,7 @@ table.copy td:first-child{white-space:nowrap;font-weight:500}
       <li><b>Install on quit</b><span>Staged updates wait for the Restart button and never install on quit. Is that strict enough, or too strict for people who never click it?</span></li>
       <li><b>Critical updates</b><span>Should the signed manifest be able to mark a release critical, for example a security fix, so the chip can’t be dismissed? This design has no such flag.</span></li>
       <li><b>Skip this version</b><span>Left out on purpose: only “Not now”. Add it?</span></li>
-      <li><b>Package-manager commands</b><span>The Nix command shown is a placeholder. Which commands or channels are actually supported for Nix and other Linux packages?</span></li>
+      <li><b>Package-manager commands</b><span>No package-manager command is shown, for Nix or any other Linux package. Which commands or channels are actually supported, and should the app ever name one?</span></li>
       <li><b>Long-failing background checks</b><span>A failed background check is silent. Should About, or the chip, say something after, say, 14 days without a successful check?</span></li>
       <li><b>Checking again after a security failure</b><span>About shows no “Check for updates” button while an update is blocked, so with automatic checks off there is no way to look for a fixed release until the next launch. Add the button there?</span></li>
     </ul>
@@ -436,20 +435,26 @@ const RO = {
     act:{cls:'btn', label:`Get ${NEW} from coincube.io`}},
   'linux-nix':{label:'Linux: Nix', plat:'linux',
     title:'Update COINCUBE with Nix',
-    body:'Nix installed COINCUBE, so Nix needs to update it. Run:',
-    // Placeholder from the design pass; the supported command is an open question in README.md.
-    cmd:'nix profile upgrade coincube'},
+    // No command is shown: which Nix commands or channels are supported is an open question in README.md.
+    body:`Nix installed COINCUBE, and COINCUBE can’t change files in the Nix store. Update it with Nix, the same way you installed it, to get ${NEW}, or get the signed tarball from coincube.io.`,
+    act:{cls:'linkbtn', label:'coincube.io downloads'}},
   'linux-pkg':{label:'Linux: package manager', plat:'linux',
     title:'Update COINCUBE with your package manager',
     body:`Your system’s package manager installed COINCUBE, and COINCUBE can’t change its own files. Update it there to get ${NEW}, or get the signed tarball from coincube.io.`,
     act:{cls:'linkbtn', label:'coincube.io downloads'}}
 };
-const roAct = r => r.act ? `<button type="button" class="${r.act.cls}" data-link="downloads">${r.act.label}${I('ext')}</button>` : '';
+// Links that leave the app. The mock opens nothing: pressing one records the destination and says so on the page.
+const LINKS = {
+  'release-notes':{what:`the COINCUBE ${NEW} release notes on coincube.io`},
+  'downloads':{what:'the coincube.io downloads page'},
+  'security-check-help':{what:'the coincube.io help page about failed security checks'}
+};
+const linkBtn = (label, to, cls) => `<button type="button" class="${cls}" data-link="${to}" data-do="open:${to}">${label}${I('ext')}</button>`;
+const roAct = r => linkBtn(r.act.label, 'downloads', r.act.cls);
 const btn = (label, act, cls, extra) => `<button type="button" class="${cls||'btn'}" data-do="${act}"${extra||''}>${label}</button>`;
-const link = (label, to) => `<button type="button" class="linkbtn" data-link="${to}">${label}${I('ext')}</button>`;
+const link = (label, to) => linkBtn(label, to, 'linkbtn');
 const restartBtn = (ui, disabled, extra) => `<button type="button" class="btn primary" data-do="restart"${disabled?' disabled aria-disabled="true"':''}${extra||''}>${I('restart')}Restart to update</button>`;
 const progBar = ui => `<div class="prog" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${ui.progress}" style="--p:${ui.progress}%"><i></i></div>`;
-function cmdBox(ui, c){return `<div class="cmd"><code>${esc(c)}</code><button type="button" class="btn sm" data-do="copy">${I('copy')}${ui.copied?'Copied':'Copy'}</button></div>`}
 const sig = ui => ui.vkind==='signature';
 const canRetryDownload = ui => ui.vkind==='checksum' && ui.vAttempt<2;
 
@@ -650,17 +655,16 @@ const S = {
     chip:ui=> ui.dismissed ? null : {cls:'', i:'down', label:'Update available', aria:`Update available: COINCUBE ${NEW}`},
     quiet:ui=> ui.dismissed ? 'Dismissed with “Not now”. The chip returns when a newer version appears.' : '',
     pop:ui=>{const r=RO[ui.install]; return `<div class="hd">${I('pkg','t-acc')}<h4 id="pt">${r.title}</h4></div><p class="m" style="margin-top:6px">COINCUBE ${NEW} is available. You have ${CUR}.</p>
-      <p>${r.body}</p>${r.cmd?cmdBox(ui,r.cmd):''}
-      <div class="acts">${roAct(r)}${link('Release notes','release-notes')}${btn('Not now','notNow')}</div>`},
+      <p>${r.body}</p>      <div class="acts">${roAct(r)}${link('Release notes','release-notes')}${btn('Not now','notNow')}</div>`},
     status:ui=>({t:'acc', i:'pkg', tx:`COINCUBE ${NEW} is available. ${RO[ui.install].title}.`}),
     ctl:()=>'',
-    det:ui=>{const r=RO[ui.install]; return `<div class="det plain"><p class="first">${r.body}</p>${r.cmd?cmdBox(ui,r.cmd):''}<div class="acts">${roAct(r)}${link('Release notes','release-notes')}</div></div>`},
+    det:ui=>{const r=RO[ui.install]; return `<div class="det plain"><p class="first">${r.body}</p><div class="acts">${roAct(r)}${link('Release notes','release-notes')}</div></div>`},
     navDot:true,
     variant:ui=>seg('ro','Install',Object.entries(RO).map(([k,v])=>['readonly:'+k,v.label]), fixtureId(ui)),
-    primary:ui=>{const r=RO[ui.install]; return r.act?{label:r.act.label, link:'downloads'}:{label:'Copy', do:'copy'}},
-    result:ui=>(RO[ui.install].cmd?'Copies the command; nothing downloads.':'Opens coincube.io in the system browser; nothing downloads in the app.')+' “Not now” hides the chip until a newer version appears.',
+    primary:ui=>({label:RO[ui.install].act.label, link:'downloads'}),
+    result:()=>'Opens coincube.io in the system browser; nothing downloads in the app. “Not now” hides the chip until a newer version appears.',
     sims:()=>[],
-    notes:[['Detected','Before any download: a mounted volume, a write test on the install directory, or a package-manager or Nix store path. Nothing is downloaded.'],['Top bar','Same “Update available” chip; the panel explains instead of offering Download.'],['Not now','Hides the chip until a newer version appears, since the person can’t act inside COINCUBE.'],['Windows','Doesn’t occur: Windows always updates through the signed .msi.'],['Nix command','The command in the Nix variant is a placeholder from the design pass. The supported commands are an open question below.']]},
+    notes:[['Detected','Before any download: a mounted volume, a write test on the install directory, or a package-manager or Nix store path. Nothing is downloaded.'],['Top bar','Same “Update available” chip; the panel explains instead of offering Download.'],['Not now','Hides the chip until a newer version appears, since the person can’t act inside COINCUBE.'],['Windows','Doesn’t occur: Windows always updates through the signed .msi.'],['No commands','No variant shows a package-manager command, Nix included. Which commands or channels are supported is an open question below.']]},
   rolledback:{g:'Problems', name:'Install didn’t complete', pip:'warn', term:'Staged / restart (install stopped)',
     line:'The install stopped (UAC declined, disk full, swap failed). COINCUBE reopened on the old version.',
     chip:()=>({cls:'warn', i:'alert', label:'Update didn’t install', aria:`Update to ${NEW} didn’t install`}),
@@ -733,6 +737,7 @@ function blank(){
     vkind:'signature', vAttempt:0,             // last verification failure, checksum failures for this release
     open:{L:false,C:false},                    // chip panel open in the Launcher / in a Cube
     copied:false, toast:false,
+    notice:null,                               // what the last simulated link or navigation would have done: {kind, to, text}
     live:null                                  // last announcement: {text, mode:'polite'|'assertive'}
   };
 }
@@ -761,7 +766,7 @@ function dispatch(ui, action){
   const [kind, a, b] = String(action).split(':');
   const s = ui.state;
   const r = kind==='sim' ? simulate(ui, a, b) : act(ui, kind, a);
-  if(r.ok){ if(ui.state!==s) ui.copied=false; settle(ui); }
+  if(r.ok){ if(ui.state!==s) ui.copied=false; if(!r.notice) ui.notice=null; settle(ui); }
   return r;
 
   function act(ui, kind, a){
@@ -796,12 +801,22 @@ function dispatch(ui, action){
         ui.state='restarting'; return OK;
       case 'goToOp':
         if(s!=='blocked') return refuse('not-in-this-state');
-        ui.open={L:false,C:false}; return {ok:true, navigate:ui.op};
+        ui.open={L:false,C:false};
+        ui.notice={kind:'navigate', to:ui.op, text:`Simulated: COINCUBE would show the running flow (${OPS[ui.op].label}). The mock has no such screen, so nothing else changed.`};
+        say(ui, ui.notice.text);
+        return {ok:true, navigate:ui.op, notice:true};
+      case 'open':
+        // Leaves the app for the system browser. Only a link drawn in this state can be pressed.
+        if(!LINKS[a]) return refuse('unknown-link');
+        if(!linksDrawn(ui).includes(a)) return refuse('not-in-this-state');
+        ui.notice={kind:'open', to:a, text:`Simulated: the system browser would open ${LINKS[a].what}. The mock opened nothing and downloaded nothing.`};
+        say(ui, ui.notice.text);
+        return {ok:true, opened:a, notice:true};
       case 'tryAgain':
         if(s!=='rolledback' || !ui.staged) return refuse('not-in-this-state');
         ui.state = ui.op ? 'blocked' : 'ready'; return OK;
       case 'copy':
-        if(s!=='verifyfail' && !(s==='readonly' && RO[ui.install].cmd)) return refuse('not-in-this-state');
+        if(s!=='verifyfail') return refuse('not-in-this-state');
         ui.copied=true; return OK;
       case 'toggleAuto':
         ui.auto=!ui.auto;
@@ -882,6 +897,14 @@ function dispatch(ui, action){
       default: return refuse('unknown-event');
     }
   }
+}
+
+// Link targets on screen in this state, with both chip panels open.
+function linksDrawn(ui){
+  const u = Object.assign({}, ui, {open:{L:true, C:true}});
+  const found = [];
+  (launcher(u)+incube(u)+settings(u)).replace(/data-link="([^"]+)"/g, (m, to)=>{ if(!found.includes(to)) found.push(to); return m; });
+  return found;
 }
 
 /* ---------- review controls ---------- */
@@ -966,6 +989,7 @@ function simHTML(ui){
   if(!sims.length) return '';
   return `<span class="lab">Simulate, outside the app:</span>${sims.map(([a,l])=>`<button type="button" class="btn sm" data-do="${a}">${esc(l)}</button>`).join('')}`;
 }
+function noticeHTML(ui){ return ui.notice ? `<span class="lab">Simulated:</span><span data-notice="${ui.notice.kind}:${ui.notice.to}">${esc(ui.notice.text.replace(/^Simulated: /,''))}</span>` : ''; }
 function radios(name, opts, cur, disabled){
   return opts.map(([k,l])=>`<input type="radio" name="${name}" id="${name}-${k}" value="${k}"${k===cur?' checked':''}${disabled&&disabled(k)?' disabled':''}><label for="${name}-${k}">${l}</label>`).join('');
 }
@@ -1012,10 +1036,10 @@ function notesHTML(ui){ return val(S[ui.state].notes, ui).map(([t,d])=>`<div><dt
 function variantHTML(ui){ const st=S[ui.state]; return st.variant ? st.variant(ui) : ''; }
 
 const api = {
-  NEW, CUR, PLAT, OPS, RO, STATES:S, ORDER, FIXTURES, FIXTURE_IDS,
+  NEW, CUR, PLAT, OPS, RO, LINKS, STATES:S, ORDER, FIXTURES, FIXTURE_IDS,
   createUI, applyFixture, fixtureId, defaultFixture, dispatch, setPlatform, describe, text,
   surfaces:{launcher, cube:incube, about:settings},
-  page:{railHTML, pickHTML, simHTML, variantHTML, notesHTML, copyTableHTML, winSegHTML, platSegHTML, themeSegHTML}
+  page:{railHTML, pickHTML, simHTML, noticeHTML, variantHTML, notesHTML, copyTableHTML, winSegHTML, platSegHTML, themeSegHTML}
 };
 root.UpdaterMock = api;
 })(typeof globalThis!=='undefined' ? globalThis : this);
@@ -1054,6 +1078,7 @@ function render(){
   $('stId').textContent = id;
   $('variant').innerHTML = M.page.variantHTML(ui);
   $('sim').innerHTML = M.page.simHTML(ui);
+  $('notice').innerHTML = M.page.noticeHTML(ui);
   $('scL').className = $('scC').className = 'scroller' + (ui.win==='narrow' ? ' narrow' : '');
   $('fLaunch').innerHTML = M.surfaces.launcher(ui);
   $('fCube').innerHTML = M.surfaces.cube(ui);

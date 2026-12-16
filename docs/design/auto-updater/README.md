@@ -139,7 +139,7 @@ The table is generated from `mock.html` by `verify.js --update`, and
 | `verifyfail:checksum-repeat` | Security check failed: Checksum, second time | Verification failure | Update blocked | This update failed a security check | Update 1.1.0 failed a security check and was deleted. | — | The file is deleted again and “Download again” is removed. No bypass; the next daily check starts over. |
 | `readonly:mac-dmg` | Can’t update in place: macOS: run from disk image | Read-only or package-managed install | Update available | Move COINCUBE to Applications to update | COINCUBE 1.1.0 is available. Move COINCUBE to Applications to update. | Get 1.1.0 from coincube.io (opens browser) | Opens coincube.io in the system browser; nothing downloads in the app. “Not now” hides the chip until a newer version appears. |
 | `readonly:mac-perm` | Can’t update in place: macOS: /Applications not writable | Read-only or package-managed install | Update available | COINCUBE can’t replace itself on this Mac | COINCUBE 1.1.0 is available. COINCUBE can’t replace itself on this Mac. | Get 1.1.0 from coincube.io (opens browser) | Opens coincube.io in the system browser; nothing downloads in the app. “Not now” hides the chip until a newer version appears. |
-| `readonly:linux-nix` | Can’t update in place: Linux: Nix | Read-only or package-managed install | Update available | Update COINCUBE with Nix | COINCUBE 1.1.0 is available. Update COINCUBE with Nix. | Copy | Copies the command; nothing downloads. “Not now” hides the chip until a newer version appears. |
+| `readonly:linux-nix` | Can’t update in place: Linux: Nix | Read-only or package-managed install | Update available | Update COINCUBE with Nix | COINCUBE 1.1.0 is available. Update COINCUBE with Nix. | coincube.io downloads (opens browser) | Opens coincube.io in the system browser; nothing downloads in the app. “Not now” hides the chip until a newer version appears. |
 | `readonly:linux-pkg` | Can’t update in place: Linux: package manager | Read-only or package-managed install | Update available | Update COINCUBE with your package manager | COINCUBE 1.1.0 is available. Update COINCUBE with your package manager. | coincube.io downloads (opens browser) | Opens coincube.io in the system browser; nothing downloads in the app. “Not now” hides the chip until a newer version appears. |
 | `rolledback` | Install didn’t complete | Staged / restart (install stopped) | Update didn’t install | 1.1.0 didn’t install | 1.1.0 didn’t install. You’re still on 1.0.0. | Try again | Verifies the staged file again and returns to Ready to restart. |
 <!-- state-matrix:end -->
@@ -256,7 +256,7 @@ ID and the UTC time. It never includes file paths or wallet data.
 | macOS, running from the mounted disk image | `readonly:mac-dmg` | "Move COINCUBE to Applications to update". Quit, drag it into Applications, open it from there. Link to coincube.io. |
 | macOS, `/Applications/COINCUBE.app` not writable by this account | `readonly:mac-perm` | "COINCUBE can't replace itself on this Mac". Get the signed installer from coincube.io or ask the Mac's administrator. |
 | Linux, installed by the system package manager | `readonly:linux-pkg` | "Update COINCUBE with your package manager". Update it there, or get the signed tarball from coincube.io. No command is shown. |
-| Linux, installed by Nix | `readonly:linux-nix` | "Update COINCUBE with Nix", with a command box and a Copy button. See the note below. |
+| Linux, installed by Nix | `readonly:linux-nix` | "Update COINCUBE with Nix". Update it with Nix, the same way it was installed, or get the signed tarball from coincube.io. No command is shown. |
 | Windows, any install | `ready`, `restarting`, `rolledback` on Windows | Windows always updates through the signed installer. Before and during restart: "Windows will ask once for permission to run the COINCUBE installer." If the prompt was declined: "If you said No to the Windows permission prompt, try again and choose Yes." |
 
 - A read-only or package-managed install is detected before any download.
@@ -265,11 +265,13 @@ ID and the UTC time. It never includes file paths or wallet data.
   offering Download. **Not now** hides the chip until a newer version appears,
   because the person can't act inside COINCUBE.
 - Windows has no read-only variant.
-- **Nix command.** The design pass shows `nix profile upgrade coincube` in the
-  Nix variant and marks it a placeholder. This spec keeps the command box
-  because the approved design has it, but the command itself is not confirmed.
-  The build ticket must not ship a command until the open question below is
-  answered. For every other package manager the copy names no command.
+- **No package commands.** No variant names a package-manager command, and
+  there is no command box or Copy button. The design pass drew a command box
+  with a placeholder command in the Nix variant; this spec leaves it out
+  because CDSK-70 rules out guessing at package commands and no Nix command
+  or channel is confirmed. The Nix variant uses the same shape as the
+  package-manager variant: a sentence and a link to coincube.io. A build
+  ticket may add a command only after the open question below is answered.
 
 ## Proposed defaults
 
@@ -307,8 +309,8 @@ For asynchronous review on the design PR.
    critical so the chip can't be dismissed? This design has no such flag.
 6. **Skip this version.** Left out on purpose; only "Not now" exists. Add it?
 7. **Package-manager commands.** Which commands or channels are supported for
-   Nix and other Linux packages? Until this is answered the Nix command is a
-   placeholder.
+   Nix and other Linux packages, and should the app ever show one? Until this
+   is answered the design shows no command for any of them.
 8. **Long-failing background checks.** A failed background check is silent.
    Should About or the chip say something after, say, 14 days without a
    successful check?
@@ -329,6 +331,11 @@ with it:
   in words.
 - A "Simulate" strip for events from outside the app, so each transition can be
   walked instead of jumped to.
+- A "Simulated:" line under that strip for actions that leave the app. Release
+  notes, "What's new", "What this means" and the coincube.io buttons open
+  nothing in the mock; pressing one states which page the system browser would
+  open. The "Go to …" button on a restart hold reports the same way.
+- No command box in the Nix variant (see Platform guidance).
 - A `verifyfail:checksum-repeat` fixture for the second checksum failure, which
   the design pass described but did not draw. Its footer line ("It failed
   twice. Send the copied details to support. COINCUBE will check again
