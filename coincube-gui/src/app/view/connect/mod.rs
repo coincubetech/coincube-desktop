@@ -4233,11 +4233,57 @@ mod renewal_banner_tests {
     }
 
     #[test]
-    fn recovery_kit_allowance_follows_cube_limit() {
-        use billing::FeatureValue::Included;
+    fn recovery_kit_allowance_follows_kit_limit() {
+        use billing::FeatureValue::{Included, Muted};
+        let kit_row = |rows: &[(String, billing::FeatureValue)]| {
+            rows.iter()
+                .find(|(n, _)| n.starts_with("Cube Recovery Kit"))
+                .cloned()
+        };
+        // No catalog bullet: the row still comes from the entitlement.
+        let mut account = dashboard_panel();
+        account.features = Some(billing_v2_features());
+        account.plan = Some(plan(PlanTier::Free, PlanStatus::Active, None));
+        assert_eq!(
+            kit_row(&billing::account_feature_rows(&account)),
+            Some((
+                "Cube Recovery Kit (not included)".to_string(),
+                Muted("—".to_string())
+            ))
+        );
+        account.plan = Some(plan(PlanTier::Pro, PlanStatus::Active, None));
+        assert_eq!(
+            kit_row(&billing::account_feature_rows(&account)),
+            Some((
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                Included
+            ))
+        );
+        // Catalog unavailable: offline fallback.
+        account.features = None;
+        assert_eq!(
+            kit_row(&billing::account_feature_rows(&account)),
+            Some((
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                Included
+            ))
+        );
+        // An explicit zero from Connect is kept, even on a paid plan.
+        let mut zero = plan(PlanTier::Pro, PlanStatus::Active, None);
+        zero.entitlements.recovery_kit_limit = Some(0);
+        zero.entitlements.cube_limit = 3;
+        account.plan = Some(zero);
+        assert_eq!(
+            kit_row(&billing::account_feature_rows(&account)),
+            Some((
+                "Cube Recovery Kit (not included)".to_string(),
+                Muted("—".to_string())
+            ))
+        );
+
         let mut account = dashboard_panel();
         let mut features = billing_v2_features();
-        // The server's bullet lags the entitlement (7 vs 10 Cubes).
+        // The server's bullet lags the entitlement (7 vs 10 kits).
         features
             .plans
             .iter_mut()
@@ -4248,7 +4294,10 @@ mod renewal_banner_tests {
         account.features = Some(features);
         account.plan = Some(plan(PlanTier::Estate, PlanStatus::Active, None));
         let rows = billing::account_feature_rows(&account);
-        assert!(rows.contains(&("Cube Recovery Kit (up to 10)".to_string(), Included)));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 10 per network)".to_string(),
+            Included
+        )));
         assert!(!rows.iter().any(|(n, _)| n.contains("up to 7")));
     }
 

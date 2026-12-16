@@ -102,11 +102,11 @@ fn fallback_entitlements(tier: &PlanTier) -> PlanEntitlements {
     };
     PlanEntitlements {
         cube_limit: account_tier.cube_limit() as u32,
-        recovery_kit_limit: match tier {
+        recovery_kit_limit: Some(match tier {
             PlanTier::Free => 0,
             PlanTier::Pro => 3,
             PlanTier::Estate => 10,
-        },
+        }),
         recovery_alerts: true,
         inheritance_escrow: *tier == PlanTier::Estate,
         collaborative_invitations: *tier == PlanTier::Estate,
@@ -115,16 +115,16 @@ fn fallback_entitlements(tier: &PlanTier) -> PlanEntitlements {
     }
 }
 
-/// An omitted recoveryKitLimit parses as 0: never show a paid plan as
-/// "not included"; use the plan's own value, else the offline default.
+/// An omitted recoveryKitLimit is `None` (an explicit 0 is kept: "not
+/// included"); fill it from the plan's own value, else the offline default.
 fn fill_kit_limit(state: &ConnectAccountPanel, tier: &PlanTier, ent: &mut PlanEntitlements) {
-    if ent.recovery_kit_limit == 0 {
+    if ent.recovery_kit_limit.is_none() {
         ent.recovery_kit_limit = state
             .plan
             .as_ref()
-            .filter(|plan| plan.tier() == tier && plan.entitlements.recovery_kit_limit > 0)
-            .map(|plan| plan.entitlements.recovery_kit_limit)
-            .unwrap_or_else(|| fallback_entitlements(tier).recovery_kit_limit);
+            .filter(|plan| plan.tier() == tier)
+            .and_then(|plan| plan.entitlements.recovery_kit_limit)
+            .or(fallback_entitlements(tier).recovery_kit_limit);
     }
 }
 
@@ -764,7 +764,9 @@ pub(super) fn account_feature_rows(state: &ConnectAccountPanel) -> Vec<(String, 
     let lapsed = matches!(state.plan_lifecycle(), PlanLifecycle::Expired);
     let tier = if lapsed { &PlanTier::Free } else { plan.tier() };
     let ent = if lapsed && plan.entitlements.cube_limit > 0 {
-        plan.entitlements.clone()
+        let mut ent = plan.entitlements.clone();
+        fill_kit_limit(state, tier, &mut ent);
+        ent
     } else {
         entitlements_for(state, tier)
     };
@@ -792,6 +794,19 @@ pub(super) fn account_feature_rows(state: &ConnectAccountPanel) -> Vec<(String, 
     )];
     let mut coming_soon = Vec::new();
     append_catalog_feature_rows(state, tier, &ent, &mut rows, &mut coming_soon);
+    // The kit limit is an entitlement too: show the row even when the catalog
+    // has no Recovery Kit bullet (or is unavailable).
+    if !rows
+        .iter()
+        .chain(coming_soon.iter())
+        .any(|(n, _)| n.to_ascii_lowercase().starts_with("cube recovery kit"))
+    {
+        if let Some((name, muted)) =
+            recovery_kit_copy("Cube Recovery Kit", ent.recovery_kit_limit.unwrap_or(0))
+        {
+            rows.push((name, muted.unwrap_or(FeatureValue::Included)));
+        }
+    }
     // Recovery alerts are on every tier (decision 10); inheritance escrow is
     // Estate's. Both are entitlements, so list them even when the catalog's
     // bullets don't.
@@ -2546,7 +2561,8 @@ fn append_catalog_feature_rows(
             let Some((name, value)) = launch_feature_copy(feature) else {
                 continue;
             };
-            let (name, value) = match recovery_kit_copy(&name, ent.recovery_kit_limit) {
+            let (name, value) = match recovery_kit_copy(&name, ent.recovery_kit_limit.unwrap_or(0))
+            {
                 Some((copy, muted)) => (copy, muted.unwrap_or(value)),
                 None => (name, value),
             };
@@ -3748,11 +3764,17 @@ mod tests {
 
     #[test]
     fn fallback_kit_limits_match_plan_tiers() {
-        assert_eq!(fallback_entitlements(&PlanTier::Free).recovery_kit_limit, 0);
-        assert_eq!(fallback_entitlements(&PlanTier::Pro).recovery_kit_limit, 3);
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Free).recovery_kit_limit,
+            Some(0)
+        );
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Pro).recovery_kit_limit,
+            Some(3)
+        );
         assert_eq!(
             fallback_entitlements(&PlanTier::Estate).recovery_kit_limit,
-            10
+            Some(10)
         );
     }
 }

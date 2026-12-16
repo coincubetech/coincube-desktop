@@ -917,8 +917,10 @@ pub struct PlanEntitlements {
     /// `get_cube_limits`; this is the plan-catalog value.)
     #[serde(default)]
     pub cube_limit: u32,
+    /// Hosted Recovery Kits per network. `None` when Connect omitted it, so an
+    /// explicit 0 ("not included") stays distinguishable.
     #[serde(default)]
-    pub recovery_kit_limit: u32,
+    pub recovery_kit_limit: Option<u32>,
     /// Whether the tier includes duress — gates the duress enrollment UI.
     #[serde(default)]
     pub duress: bool,
