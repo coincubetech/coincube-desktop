@@ -7,24 +7,33 @@ Releases are built and published by [`.github/workflows/releases.yml`](../.githu
 There is no local release script: every published asset comes out of that workflow.
 
 - Set the version in `coincube-gui/Cargo.toml`. The workflow refuses a tag that is not `v`
-  followed by that version (for instance `v1.1.2`, or `v1.1.2-rc.3` for a release candidate).
-- Push the tag. The workflow builds whatever commit the tag points at, which need not be on
-  `master`: v1.1.2 was tagged on a release branch.
+  followed by that version (for instance `v1.1.2`).
+- Push the tag. GitHub runs the copy of `releases.yml` **in the tagged commit**, and it builds that
+  commit, which need not be on `master`: v1.1.2 was tagged on a branch off `master`
+  (`codex/qa-windows-stable-112`) that carries the version bump and its own copy of the workflow.
 - The workflow builds the Linux tarball and the two macOS disk images (codesigned and notarized),
   and the Windows MSI (Authenticode-signed; see [Windows signing acceptance](#windows-signing-acceptance)
   for the two approvals it waits for).
-- It then writes `SHA256SUMS-<version>.txt` over every asset, signs it with the release key in
-  [`docs/security/coincube-release-public.asc`](security/coincube-release-public.asc), creates a
-  draft GitHub release, downloads the draft again to check the signature and the asset list,
-  publishes it, and checks the published release the same way.
+- It then writes `SHA256SUMS-<version>.txt` over every asset, signs it with the release key
+  (public half in [`docs/security/coincube-release-public.asc`](security/coincube-release-public.asc)),
+  creates a draft GitHub release, downloads the draft again to check the signature and the asset
+  list, publishes it, and checks the published release the same way.
+- `master`'s copy publishes as soon as the draft verifies, and marks the release as latest. It
+  does not wait for the manual checks below and does not mark a release candidate (`-rc.N`) as a
+  pre-release. The branch v1.1.2 was tagged on kept candidates as draft pre-releases until the
+  checks passed; until `master` does the same, a tag built with `master`'s workflow is public the
+  moment its run finishes, so run the checks on the run's staged `release-*` artifacts before
+  approving its Windows signing jobs.
+- The workflow writes placeholder release notes ("Installers for Windows, macOS and Linux"). Write
+  the real notes yourself, in the annotated tag and in the GitHub release body.
 
 Users check a release with [`docs/security/VERIFY.md`](security/VERIFY.md). Releases are **not
-reproducible yet**: rebuilding a tag does not produce the published bytes (see
+reproducible yet**: no rebuild of a tag has been shown to produce the published bytes (see
 [`USAGE.md`](USAGE.md#verifying-a-release-and-reproducible-builds)). Do not describe a release as
 reproducible until a rebuild of it has been shown to match.
 
-Before publishing, also update the documentation that names the latest version or the supported
-signing devices, and run the checks below.
+Before the release becomes public, also update the documentation that names the latest version or
+the supported signing devices, and run the checks below.
 
 ## Artifact contents check
 

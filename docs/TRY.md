@@ -26,7 +26,8 @@ your system to follow the guide if you are running a Linux that isn't Debian- or
 - GUI requirements, see the link to projects below to search for the name of your distribution's packages.
   - [`fontconfig`](https://www.freedesktop.org/wiki/Software/fontconfig/)
   - [Libudev](https://www.freedesktop.org/software/systemd/man/libudev.html)
-- Running a released Linux binary needs a recent `glibc` (v1.1.2 needs 2.43 or newer; see
+- Running a released Linux binary needs a recent `glibc` (v1.1.2 needs 2.43 or newer, such as
+  Ubuntu 26.04; see
   [`USAGE.md`](USAGE.md#a-note-on-linux-binaries-and-glibc-version))
 
 We'll use basic tools which should already be present on your system, such as:
@@ -65,12 +66,13 @@ to its own executable, and moving one without the other disables the Spark walle
 
 ### Verify your download
 
-Every release is published on the [GitHub releases page](https://github.com/coincubetech/coincube/releases)
+Every release is published on the [GitHub releases page](https://github.com/coincubetech/coincube-desktop/releases)
 alongside a signed checksums manifest:
 
 - `SHA256SUMS-<version>.txt` — SHA256 checksums of every release artifact
 - `SHA256SUMS-<version>.txt.asc` — GPG signature of that manifest, made with the Coincube release
-  signing key (`67F9701BF0D2DAF4`, `Coincube Release Signing <releases@coincube.io>`)
+  signing key (`B847C6267DD910B90B0DBDB448A152377E8FB081`,
+  `Coincube Release Signing <releases@coincube.io>`)
 
 Release artifacts are named `coincube-desktop-<version>-<target>.<ext>`, e.g.
 `coincube-desktop-1.5.0-aarch64-apple-darwin.dmg` (macOS Apple Silicon),
@@ -81,7 +83,7 @@ To verify your download (example for version 1.5.0):
 
 ```
 # Import the Coincube release key (one-time)
-curl -O https://raw.githubusercontent.com/coincubetech/coincube/master/docs/security/coincube-release-public.asc
+curl -O https://raw.githubusercontent.com/coincubetech/coincube-desktop/master/docs/security/coincube-release-public.asc
 gpg --import coincube-release-public.asc
 
 # Verify the checksums manifest, then check your artifact against it
@@ -186,7 +188,7 @@ The directory will be created if it doesn't exist.
 If you have [nix](https://nixos.org) (the package manager) installed, you can easily
 build from source as follows:
 
-1. `git clone https://github.com/coincubetech/coincube.git && cd coincube`
+1. `git clone https://github.com/coincubetech/coincube-desktop.git && cd coincube-desktop`
 2. `nix develop` which will put you into a development shell with all dependencies available
 3. `cargo build --release` which will build the `coincubed` daemon, the `coincube-cli` tool, and the `coincube` GUI binary (from the `coincube-gui` crate).
 4. `target/release/coincube --datadir test_alice` will load up the GUI and create/use `./test_alice` as the data directory.

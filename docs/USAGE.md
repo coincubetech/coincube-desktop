@@ -19,7 +19,8 @@ signature made with the COINCUBE release signing key (fingerprint
 `B847C6267DD910B90B0DBDB448A152377E8FB081`, `releases@coincube.io`). The key itself is in this
 repository at
 [`docs/security/coincube-release-public.asc`](security/coincube-release-public.asc), and the
-step-by-step procedure is in [`docs/security/VERIFY.md`](security/VERIFY.md).
+step-by-step procedure is in [`docs/security/VERIFY.md`](security/VERIFY.md). Releases from the
+original `coincube` repository were signed with an older key, which VERIFY.md also lists.
 
 For Arch users, a `coincube-bin` is also available at the [AUR](https://aur.archlinux.org/). You can
 install it using your favourite wrapper (eg `paru -S coincube-bin` or `yay -S coincube-bin`), or manually:
@@ -37,7 +38,8 @@ _Skip this section if you are not running Linux or don't plan on using a release
 
 The Linux release binaries are built on GitHub's `ubuntu-latest` runner and link against that
 runner's `glibc`. The oldest `glibc` they run on therefore moves whenever GitHub moves
-`ubuntu-latest` to a newer Ubuntu: v1.1.2 needs `glibc` 2.43 or newer. Check yours with
+`ubuntu-latest` to a newer Ubuntu: v1.1.2 needs `glibc` 2.43 or newer (Ubuntu 26.04 or newer, for
+example; Ubuntu 24.04 and Debian 13 are too old). Check yours with
 `ldd --version`.
 
 If your system's `glibc` is older, build the project yourself. Instructions are
@@ -219,16 +221,17 @@ COINCUBE published and were not altered on the way; the procedure is in
 [`docs/security/VERIFY.md`](security/VERIFY.md).
 
 It does not prove that those files were built from the source code in this repository. **Releases
-are not yet reproducible**: building a release tag yourself does not give you the same bytes as the
-published binary, so today you have to trust that COINCUBE built it from that tag. We are working
-on making releases reproducible, Linux first. This section will link to the instructions for
+are not yet reproducible**: nobody has shown that building a release tag yourself gives the same
+bytes as the published binary, so today you have to trust that COINCUBE built it from that tag. We
+are working on making releases reproducible, Linux first. This section will link to the instructions for
 checking a release once a published release actually matches a rebuild.
 
 The macOS and Windows packages are codesigned, and a rebuild cannot recreate COINCUBE's signature.
 Once those builds are reproducible, the comparison will be made after removing the signature.
 
-Changes reach `master` through GitHub pull requests. The merge commits are signed by GitHub's own
-key, not by COINCUBE maintainer keys, and there is no signed-merge trust root to check the branch
+Most changes reach `master` through GitHub pull requests, whose merge commits GitHub signs with its
+own key, not with COINCUBE maintainer keys. Nothing requires this: some commits were pushed to
+`master` directly and are unsigned, and there is no maintainer-key trust root to check the branch
 against.
 
 ## Recover an interrupted legacy full wipe
