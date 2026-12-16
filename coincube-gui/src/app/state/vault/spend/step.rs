@@ -89,12 +89,16 @@ pub struct TransactionDraft {
     /// Otherwise, its value should always be set to a recovery path,
     /// which may change from one to another.
     recovery_timelock: Option<u16>,
+    /// The user chose the coins ("Choose coins", or coin control's Send
+    /// selected). Only then can Send review's residual-exposure gate apply.
+    explicit_coin_control: bool,
 }
 
 impl TransactionDraft {
     pub fn new(network: Network, recovery_timelock: Option<u16>) -> Self {
         Self {
             network,
+            explicit_coin_control: false,
             inputs: Vec::new(),
             recipients: Vec::new(),
             generated: None,
@@ -489,6 +493,17 @@ impl DefineSpend {
                     // Once user edits selection, auto-selection can no longer be used.
                     self.is_user_coin_selection = true;
                 }
+            }
+            view::CreateSpendMessage::AddCoins(outpoints) => {
+                // Send review's "Add these coins too": the coins left on
+                // revealed addresses join the user's own selection.
+                for (coin, selected) in &mut self.coins {
+                    if outpoints.contains(&coin.outpoint) {
+                        *selected = true;
+                    }
+                }
+                self.is_user_coin_selection = true;
+                self.coins_shown = true;
             }
             view::CreateSpendMessage::SendMaxToRecipient(i) => self.toggle_send_max(i),
             _ => {}
@@ -1583,6 +1598,8 @@ impl Step for DefineSpend {
 
     fn apply(&self, draft: &mut TransactionDraft) {
         draft.recipient_identities = self.recipient_identities.clone();
+        draft.explicit_coin_control =
+            self.is_user_coin_selection && self.recovery_timelock.is_none();
         draft.inputs = self
             .coins
             .iter()
@@ -2159,6 +2176,9 @@ impl Recipient {
 pub struct SaveSpend {
     wallet: Arc<Wallet>,
     spend: Option<(psbt::PsbtState, Vec<String>)>,
+    /// The residual-exposure banner and its tick (CDSK-54), rebuilt with
+    /// every draft the review loads.
+    residual: Option<super::residual::ResidualGate>,
     curve: secp256k1::Secp256k1<secp256k1::VerifyOnly>,
     mcp_review: bool,
 }
@@ -2168,6 +2188,7 @@ impl SaveSpend {
         Self {
             wallet,
             spend: None,
+            residual: None,
             curve: secp256k1::Secp256k1::verification_only(),
             mcp_review: false,
         }
@@ -2186,8 +2207,23 @@ impl Step for SaveSpend {
             .is_some_and(|(state, _)| state.tx.psbt.unsigned_tx.compute_txid() == *txid)
     }
 
-    fn load(&mut self, _coins: &[Coin], _tip_height: i32, draft: &TransactionDraft) {
-        let (psbt, warnings) = draft.generated.clone().unwrap();
+    fn load(&mut self, coins: &[Coin], _tip_height: i32, draft: &TransactionDraft) {
+        let (psbt, mut warnings) = draft.generated.clone().unwrap();
+        // The banner shows the residual warning; the plain list does not
+        // repeat it.
+        self.residual = super::residual::ResidualGate::for_review(
+            &warnings,
+            &psbt,
+            if coins.is_empty() {
+                &draft.inputs
+            } else {
+                coins
+            },
+            draft.explicit_coin_control,
+        );
+        if let Some(gate) = &self.residual {
+            warnings.retain(|warning| *warning != gate.raw);
+        }
         let mut tx = SpendTx::new(
             None,
             psbt,
@@ -2268,6 +2304,9 @@ impl Step for SaveSpend {
                 _ => {}
             }
         }
+        if let Some(task) = self.update_residual_gate(&message) {
+            return task;
+        }
         if let Some((psbt_state, _)) = &mut self.spend {
             psbt_state.update(daemon, cache, message)
         } else {
@@ -2277,6 +2316,8 @@ impl Step for SaveSpend {
 
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         let (psbt_state, warnings) = self.spend.as_ref().unwrap();
+        // Only before the first Save, as other review warnings.
+        let residual = self.residual.as_ref().filter(|_| !psbt_state.saved);
         let Some(policy) = psbt_state.desc_policy.as_ref() else {
             return iced::widget::text(coincube_ui::locale::copy(
                 "This wallet's spending policy can't be shown.",
@@ -2306,12 +2347,51 @@ impl Step for SaveSpend {
             psbt_state.signature_unsaved(),
             self.mcp_review,
             psbt_state.delete,
+            residual,
         );
         if let Some(modal) = &psbt_state.modal {
             modal.as_ref().view(content)
         } else {
             content
         }
+    }
+}
+
+impl SaveSpend {
+    /// The gate's own messages, and a Save it still holds back. `None` lets
+    /// the message through to the proposal.
+    fn update_residual_gate(&mut self, message: &Message) -> Option<Task<Message>> {
+        let saved = self.spend.as_ref().is_some_and(|(state, _)| state.saved);
+        let gate = self.residual.as_mut().filter(|_| !saved)?;
+        match message {
+            Message::View(view::Message::Spend(view::SpendTxMessage::ConfirmResidualExposed(
+                confirmed,
+            ))) => {
+                gate.confirmed = *confirmed;
+                Some(Task::none())
+            }
+            Message::View(view::Message::Spend(view::SpendTxMessage::AddResidualExposedCoins)) => {
+                let outpoints = gate.left_behind_outpoints();
+                Some(
+                    Task::done(Message::View(view::Message::Previous)).chain(Task::done(
+                        Message::View(view::Message::CreateSpend(
+                            view::CreateSpendMessage::AddCoins(outpoints),
+                        )),
+                    )),
+                )
+            }
+            Message::View(view::Message::Spend(view::SpendTxMessage::Save))
+                if gate.blocks_save() =>
+            {
+                Some(Task::none())
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn residual_gate(&self) -> Option<&super::residual::ResidualGate> {
+        self.residual.as_ref()
     }
 }
 
@@ -4517,5 +4597,131 @@ mod tests {
             assert!(!fiat.valid, "{:?}", chain);
             assert_eq!(fiat.warning, Some(warning), "{chain:?}");
         }
+    }
+
+    fn residual_warning() -> String {
+        coincube_core::spend::CreateSpendWarning::ResidualExposedCoins {
+            amount_sat: 2_210_000,
+            coin_count: 2,
+            script_count: 2,
+        }
+        .to_string()
+    }
+
+    /// A review of a hand-picked spend that leaves siblings on revealed
+    /// addresses, with another warning beside it.
+    fn residual_review(explicit: bool) -> (SaveSpend, Vec<Coin>, TransactionDraft) {
+        let (coins, psbt) = super::super::residual::tests::scenario();
+        let wallet = Arc::new(crate::app::state::vault::quantum_readiness::tests::vault(
+            false,
+        ));
+        let mut draft = TransactionDraft::new(Network::Bitcoin, None);
+        draft.inputs = vec![coins[0].clone(), coins[2].clone()];
+        draft.generated = Some((psbt, vec![residual_warning(), "Another warning".into()]));
+        draft.explicit_coin_control = explicit;
+        let mut review = SaveSpend::new(wallet);
+        review.load(&coins, 0, &draft);
+        (review, coins, draft)
+    }
+
+    fn spend_message(message: view::SpendTxMessage) -> Message {
+        Message::View(view::Message::Spend(message))
+    }
+
+    #[tokio::test]
+    async fn spend_residual_exposed_gate_holds_save_until_confirmed() {
+        let _on = crate::feature_flags::test_override::quantum_hardening(true);
+        let (mut review, coins, draft) = residual_review(true);
+        let gate = review.residual_gate().expect("gated");
+        assert_eq!(
+            gate.left_behind_outpoints(),
+            vec![coins[1].outpoint, coins[3].outpoint]
+        );
+        let (_, warnings) = review.spend.as_ref().unwrap();
+        assert_eq!(
+            warnings,
+            &vec!["Another warning".to_string()],
+            "the banner replaces the residual warning in the plain list"
+        );
+
+        let save = spend_message(view::SpendTxMessage::Save);
+        let held = review.update_residual_gate(&save).expect("Save is held");
+        assert_eq!(held.units(), 0);
+        drop(review.update_residual_gate(&spend_message(
+            view::SpendTxMessage::ConfirmResidualExposed(true),
+        )));
+        assert!(review.residual_gate().unwrap().confirmed);
+        assert!(
+            review.update_residual_gate(&save).is_none(),
+            "a confirmed gate lets Save through to the proposal"
+        );
+
+        // "Add these coins too" goes back and adds exactly the siblings.
+        let add = review
+            .update_residual_gate(&spend_message(
+                view::SpendTxMessage::AddResidualExposedCoins,
+            ))
+            .expect("handled");
+        assert_eq!(add.units(), 2, "Previous, then AddCoins");
+
+        // A new draft (coins or recipients changed) clears the tick.
+        review.load(&coins, 0, &draft);
+        assert!(!review.residual_gate().unwrap().confirmed);
+        assert!(review.update_residual_gate(&save).is_some());
+    }
+
+    #[test]
+    fn spend_residual_exposed_review_hidden_when_disabled_or_automatic() {
+        {
+            let _off = crate::feature_flags::test_override::quantum_hardening(false);
+            let (mut review, _, _) = residual_review(true);
+            assert!(review.residual_gate().is_none());
+            let (_, warnings) = review.spend.as_ref().unwrap();
+            assert_eq!(warnings.len(), 2, "today's plain warning list, unchanged");
+            assert!(review
+                .update_residual_gate(&spend_message(view::SpendTxMessage::Save))
+                .is_none());
+        }
+        let _on = crate::feature_flags::test_override::quantum_hardening(true);
+        let (review, _, _) = residual_review(false);
+        assert!(
+            review.residual_gate().is_none(),
+            "Automatic selection is never gated"
+        );
+    }
+
+    #[tokio::test]
+    async fn spend_residual_exposed_add_coins_joins_the_user_selection() {
+        let daemon = Arc::new(crate::daemon::client::Coincubed::new(
+            crate::utils::mock::Daemon::new(vec![]).run(),
+        ));
+        let mut state = DefineSpend::new(
+            Network::Bitcoin,
+            wallet(),
+            &[coin(1, 50_000, Some(90)), coin(2, 60_000, Some(90))],
+            100,
+            None,
+            true,
+            Amount::from_sat(110_000),
+            Amount::ZERO,
+            SyncStatus::Synced,
+            BitcoinDisplayUnit::Sats,
+        );
+        state
+            .coins
+            .iter_mut()
+            .for_each(|(coin, selected)| *selected = coin.outpoint == outpoint(1));
+        drop(state.update(
+            daemon,
+            &Cache::default(),
+            Message::View(view::Message::CreateSpend(
+                view::CreateSpendMessage::AddCoins(vec![outpoint(2)]),
+            )),
+        ));
+        assert!(state.coins.iter().all(|(_, selected)| *selected));
+        assert!(state.is_user_coin_selection && state.coin_list_shown());
+        let mut draft = TransactionDraft::new(Network::Bitcoin, None);
+        state.apply(&mut draft);
+        assert!(draft.explicit_coin_control);
     }
 }

@@ -1,0 +1,999 @@
+//! Vault › Settings › Wallet & signers › Quantum readiness (CDSK-54).
+//!
+//! A group of four computed rows: script type, receive and change address
+//! reuse, exposed unspent balance and off-chain encryption, plus a guided
+//! move to a P2WSH Vault for a legacy Taproot Vault. Every value comes from
+//! the wallet descriptor, the daemon (`getquantumreadiness`, `listcoins`,
+//! `getinfo`) or the Cube's Connect and COINCUBE Mobile metadata. Nothing is
+//! a fixture.
+//!
+//! The whole group exists only when
+//! [`crate::feature_flags::quantum_hardening_enabled`] is true:
+//! [`QuantumReadiness::for_wallet`] returns `None` otherwise, so the settings
+//! state holds nothing and the view builds nothing.
+//!
+//! The daemon's exposure status is fail-closed
+//! ([`ExposureStatus::IncompleteHistory`] until the history is complete); the
+//! panel keeps that honesty and says `Unknown — scan incomplete` rather than
+//! showing a partial sum or a default `0 BTC`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use coincube_core::miniscript::bitcoin::{Address, OutPoint, ScriptBuf};
+use coincube_ui::locale::copy as localized_copy;
+use coincube_ui::localized_format;
+use coincubed::exposure::ExposureStatus;
+
+use crate::{
+    app::{
+        cache::Cache,
+        error::Error,
+        menu::{Menu, SettingsOption, VaultSubMenu},
+        view::{self, settings::page::Status},
+        wallet::Wallet,
+    },
+    daemon::{model::Coin, Daemon},
+};
+
+/// The off-chain encryption value until Phase 2 ships a post-quantum scheme.
+pub const OFF_CHAIN_STATUS: &str = "Classical ECIES — PQ upgrade planned";
+/// What a counted row says while the history scan is not complete.
+pub const SCAN_INCOMPLETE: &str = "Unknown — scan incomplete";
+
+/// The script type of the Vault's descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptKind {
+    P2wsh,
+    Taproot,
+}
+
+impl ScriptKind {
+    pub fn of(wallet: &Wallet) -> Self {
+        if wallet.main_descriptor.is_taproot() {
+            Self::Taproot
+        } else {
+            Self::P2wsh
+        }
+    }
+}
+
+/// What this Vault encrypts off chain, from the Cube's Connect and
+/// COINCUBE Mobile metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OffChainScope {
+    /// Connect holds this Cube's Recovery Kit.
+    pub recovery_kit_on_connect: bool,
+    /// The Vault has an inheritance policy and the Cube is signed in to Connect.
+    pub inheritance_on_connect: bool,
+    /// The Vault has a COINCUBE Mobile key, so signing requests go to the phone.
+    pub mobile_signing: bool,
+}
+
+impl OffChainScope {
+    pub fn of(wallet: &Wallet, cache: &Cache) -> Self {
+        Self {
+            recovery_kit_on_connect: cache.recovery_kit_connect_holds.is_some(),
+            inheritance_on_connect: wallet.supports_inheritance()
+                && cache.sidebar_connect_signed_in,
+            mobile_signing: !wallet.keychain_key_ids.is_empty(),
+        }
+    }
+
+    fn description(self) -> String {
+        let parts: Vec<&str> = [
+            (self.recovery_kit_on_connect, "your Recovery Kit"),
+            (
+                self.inheritance_on_connect,
+                "inheritance details on Connect",
+            ),
+            (self.mobile_signing, "signing requests to COINCUBE Mobile"),
+        ]
+        .iter()
+        .filter_map(|&(on, part)| on.then(|| localized_copy(part)))
+        .collect();
+        let Some((last, rest)) = parts.split_last() else {
+            return localized_copy(
+                "Used for a Recovery Kit on Connect, inheritance details and signing requests to COINCUBE Mobile.",
+            )
+            .to_string();
+        };
+        let list = if rest.is_empty() {
+            last.to_string()
+        } else {
+            localized_format!("{} and {}", "{} y {}", rest.join(", "), last)
+        };
+        localized_format!("Covers {}.", "Incluye {}.", list)
+    }
+}
+
+/// What the daemon reported, read together so the rows agree.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub status: ExposureStatus,
+    /// Every coin of the wallet, spent ones included (address reuse counts
+    /// payments, not only what is left).
+    pub coins: Vec<Coin>,
+    pub block_height: i32,
+    /// How far an ongoing rescan or first sync got (0 to 1), if one runs.
+    pub scan_progress: Option<f64>,
+}
+
+impl Snapshot {
+    fn incomplete(&self) -> bool {
+        matches!(self.status, ExposureStatus::IncompleteHistory)
+    }
+
+    fn unspent(&self) -> impl Iterator<Item = &Coin> {
+        self.coins.iter().filter(|coin| coin.spend_info.is_none())
+    }
+
+    /// Addresses that received more than one coin.
+    fn reused_addresses(&self) -> usize {
+        let mut seen: HashMap<&Address, usize> = HashMap::new();
+        for coin in &self.coins {
+            *seen.entry(&coin.address).or_default() += 1;
+        }
+        seen.values().filter(|count| **count > 1).count()
+    }
+}
+
+/// Load the group's values, as the result message the settings state reads.
+pub fn load(daemon: Arc<dyn Daemon + Sync + Send>) -> iced::Task<crate::app::message::Message> {
+    iced::Task::perform(
+        async move { fetch(daemon).await.map(Box::new) },
+        crate::app::message::Message::QuantumReadiness,
+    )
+}
+
+/// Read the daemon's exposure status, the wallet's coins and its tip.
+pub async fn fetch(daemon: Arc<dyn Daemon + Sync + Send>) -> Result<Snapshot, Error> {
+    let status = daemon.quantum_readiness().await?;
+    let coins = daemon.list_coins(&[], &[]).await?.coins;
+    let info = daemon.get_info().await?;
+    let scan_progress = info
+        .rescan_progress
+        .or((info.sync < 1.0).then_some(info.sync));
+    Ok(Snapshot {
+        status,
+        coins,
+        block_height: info.block_height,
+        scan_progress,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub enum Fetch {
+    Loading,
+    Failed,
+    Loaded(Box<Snapshot>),
+}
+
+/// The group's state, held by the Wallet & signers settings tab.
+#[derive(Debug, Clone)]
+pub struct QuantumReadiness {
+    fetch: Fetch,
+    /// A read is on its way. Values already shown stay until it lands, so
+    /// a new block does not blank the rows.
+    in_flight: bool,
+}
+
+impl QuantumReadiness {
+    /// `None` (nothing built, nothing fetched) unless the flag is on and the
+    /// wallet is a Vault.
+    pub fn for_wallet(wallet: &Wallet) -> Option<Self> {
+        (crate::feature_flags::quantum_hardening_enabled() && wallet.supports_inheritance())
+            .then_some(Self {
+                fetch: Fetch::Loading,
+                in_flight: false,
+            })
+    }
+
+    pub fn fetch_state(&self) -> &Fetch {
+        &self.fetch
+    }
+
+    pub fn start_loading(&mut self) {
+        self.in_flight = true;
+        if !matches!(self.fetch, Fetch::Loaded(_)) {
+            self.fetch = Fetch::Loading;
+        }
+    }
+
+    pub fn apply(&mut self, result: Result<Box<Snapshot>, Error>) {
+        self.in_flight = false;
+        self.fetch = match result {
+            Ok(snapshot) => Fetch::Loaded(snapshot),
+            Err(error) => {
+                tracing::warn!("Quantum readiness check failed: {}", error);
+                Fetch::Failed
+            }
+        };
+    }
+
+    /// Whether a new block (`tip`) makes the shown values stale. A load in
+    /// flight already answers for the new tip.
+    pub fn stale_at(&self, tip: i32) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        match &self.fetch {
+            Fetch::Loading => false,
+            Fetch::Failed => false,
+            Fetch::Loaded(snapshot) => snapshot.block_height != tip,
+        }
+    }
+
+    /// The rows, statuses and actions to show, in the window's language.
+    pub fn panel(&self, wallet: &Wallet, cache: &Cache) -> Panel {
+        build_panel(
+            ScriptKind::of(wallet),
+            OffChainScope::of(wallet, cache),
+            &self.fetch,
+        )
+    }
+}
+
+/// An action a row (or the group) offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelAction {
+    /// Open Send with these exposed coins chosen, to a fresh address of this Vault.
+    Sweep(Vec<OutPoint>),
+    /// Show the Vault's coins.
+    ShowInCoins,
+    /// Open Vault › Settings › Node, where a rescan runs.
+    OpenNodeSettings,
+    /// Ask the daemon again.
+    Retry,
+    /// Open the Create Vault wizard (new Vaults are always P2WSH).
+    CreateP2wshVault,
+}
+
+impl PanelAction {
+    pub fn label(&self) -> &'static str {
+        localized_copy(match self {
+            Self::Sweep(_) => "Move to a fresh address…",
+            Self::ShowInCoins => "Show in Coins",
+            Self::OpenNodeSettings => "Open Node settings",
+            Self::Retry => "Try again",
+            Self::CreateP2wshVault => "Create a P2WSH Vault…",
+        })
+    }
+
+    /// The single orange action of a state.
+    pub fn is_primary(&self) -> bool {
+        matches!(self, Self::Sweep(_) | Self::CreateP2wshVault)
+    }
+
+    pub fn message(&self) -> view::Message {
+        match self {
+            Self::Sweep(outpoints) => {
+                view::Message::Menu(Menu::Vault(VaultSubMenu::Coins(Some(outpoints.clone()))))
+            }
+            Self::ShowInCoins => view::Message::Menu(Menu::Vault(VaultSubMenu::Coins(None))),
+            Self::OpenNodeSettings => view::Message::Menu(Menu::Vault(VaultSubMenu::Settings(
+                Some(SettingsOption::Node),
+            ))),
+            Self::Retry => view::Message::Settings(view::SettingsMessage::RetryQuantumReadiness),
+            Self::CreateP2wshVault => view::Message::SetupVault,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelRow {
+    pub label: &'static str,
+    /// The script type tag beside the label.
+    pub tag: Option<&'static str>,
+    pub description: Option<String>,
+    /// An amount, shown above the status.
+    pub value: Option<String>,
+    pub status: Status,
+    pub status_text: String,
+    pub action: Option<PanelAction>,
+}
+
+/// The Taproot lead: a three-step plan and the move to a P2WSH Vault.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Migration {
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub steps: [(&'static str, &'static str); 3],
+    pub action: PanelAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ErrorNotice {
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub reference: &'static str,
+    pub action: PanelAction,
+}
+
+/// Everything the group shows, already in the window's language.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Panel {
+    pub title: &'static str,
+    pub intro: Option<&'static str>,
+    /// The first read is on its way: the view draws a skeleton instead of rows.
+    pub loading: bool,
+    pub migration: Option<Migration>,
+    pub error: Option<ErrorNotice>,
+    pub rows: Vec<PanelRow>,
+    pub caption: Option<String>,
+}
+
+impl Panel {
+    /// Every string the panel shows, for copy checks.
+    pub fn strings(&self) -> Vec<String> {
+        let mut out = vec![self.title.to_string()];
+        out.extend(self.intro.map(str::to_string));
+        if let Some(migration) = &self.migration {
+            out.push(migration.title.into());
+            out.push(migration.detail.into());
+            for (title, detail) in migration.steps {
+                out.push(title.into());
+                out.push(detail.into());
+            }
+            out.push(migration.action.label().into());
+        }
+        if let Some(error) = &self.error {
+            out.extend([error.title, error.detail, error.action.label()].map(String::from));
+        }
+        for row in &self.rows {
+            out.push(row.label.into());
+            out.extend(row.tag.map(str::to_string));
+            out.extend(row.description.clone());
+            out.extend(row.value.clone());
+            out.push(row.status_text.clone());
+            out.extend(row.action.as_ref().map(|a| a.label().to_string()));
+        }
+        out.extend(self.caption.clone());
+        out
+    }
+
+    pub fn row(&self, label: &str) -> Option<&PanelRow> {
+        self.rows
+            .iter()
+            .find(|row| row.label == localized_copy(label))
+    }
+}
+
+/// `sats` as BTC with eight places ("0.04210000 BTC"); zero is "0 BTC".
+pub fn format_btc(sats: u64) -> String {
+    if sats == 0 {
+        return "0 BTC".to_string();
+    }
+    format!("{}.{:08} BTC", sats / 100_000_000, sats % 100_000_000)
+}
+
+/// A block height with thousands grouped ("874,312"; "874.312" in Spanish).
+fn format_height(height: i32) -> String {
+    let separator = match coincube_ui::locale::language() {
+        coincube_ui::locale::Language::English => ',',
+        coincube_ui::locale::Language::Spanish => '.',
+    };
+    let digits = height.max(0).to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(separator);
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn plural(count: u64, one: &str, many: &str) -> String {
+    let noun = localized_copy(if count == 1 { one } else { many });
+    format!("{count} {noun}")
+}
+
+pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) -> Panel {
+    let taproot = script == ScriptKind::Taproot;
+    let migration = taproot.then(|| Migration {
+        title: localized_copy("Move to a P2WSH Vault to hide your keys"),
+        detail: localized_copy(
+            "This Vault uses Taproot, which puts a public key in every address. A P2WSH Vault keeps keys hidden until a coin is spent. You can use the same signing devices.",
+        ),
+        steps: [
+            (
+                localized_copy("Create the new Vault"),
+                localized_copy("Same keys or new ones. P2WSH is selected for you."),
+            ),
+            (
+                localized_copy("Send your coins to it"),
+                localized_copy("From this Vault, in one payment or several."),
+            ),
+            (
+                localized_copy("Keep this Vault for history"),
+                localized_copy("It stays in this Cube, read-only once it's empty."),
+            ),
+        ],
+        action: PanelAction::CreateP2wshVault,
+    });
+    let intro = (!taproot).then(|| {
+        localized_copy(
+            "A future quantum computer would go after public keys it can see on the blockchain. This shows how much of this Vault reveals them. It lowers that exposure but can't guarantee safety.",
+        )
+    });
+    let mut panel = Panel {
+        title: localized_copy("Quantum readiness"),
+        intro,
+        loading: false,
+        migration,
+        error: None,
+        rows: Vec::new(),
+        caption: None,
+    };
+
+    let script_row = match script {
+        ScriptKind::P2wsh => PanelRow {
+            label: localized_copy("Script type"),
+            tag: Some("P2WSH"),
+            description: Some(
+                localized_copy("Keys stay hidden behind a hash until a coin is spent.").into(),
+            ),
+            value: None,
+            status: Status::Ok,
+            status_text: localized_copy("Keys hidden until spent").into(),
+            action: None,
+        },
+        ScriptKind::Taproot => PanelRow {
+            label: localized_copy("Script type"),
+            tag: Some("Taproot"),
+            description: Some(
+                localized_copy("Each address shows a public key, even before it's spent from.")
+                    .into(),
+            ),
+            value: None,
+            status: Status::Warn,
+            status_text: localized_copy("Keys visible in every address").into(),
+            action: None,
+        },
+    };
+    let off_chain_row = PanelRow {
+        label: localized_copy("Off-chain encryption"),
+        tag: None,
+        description: Some(off_chain.description()),
+        value: None,
+        status: Status::Off,
+        status_text: localized_copy(OFF_CHAIN_STATUS).into(),
+        action: None,
+    };
+
+    let snapshot = match fetch {
+        Fetch::Loading => {
+            panel.loading = true;
+            return panel;
+        }
+        Fetch::Failed => {
+            panel.error = Some(ErrorNotice {
+                title: localized_copy("Couldn't check this Vault's coins"),
+                detail: localized_copy(
+                    "The wallet engine didn't answer. Check that your Bitcoin backend is running, then try again.",
+                ),
+                reference: crate::user_error::CC_DMN_RPC,
+                action: PanelAction::Retry,
+            });
+            let not_checked = |label: &'static str| PanelRow {
+                label: localized_copy(label),
+                tag: None,
+                description: None,
+                value: None,
+                status: Status::Unknown,
+                status_text: localized_copy("Not checked").into(),
+                action: None,
+            };
+            panel.rows = vec![
+                script_row,
+                not_checked("Receive and change addresses"),
+                not_checked("Exposed unspent balance"),
+                off_chain_row,
+            ];
+            return panel;
+        }
+        Fetch::Loaded(snapshot) => snapshot,
+    };
+
+    let incomplete = snapshot.incomplete();
+    let hygiene_row = if incomplete {
+        PanelRow {
+            label: localized_copy("Receive and change addresses"),
+            tag: None,
+            description: Some(localized_copy("Counted once the scan finishes.").into()),
+            value: None,
+            status: Status::Unknown,
+            status_text: localized_copy(SCAN_INCOMPLETE).into(),
+            action: None,
+        }
+    } else {
+        match snapshot.reused_addresses() as u64 {
+            0 => PanelRow {
+                label: localized_copy("Receive and change addresses"),
+                tag: None,
+                description: Some(
+                    localized_copy("Each payment and each change output gets a new address.")
+                        .into(),
+                ),
+                value: None,
+                status: Status::Ok,
+                status_text: localized_copy("No reuse").into(),
+                action: None,
+            },
+            reused => PanelRow {
+                label: localized_copy("Receive and change addresses"),
+                tag: None,
+                description: Some(localized_format!(
+                    "{} received more than one payment. New payments always get a new address.",
+                    "{} recibieron más de un pago. Los pagos nuevos siempre usan una dirección nueva.",
+                    plural(reused, "address", "addresses")
+                )),
+                value: None,
+                status: Status::Warn,
+                status_text: localized_format!(
+                    "{} reused",
+                    "{} reutilizadas",
+                    plural(reused, "address", "addresses")
+                ),
+                action: Some(PanelAction::ShowInCoins),
+            },
+        }
+    };
+
+    let exposed_row = if incomplete {
+        let description = match snapshot.scan_progress {
+            Some(progress) => localized_format!(
+                "History is checked up to block {} ({}% scanned). Coins in the unchecked blocks could still be exposed, so no total is shown yet.",
+                "El historial está revisado hasta el bloque {} ({}% escaneado). Las monedas de los bloques sin revisar aún podrían estar expuestas, así que todavía no se muestra un total.",
+                format_height(snapshot.block_height),
+                (progress.clamp(0.0, 1.0) * 100.0).floor() as u32
+            ),
+            None => localized_copy(
+                "This Vault's history isn't fully checked yet. Coins in the unchecked part could still be exposed, so no total is shown yet.",
+            )
+            .to_string(),
+        };
+        PanelRow {
+            label: localized_copy("Exposed unspent balance"),
+            tag: None,
+            description: Some(description),
+            value: None,
+            status: Status::Unknown,
+            status_text: localized_copy(SCAN_INCOMPLETE).into(),
+            action: Some(PanelAction::OpenNodeSettings),
+        }
+    } else if taproot {
+        let balance: u64 = snapshot.unspent().map(|coin| coin.amount.to_sat()).sum();
+        PanelRow {
+            label: localized_copy("Exposed unspent balance"),
+            tag: None,
+            description: Some(
+                localized_copy(
+                    "The whole balance, because every Taproot address reveals its key. Moving coins inside this Vault doesn't change that.",
+                )
+                .into(),
+            ),
+            value: Some(format_btc(balance)),
+            status: if balance > 0 {
+                Status::Warn
+            } else {
+                Status::Ok
+            },
+            status_text: localized_copy(if balance > 0 {
+                "Entire balance"
+            } else {
+                "None exposed"
+            })
+            .into(),
+            action: None,
+        }
+    } else {
+        match &snapshot.status {
+            ExposureStatus::Exposed {
+                amount_sat,
+                coin_count,
+                scripts,
+            } if *coin_count > 0 => {
+                let exposed: HashSet<&ScriptBuf> =
+                    scripts.iter().map(|script| &script.script_pubkey).collect();
+                let outpoints: Vec<OutPoint> = snapshot
+                    .unspent()
+                    .filter(|coin| exposed.contains(&coin.address.script_pubkey()))
+                    .map(|coin| coin.outpoint)
+                    .collect();
+                let addresses = scripts.len() as u64;
+                PanelRow {
+                    label: localized_copy("Exposed unspent balance"),
+                    tag: None,
+                    description: Some(localized_format!(
+                        "On {} that have already been spent from, so their public keys are on the blockchain. Move them to a new address in this Vault to hide the keys again.",
+                        "En {} desde las que ya se ha gastado, así que sus claves públicas están en la cadena de bloques. Muévelas a una dirección nueva de este Vault para volver a ocultar las claves.",
+                        plural(addresses, "address", "addresses")
+                    )),
+                    value: Some(format_btc(*amount_sat)),
+                    status: Status::Warn,
+                    status_text: format!(
+                        "{} · {}",
+                        plural(*coin_count, "coin", "coins"),
+                        plural(addresses, "address", "addresses")
+                    ),
+                    action: (!outpoints.is_empty()).then_some(PanelAction::Sweep(outpoints)),
+                }
+            }
+            _ => PanelRow {
+                label: localized_copy("Exposed unspent balance"),
+                tag: None,
+                description: Some(
+                    localized_copy("Coins left on an address that has already been spent from.")
+                        .into(),
+                ),
+                value: Some(format_btc(0)),
+                status: Status::Ok,
+                status_text: localized_copy("None exposed").into(),
+                action: None,
+            },
+        }
+    };
+
+    panel.caption = Some(if incomplete {
+        localized_copy("Scanning · refreshes when the scan reaches the tip").into()
+    } else {
+        localized_format!(
+            "Checked at block {} · updates with each new block",
+            "Revisado en el bloque {} · se actualiza con cada bloque nuevo",
+            format_height(snapshot.block_height)
+        )
+    });
+    panel.rows = vec![script_row, hygiene_row, exposed_row, off_chain_row];
+    panel
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::app::state::vault::test_support::unified;
+    use coincube_core::miniscript::bitcoin::{
+        bip32::{ChildNumber, Fingerprint},
+        Amount, Network, Txid,
+    };
+    use coincubed::commands::LCSpendInfo;
+    use coincubed::exposure::{ExposedScriptInfo, ExposureSource};
+    use std::str::FromStr;
+
+    pub(crate) fn vault(taproot: bool) -> Wallet {
+        let fixture = if taproot {
+            unified::taproot_fixture()
+        } else {
+            unified::fixture()
+        };
+        Wallet::new(fixture.descriptor).with_chain(crate::chain::ChainId::Bitcoin)
+    }
+
+    /// The wallet's receive address at `index`.
+    pub(crate) fn address(wallet: &Wallet, index: u32) -> Address {
+        wallet
+            .main_descriptor
+            .receive_descriptor()
+            .derive(index)
+            .expect("derivable")
+            .address(Network::Bitcoin)
+            .expect("has an address")
+    }
+
+    pub(crate) fn coin(address: &Address, vout: u32, sats: u64, spent: bool) -> Coin {
+        Coin {
+            amount: Amount::from_sat(sats),
+            outpoint: OutPoint::new(Txid::from_str("ab".repeat(32).as_str()).unwrap(), vout),
+            address: address.clone(),
+            block_height: Some(800_000),
+            derivation_index: ChildNumber::from_normal_idx(0).unwrap(),
+            spend_info: spent.then(|| LCSpendInfo {
+                txid: Txid::from_str("cd".repeat(32).as_str()).unwrap(),
+                height: Some(800_100),
+            }),
+            is_immature: false,
+            is_change: false,
+            is_from_self: false,
+        }
+    }
+
+    fn loaded(status: ExposureStatus, coins: Vec<Coin>) -> Fetch {
+        Fetch::Loaded(Box::new(Snapshot {
+            status,
+            coins,
+            block_height: 874_312,
+            scan_progress: None,
+        }))
+    }
+
+    fn all_off_chain() -> OffChainScope {
+        OffChainScope {
+            recovery_kit_on_connect: true,
+            inheritance_on_connect: true,
+            mobile_signing: true,
+        }
+    }
+
+    /// Copy rules every state obeys: COINCUBE Mobile, never the retired
+    /// Keychain name, and no claim of being quantum-proof.
+    fn assert_copy_rules(panel: &Panel) {
+        for string in panel.strings() {
+            assert!(!string.contains("Keychain"), "retired name in {string:?}");
+            let lower = string.to_lowercase();
+            assert!(
+                !lower.contains("quantum-proof"),
+                "claims quantum-proof: {string:?}"
+            );
+            assert!(
+                !lower.contains("quantum proof"),
+                "claims quantum-proof: {string:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quantum_readiness_hidden_when_disabled() {
+        let wallet = vault(false);
+        let _off = crate::feature_flags::test_override::quantum_hardening(false);
+        assert!(QuantumReadiness::for_wallet(&wallet).is_none());
+        assert!(QuantumReadiness::for_wallet(&vault(true)).is_none());
+        let _on = crate::feature_flags::test_override::quantum_hardening(true);
+        assert!(QuantumReadiness::for_wallet(&wallet).is_some());
+    }
+
+    #[test]
+    fn quantum_readiness_clean() {
+        let wallet = vault(false);
+        let a0 = address(&wallet, 0);
+        let a1 = address(&wallet, 1);
+        let panel = build_panel(
+            ScriptKind::of(&wallet),
+            all_off_chain(),
+            &loaded(
+                ExposureStatus::Clean,
+                vec![coin(&a0, 0, 50_000, true), coin(&a1, 1, 70_000, false)],
+            ),
+        );
+        assert_eq!(panel.title, "Quantum readiness");
+        assert!(panel.intro.is_some());
+        assert!(panel.migration.is_none() && panel.error.is_none() && !panel.loading);
+        let script = panel.row("Script type").unwrap();
+        assert_eq!(script.tag, Some("P2WSH"));
+        assert_eq!(script.status_text, "Keys hidden until spent");
+        let hygiene = panel.row("Receive and change addresses").unwrap();
+        assert_eq!(
+            (hygiene.status, hygiene.status_text.as_str()),
+            (Status::Ok, "No reuse")
+        );
+        let exposed = panel.row("Exposed unspent balance").unwrap();
+        assert_eq!(exposed.value.as_deref(), Some("0 BTC"));
+        assert_eq!(exposed.status_text, "None exposed");
+        assert_eq!(exposed.action, None);
+        let off_chain = panel.row("Off-chain encryption").unwrap();
+        assert_eq!(off_chain.status_text, OFF_CHAIN_STATUS);
+        assert_eq!(
+            off_chain.description.as_deref(),
+            Some("Covers your Recovery Kit, inheritance details on Connect and signing requests to COINCUBE Mobile.")
+        );
+        assert_eq!(
+            panel.caption.as_deref(),
+            Some("Checked at block 874,312 · updates with each new block")
+        );
+        assert_copy_rules(&panel);
+    }
+
+    #[test]
+    fn quantum_readiness_exposed() {
+        let wallet = vault(false);
+        let spent_from = address(&wallet, 0);
+        let other = address(&wallet, 1);
+        let coins = vec![
+            coin(&spent_from, 0, 10_000, true),
+            coin(&spent_from, 1, 4_000_000, false),
+            coin(&spent_from, 2, 210_000, false),
+            coin(&other, 3, 99_000, false),
+        ];
+        let status = ExposureStatus::Exposed {
+            amount_sat: 4_210_000,
+            coin_count: 2,
+            scripts: vec![ExposedScriptInfo {
+                script_pubkey: spent_from.script_pubkey(),
+                derivation_index: 0,
+                is_change: false,
+                exposure_source: ExposureSource::ConfirmedSpend,
+                first_exposed_txid: None,
+                amount_sat: 4_210_000,
+                coin_count: 2,
+            }],
+        };
+        let panel = build_panel(
+            ScriptKind::P2wsh,
+            all_off_chain(),
+            &loaded(status, coins.clone()),
+        );
+        let exposed = panel.row("Exposed unspent balance").unwrap();
+        assert_eq!(exposed.value.as_deref(), Some("0.04210000 BTC"));
+        assert_eq!(exposed.status, Status::Warn);
+        assert_eq!(exposed.status_text, "2 coins · 1 address");
+        assert_eq!(
+            exposed.action,
+            Some(PanelAction::Sweep(vec![
+                coins[1].outpoint,
+                coins[2].outpoint
+            ])),
+            "the sweep picks exactly the unspent coins on exposed scripts"
+        );
+        let sweep = exposed.action.as_ref().unwrap();
+        assert!(sweep.is_primary());
+        assert_eq!(sweep.label(), "Move to a fresh address…");
+        assert!(matches!(
+            sweep.message(),
+            view::Message::Menu(Menu::Vault(VaultSubMenu::Coins(Some(ref o)))) if o.len() == 2
+        ));
+        // Three coins were paid to one address.
+        let hygiene = panel.row("Receive and change addresses").unwrap();
+        assert_eq!(hygiene.status_text, "1 address reused");
+        assert_eq!(hygiene.action, Some(PanelAction::ShowInCoins));
+        assert_eq!(
+            panel.row("Off-chain encryption").unwrap().status_text,
+            OFF_CHAIN_STATUS
+        );
+        assert_copy_rules(&panel);
+    }
+
+    #[test]
+    fn quantum_readiness_incomplete_scan() {
+        let wallet = vault(false);
+        let a0 = address(&wallet, 0);
+        let fetch = Fetch::Loaded(Box::new(Snapshot {
+            status: ExposureStatus::IncompleteHistory,
+            coins: vec![coin(&a0, 0, 50_000, false)],
+            block_height: 812_400,
+            scan_progress: Some(0.93),
+        }));
+        let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &fetch);
+        // Not from the scan: still accurate.
+        assert_eq!(panel.row("Script type").unwrap().status, Status::Ok);
+        assert_eq!(
+            panel.row("Off-chain encryption").unwrap().status_text,
+            OFF_CHAIN_STATUS
+        );
+        for label in ["Receive and change addresses", "Exposed unspent balance"] {
+            let row = panel.row(label).unwrap();
+            assert_eq!(row.status, Status::Unknown, "{label}");
+            assert_eq!(row.status_text, SCAN_INCOMPLETE, "{label}");
+            assert_eq!(row.value, None, "{label}: no partial sum, no default 0 BTC");
+        }
+        let exposed = panel.row("Exposed unspent balance").unwrap();
+        assert!(exposed
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("812,400 (93% scanned)"));
+        assert_eq!(exposed.action, Some(PanelAction::OpenNodeSettings));
+        assert!(!panel.strings().iter().any(|s| s.contains("0 BTC")));
+        assert_eq!(
+            panel.caption.as_deref(),
+            Some("Scanning · refreshes when the scan reaches the tip")
+        );
+        assert_copy_rules(&panel);
+    }
+
+    #[test]
+    fn quantum_readiness_legacy_taproot() {
+        let wallet = vault(true);
+        assert_eq!(ScriptKind::of(&wallet), ScriptKind::Taproot);
+        let a0 = address(&wallet, 0);
+        let a1 = address(&wallet, 1);
+        let panel = build_panel(
+            ScriptKind::of(&wallet),
+            all_off_chain(),
+            &loaded(
+                ExposureStatus::Exposed {
+                    amount_sat: 148_210_000,
+                    coin_count: 2,
+                    scripts: vec![],
+                },
+                vec![
+                    coin(&a0, 0, 100_000_000, false),
+                    coin(&a1, 1, 48_210_000, false),
+                    coin(&a1, 2, 1_000, true),
+                ],
+            ),
+        );
+        let script = panel.row("Script type").unwrap();
+        assert_eq!(script.tag, Some("Taproot"));
+        assert_eq!(
+            (script.status, script.status_text.as_str()),
+            (Status::Warn, "Keys visible in every address")
+        );
+        let exposed = panel.row("Exposed unspent balance").unwrap();
+        assert_eq!(exposed.value.as_deref(), Some("1.48210000 BTC"));
+        assert_eq!(exposed.status_text, "Entire balance");
+        assert_eq!(
+            exposed.action, None,
+            "a sweep inside a Taproot Vault fixes nothing"
+        );
+        assert!(panel.migration.is_some());
+        assert_copy_rules(&panel);
+    }
+
+    #[test]
+    fn quantum_readiness_loading_and_error_states() {
+        let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &Fetch::Loading);
+        assert!(panel.loading && panel.rows.is_empty() && panel.caption.is_none());
+
+        let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &Fetch::Failed);
+        let error = panel.error.as_ref().expect("error notice");
+        assert_eq!(error.action, PanelAction::Retry);
+        assert_eq!(error.reference, "CC-DMN-RPC");
+        assert_eq!(panel.row("Script type").unwrap().status, Status::Ok);
+        assert_eq!(
+            panel.row("Off-chain encryption").unwrap().status_text,
+            OFF_CHAIN_STATUS
+        );
+        for label in ["Receive and change addresses", "Exposed unspent balance"] {
+            assert_eq!(panel.row(label).unwrap().status_text, "Not checked");
+        }
+        assert_copy_rules(&panel);
+    }
+
+    #[test]
+    fn quantum_readiness_off_chain_scope_follows_metadata() {
+        let wallet = vault(false);
+        let mut cache = Cache::default();
+        assert_eq!(OffChainScope::of(&wallet, &cache), OffChainScope::default());
+        cache.sidebar_connect_signed_in = true;
+        let mut with_mobile = wallet.clone();
+        with_mobile
+            .keychain_key_ids
+            .insert(Fingerprint::from([1, 2, 3, 4]), 7);
+        let scope = OffChainScope::of(&with_mobile, &cache);
+        assert!(scope.inheritance_on_connect && scope.mobile_signing);
+        assert!(!scope.recovery_kit_on_connect);
+        assert_eq!(
+            scope.description(),
+            "Covers inheritance details on Connect and signing requests to COINCUBE Mobile."
+        );
+        assert!(OffChainScope::default()
+            .description()
+            .contains("COINCUBE Mobile"));
+    }
+
+    #[test]
+    fn taproot_migration_cta_opens_p2wsh_vault_creation() {
+        let panel = build_panel(
+            ScriptKind::Taproot,
+            OffChainScope::default(),
+            &Fetch::Loading,
+        );
+        let migration = panel.migration.expect("a Taproot Vault gets the lead");
+        assert_eq!(migration.title, "Move to a P2WSH Vault to hide your keys");
+        assert_eq!(migration.action, PanelAction::CreateP2wshVault);
+        assert_eq!(migration.action.label(), "Create a P2WSH Vault…");
+        assert!(migration.action.is_primary());
+        assert!(matches!(
+            migration.action.message(),
+            view::Message::SetupVault
+        ));
+        // New Vaults are P2WSH by policy: the wizard the CTA opens cannot
+        // build another Taproot Vault.
+        use crate::installer::creation::validate_descriptor;
+        assert!(validate_descriptor(&unified::taproot_fixture().descriptor).is_err());
+        assert!(validate_descriptor(&unified::fixture().descriptor).is_ok());
+        // A P2WSH Vault gets none.
+        let panel = build_panel(ScriptKind::P2wsh, OffChainScope::default(), &Fetch::Loading);
+        assert!(panel.migration.is_none());
+    }
+
+    #[test]
+    fn quantum_readiness_formats() {
+        assert_eq!(format_btc(0), "0 BTC");
+        assert_eq!(format_btc(4_210_000), "0.04210000 BTC");
+        assert_eq!(format_btc(148_210_000), "1.48210000 BTC");
+        assert_eq!(format_height(874_312), "874,312");
+        assert_eq!(format_height(999), "999");
+        assert_eq!(format_height(1_000), "1,000");
+    }
+}

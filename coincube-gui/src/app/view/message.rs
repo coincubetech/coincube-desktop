@@ -329,6 +329,9 @@ pub enum CreateSpendMessage {
     BatchLabelEdited(String),
     DeleteRecipient(usize),
     SelectCoin(usize),
+    /// Add these coins to the user's selection and draft again: Send
+    /// review's "Add these coins too" (CDSK-54).
+    AddCoins(Vec<coincube_core::miniscript::bitcoin::OutPoint>),
     RecipientEdited(usize, &'static str, String),
     RecipientFiatAmountEdited(usize, String, FiatAmountConverter),
     FeerateEdited(String),
@@ -382,6 +385,11 @@ pub enum PsbtsMessage {
 
 #[derive(Debug, Clone)]
 pub enum SpendTxMessage {
+    /// Tick or untick the residual-exposure gate on Send review (CDSK-54).
+    ConfirmResidualExposed(bool),
+    /// Send review's "Add these coins too": go back and add the coins left
+    /// on revealed addresses (CDSK-54).
+    AddResidualExposedCoins,
     /// Ask to delete the open proposal (shows the inline confirmation).
     Delete,
     /// Delete it, from the inline confirmation.
@@ -506,6 +514,8 @@ pub enum SettingsMessage {
     ConfirmDescriptorCopy,
     CancelDescriptorCopy,
     ImportExportSection,
+    /// Ask the daemon for the Quantum readiness group's values again (CDSK-54).
+    RetryQuantumReadiness,
     ExportEncryptedDescriptor,
     ReviewPlaintextDescriptorExport,
     CancelPlaintextDescriptorExport,

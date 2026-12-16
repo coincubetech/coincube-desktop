@@ -222,6 +222,11 @@ impl<C: Client + Send + Sync + Debug> Daemon for Coincubed<C> {
         Ok(())
     }
 
+    async fn quantum_readiness(&self) -> Result<coincubed::exposure::ExposureStatus, DaemonError> {
+        self.call("getquantumreadiness", Option::<Request>::None)
+            .await
+    }
+
     async fn list_confirmed_txs(
         &self,
         start: u32,
