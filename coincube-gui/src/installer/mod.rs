@@ -1937,7 +1937,9 @@ impl Installer {
         let column = Column::new()
             .spacing(20)
             .width(Length::Fill)
-            .max_width(960)
+            // As wide as the step it frames: a wider column leaves the
+            // step against its left edge, off the window's centre.
+            .max_width(view::FRAMED_STEP_MAX_WIDTH)
             .push(h2(localized_copy(CREATE_VAULT_TITLE)))
             .push_maybe(
                 coincube_ui::worldview_copy::VoiceLine::CreateVault

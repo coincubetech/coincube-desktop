@@ -2541,6 +2541,11 @@ pub(super) fn layout_start<'a>(
 
 const FOOTER_BUTTON_WIDTH: f32 = 112.0;
 
+/// The widest a framed step's column gets. The Create Vault frame caps its
+/// own column at the same width, so its heading, stepper and step share one
+/// centred column.
+pub(super) const FRAMED_STEP_MAX_WIDTH: f32 = 800.0;
+
 #[allow(clippy::too_many_arguments)]
 fn titled_layout<'a>(
     progress: (usize, usize),
@@ -2570,7 +2575,7 @@ fn titled_layout<'a>(
         // step's actions.
         return Column::new()
             .spacing(24)
-            .max_width(800)
+            .max_width(FRAMED_STEP_MAX_WIDTH)
             .push(email.map(|email| {
                 p2_regular(localized_format!(
                     "Signed in as {email}",
