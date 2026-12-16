@@ -150,19 +150,19 @@ is what the action or the next event leads to.
 | --- | --- | --- | --- | --- | --- | --- |
 | `up-to-date` | Nothing pending | — | — | COINCUBE is up to date. Checked today at 09:41. | Check for updates | Starts a manual check (checking-manual). |
 | `checking-manual` | Nothing pending | — | — | Checking for updates… | — | Newer release: available (or read-only-install). Same version: up-to-date. Offline, or no answer in 20 seconds: check-offline. |
-| `checking-background` | Nothing pending | — | — | Checking for updates… | — | Newer release: available. Same version: up-to-date. Failure: back to the previous state with no message; Last checked does not change. |
+| `checking-background` | Nothing pending | — | — | Checking for updates… | — | Newer release: available. Same version: up-to-date. Failure, or no answer in 20 seconds: back to the previous state with no message; Last checked does not change. |
 | `auto-check-off` | Nothing pending | — | — | Automatic checks are off. Last checked 2 December 2026. | Check for updates | Manual checks still work. No background check is ever started. |
 | `available` | Update | Update available | COINCUBE 1.1.0 is available | COINCUBE 1.1.0 is available. You have 1.0.0. | Download update | Starts the download (downloading). Not now: remind-later. |
 | `remind-later` | Update | — | — | COINCUBE 1.1.0 is available. You have 1.0.0. | Download update | Next launch or 24 hours later: available. Download update in About: downloading. |
 | `downloading` | Update | Updating 42% | Downloading COINCUBE 1.1.0 | Downloading COINCUBE 1.1.0… | Cancel download | Complete: verifying. Cancel: deletes the partial file without asking, back to available. Connection lost: download-paused. Quit: partial file discarded. |
 | `verifying` | Update | Verifying update | Checking the download | Verifying the download… | — | Pass: staged, announced “Update ready to install”. Fail: the file is deleted, then verify-failed. |
 | `staged` | Restart | Restart to update | COINCUBE 1.1.0 is ready to install | COINCUBE 1.1.0 is downloaded and verified. | Restart to update | Checks restart holds at the click: none, restarting; any, restart-blocked. Quitting installs nothing; the chip is back on the next launch and the file is re-verified before install. |
-| `restarting` | Restart | Restart to update | Restarting to update | COINCUBE 1.1.0 is downloaded and verified. | — | At the moment of restart the holds are checked again: a hold started since the click gives restart-blocked. Otherwise Cubes lock, the app quits and installs: success, updated; declined or failed, install-rolled-back. |
+| `restarting` | Restart | Restart to update | Restarting to update | COINCUBE 1.1.0 is downloaded and verified. | — | At the moment of restart the holds are checked again: a hold started since the click gives restart-blocked. After a relaunch or Try again the staged file is verified again first: a failure deletes it and gives verify-failed. Otherwise Cubes lock, the app quits and installs: success, updated; declined or failed, install-rolled-back. |
 | `restart-blocked` | Restart | Restart to update | Finish signing first | Waiting for signing in “Family Vault” to finish. | Go to transaction / Go to Send / Go to Recovery Kit | When the last hold ends, Restart to update enables in place (staged) with “You can restart to update now.” No automatic restart. |
 | `updated` | Restart | — | COINCUBE updated to 1.1.0 | Updated to 1.1.0 today at 10:16. COINCUBE is up to date. | Check for updates | The toast closes on its own after 10 seconds or on close, and shows on the first launch only. Next launch: up-to-date. |
 | `check-offline` | Problems | — | — | Couldn’t reach the update server. Last checked 9 December 2026. | Try again | Starts a new manual check (checking-manual). No toast, no chip, no red. |
 | `download-paused` | Problems | Update paused | Download stopped | Download stopped at 42%. Waiting for a connection. | Resume download | Resume or connection back: downloading from the same byte. Cancel: partial file deleted, available. A resumed file is verified exactly like a fresh one. |
-| `verify-failed` | Problems | Update blocked | This update failed a security check | Update 1.1.0 failed a security check and was deleted. | Download again (checksum, once) / none (signature) | No install, continue or override path. Checksum: one Download again, then none. Signature: no retry; the next daily check fetches a fresh manifest. |
+| `verify-failed` | Problems | Update blocked | This update failed a security check | Update 1.1.0 failed a security check and was deleted. | Download again (checksum, once) / none (signature) | No install, continue or override path. Checksum: one Download again, then none. Signature: no retry. The next daily check, or reopening COINCUBE, fetches a fresh manifest and replaces this state. |
 | `read-only-install` | Problems | Update available | Move COINCUBE to Applications to update | COINCUBE 1.1.0 is available. Move COINCUBE to Applications to update. | Get 1.1.0 from coincube.io (macOS) / coincube.io downloads (package manager) / none (Nix) | No download is offered or started. Not now hides the chip until a newer version appears; About keeps the guidance. |
 | `install-rolled-back` | Problems | Update didn’t install | 1.1.0 didn’t install | 1.1.0 didn’t install. You’re still on 1.0.0. | Try again | Back to staged using the file already downloaded, re-verified before install. |
 <!-- state-matrix:end -->
@@ -224,7 +224,7 @@ Events and the states they apply in:
 | Event | From | To |
 | --- | --- | --- |
 | `checkNow` | up-to-date, auto-check-off, check-offline, updated, checking-background | checking-manual |
-| `tick` (time passes) | checking-manual ≥ 20 s / remind-later ≥ 24 h / idle with automatic checks on and the background check due | check-offline / available / checking-background |
+| `tick` (time passes) | checking-manual ≥ 20 s / checking-background ≥ 20 s / remind-later ≥ 24 h / up-to-date, check-offline or verify-failed with automatic checks on and the background check due | check-offline / the previous state, silently, next check a day later / available / checking-background |
 | `serverReply` newer · same · offline | checking-* | available or read-only-install · up-to-date or auto-check-off · check-offline (manual) or the previous state, silently (background) |
 | `setAutoCheck` | any | toggles up-to-date ↔ auto-check-off; cancels a running background check |
 | `remindLater` (Not now) | available / read-only-install | remind-later / chip hidden until a newer version |
@@ -232,17 +232,18 @@ Events and the states they apply in:
 | `connectionLost`, `resume` | downloading, download-paused | download-paused, downloading (HTTP range from the same byte) |
 | `cancel` | downloading, download-paused | available; partial file deleted, no confirm |
 | `downloadComplete` | downloading | verifying |
-| `verifyResult` pass · signature · checksum | verifying | staged (or restart-blocked if a hold is running) · verify-failed, file deleted first |
+| `verifyResult` pass · signature · checksum | verifying, or restarting while the staged file is re-checked | staged (or restart-blocked if a hold is running); during the restart re-check, holds checked again, then lock Cubes, quit and install · verify-failed, file deleted first, nothing installed |
 | `downloadAgain` | verify-failed, checksum only, once | downloading |
 | `startOp`, `endOp` (psbt, send, kit) | any | staged ↔ restart-blocked; ending the last hold re-enables Restart in place |
 | `restart` (Restart to update) | staged | restarting, or restart-blocked if any hold is running at the click |
-| `commitRestart` (moment of restart) | restarting | holds checked again: restart-blocked, or lock Cubes, quit and install |
+| `commitRestart` (moment of restart) | restarting | holds checked again: restart-blocked, or lock Cubes, quit and install; after a relaunch or Try again it first re-verifies the staged file and waits for `verifyResult` |
 | `installResult` ok · failed · declined (Windows) | restarting | updated · install-rolled-back |
 | `retryInstall` | install-rolled-back | staged; file re-verified before install |
-| `launch` (quit and reopen) | any | downloads discarded; staged stays staged and is re-verified; remind-later returns to available; updated becomes up-to-date. Never installs |
+| `launch` (quit and reopen) | any | downloads discarded; staged stays staged and is re-verified; remind-later returns to available; updated becomes up-to-date; verify-failed becomes up-to-date (or auto-check-off) with the failed file already gone. Never installs |
 
 There is no event that installs a file which failed verification, skips
-verification, or installs without `restart` then `commitRestart`.
+verification, or installs without `restart` then `commitRestart`, and a staged file that needs
+re-verification installs only after `verifyResult` pass.
 `verify.js` dispatches `installAnyway`, `skipVerification`, `forceInstall` and
 `continueAnyway` and expects each to be refused as unknown.
 
@@ -279,6 +280,14 @@ its own. Further holds are an open question.
   plausible). A second mismatch is `verify-failed:checksum-final`, with no
   retry.
 - Signature mismatch: no retry. The next daily check fetches a fresh manifest.
+- The warning is not permanent. The daily background check also runs from
+  `verify-failed` (24 hours after the failure) and its reply replaces the
+  state; a silent failure of that check keeps the warning. Reopening COINCUBE
+  clears it too, since the file is already gone. With automatic checks off the
+  footnote says so instead of promising a check tomorrow.
+- A staged file is checked again before install after a relaunch or **Try
+  again**. If that re-check fails at restart the file is deleted, nothing
+  installs and the state is `verify-failed`.
 
 ## Platform guidance
 
@@ -344,13 +353,15 @@ They are the `defaults` in the mock's fixtures.
 | `intervalHours` | `24` |
 | `remindLaterHours` | `24` |
 | `manualTimeoutSec` | `20` |
+| `backgroundTimeoutSec` | `20` |
 | `checksumRetries` | `1` |
 | `narrowBelowPx` | `960` |
 | `toastSeconds` | `10` |
 <!-- defaults:end -->
 
 Background schedule: one check 60 seconds after launch, then once every 24
-hours while the app is open. Remind later: 24 hours or the next launch.
+hours while the app is open. A background check with no answer in 20 seconds
+gives up silently, like any other background failure. Remind later: 24 hours or the next launch.
 
 ## Open questions
 

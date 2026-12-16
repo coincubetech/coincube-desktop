@@ -276,6 +276,22 @@ check('background check finds a newer release → available; the next check is a
   const d = drive(r.ctx, [['tick', 1], ['serverReply', 'newer']]);
   eq(d.ctx.state, 'available');
 });
+check('a hung background check gives up silently after 20 seconds and tries again the next day', () => {
+  const c = step(fresh(), 'tick', 60000).ctx;
+  eq(step(c, 'tick', 19999).ctx.state, 'checking-background', 'at 19.999 s');
+  const r = step(step(c, 'tick', 19999).ctx, 'tick', 1);
+  eq(r.ctx.state, 'up-to-date', 'at 20 s'); eq(r.effects, ['check:timeout'], 'silent'); eq(r.ctx.lastCheck, 0, 'lastCheck');
+  eq(chipButton(launcher(r.ctx)), null, 'no chip');
+  ok(!/data-event="checkNow"[^>]* disabled/.test(about(r.ctx)), 'About still stuck on Checking…');
+  refused(r.ctx, 'serverReply', 'newer');
+  const n = drive(r.ctx, [['tick', 24 * 3600000]]).ctx;
+  eq(n.state, 'checking-background', 'next daily check');
+  eq(drive(n, [['serverReply', 'newer']]).ctx.state, 'available');
+});
+check('a hung background check from a security failure returns to it silently', () => {
+  const b = step(M.reach('verify-failed', 'signature'), 'tick', 24 * 3600000).ctx;
+  eq(step(b, 'tick', 20000).ctx.state, 'verify-failed');
+});
 check('automatic checks off: no background check ever, manual check still works', () => {
   const r = drive(fresh(), [['setAutoCheck', false], ['tick', 3 * 24 * 3600000]]);
   eq(r.ctx.state, 'auto-check-off');
@@ -348,7 +364,27 @@ check('installation happens only through Restart to update', () => {
   eq(q.state, 'staged', 'after quit and reopen'); eq(q.installed, '1.0.0', 'quitting does not install');
   const r = drive(q, [['restart'], ['commitRestart']]);
   ok(r.effects.includes('verify:staged'), 'staged file is re-verified after a relaunch');
-  eq(drive(r.ctx, [['installResult', 'ok']]).ctx.installed, '1.1.0', 'installed after restart');
+  ok(!r.effects.includes('lock:cubes') && !r.effects.includes('quit:install'), 'installs before the re-check passes: ' + r.effects);
+  refused(r.ctx, 'installResult', 'ok');
+  const p = drive(r.ctx, [['verifyResult', 'pass']]);
+  eq(p.effects, ['lock:cubes', 'quit:install'], 'effects after the re-check passes');
+  eq(drive(p.ctx, [['installResult', 'ok']]).ctx.installed, '1.1.0', 'installed after restart');
+});
+['signature', 'checksum'].forEach((k) => {
+  check('a staged file that fails its re-check at restart (' + k + ') is deleted and never installed', () => {
+    const q = step(M.reach('staged'), 'launch').ctx;
+    const r = drive(q, [['restart'], ['commitRestart'], ['verifyResult', k]]);
+    eq(r.ctx.state, 'verify-failed'); eq(r.ctx.failKind, k); eq(r.ctx.file, false, 'file kept');
+    ok(r.effects.includes('delete:file') && !r.effects.includes('lock:cubes') && !r.effects.includes('quit:install'), 'effects ' + r.effects);
+    eq(r.ctx.installed, '1.0.0', 'installed');
+    refused(r.ctx, 'installResult', 'ok'); refused(r.ctx, 'restart');
+  });
+});
+check('a hold started during the restart re-check still blocks the install', () => {
+  const q = step(M.reach('staged'), 'launch').ctx;
+  const r = drive(q, [['restart'], ['commitRestart'], ['startOp', 'kit'], ['verifyResult', 'pass']]);
+  eq(r.ctx.state, 'restart-blocked');
+  ok(!r.effects.includes('lock:cubes') && !r.effects.includes('quit:install'), 'effects ' + r.effects);
 });
 check('Restart to update shows the restarting screen in both contexts and About', () => {
   const c = M.reach('restarting');
@@ -456,6 +492,41 @@ check('install failure rolls back; Try again re-verifies the staged file', () =>
   eq(c.installed, '1.0.0', 'still on the old version');
   const r = drive(c, [['retryInstall'], ['restart'], ['commitRestart']]);
   ok(r.effects.includes('verify:staged'), 'not re-verified');
+  ok(!r.effects.includes('quit:install'), 'installs before the re-check');
+  eq(drive(r.ctx, [['verifyResult', 'signature']]).ctx.state, 'verify-failed', 'failed re-check after Try again');
+  eq(drive(r.ctx, [['verifyResult', 'pass'], ['installResult', 'ok']]).ctx.state, 'updated', 'passed re-check after Try again');
+});
+['signature', 'checksum'].forEach((k) => {
+  check('security failure (' + k + ') recovers: the next daily check fetches a fresh manifest', () => {
+    const c = M.reach('verify-failed', k);
+    eq(step(c, 'tick', 24 * 3600000 - 1).ctx.state, 'verify-failed', 'before a day');
+    const b = step(c, 'tick', 24 * 3600000).ctx;
+    eq(b.state, 'checking-background', 'daily check from verify-failed');
+    eq(step(b, 'serverReply', 'offline').ctx.state, 'verify-failed', 'silent failure keeps the warning');
+    const n = step(b, 'serverReply', 'newer').ctx;
+    eq(n.state, 'available'); eq(n.failKind, null, 'failKind'); eq(n.retriesUsed, 0, 'retries');
+    eq(step(b, 'serverReply', 'same').ctx.state, 'up-to-date');
+  });
+});
+check('checksum-final also recovers on the daily check', () => {
+  const c = M.reach('verify-failed', 'checksum-final');
+  eq(drive(c, [['tick', 24 * 3600000], ['serverReply', 'newer']]).ctx.state, 'available');
+});
+check('security failure clears on the next launch; the file is never brought back', () => {
+  const r = step(M.reach('verify-failed', 'signature'), 'launch');
+  eq(r.ctx.state, 'up-to-date'); eq(r.ctx.file, false, 'file');
+  eq(chipButton(launcher(r.ctx)), null, 'blocked chip after relaunch');
+  eq(drive(r.ctx, [['tick', 60000], ['serverReply', 'newer']]).ctx.state, 'available', 'startup check');
+});
+check('security failure with automatic checks off: honest copy, manual check after reopening', () => {
+  const c = M.reach('verify-failed', 'signature', { autoCheck: false });
+  const L = launcher(c);
+  ok(L.includes(esc(STATE['verify-failed'].footAutoCheckOff)) && !L.includes('check again tomorrow'), 'foot copy');
+  const t = step(c, 'tick', 3 * 24 * 3600000);
+  eq(t.ctx.state, 'verify-failed'); ok(!t.effects.includes('network:check'), 'contacted the server on its own');
+  const o = step(c, 'launch').ctx;
+  eq(o.state, 'auto-check-off');
+  eq(drive(o, [['checkNow'], ['serverReply', 'newer']]).ctx.state, 'available');
 });
 check('Windows installer prompt: copy before restart, declining rolls back', () => {
   const s = M.reach('staged', null, { platform: 'win' });

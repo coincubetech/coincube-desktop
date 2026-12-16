@@ -317,6 +317,7 @@ table.copy code{font-size:12px}
     "intervalHours": 24,
     "remindLaterHours": 24,
     "manualTimeoutSec": 20,
+    "backgroundTimeoutSec": 20,
     "checksumRetries": 1,
     "narrowBelowPx": 960,
     "toastSeconds": 10
@@ -365,8 +366,8 @@ table.copy code{font-size:12px}
       "about": { "tone": "acc", "icon": "spin", "status": "Checking for updates…",
         "actions": [ { "label": "Checking…", "event": "checkNow", "kind": "secondary", "disabled": true } ] },
       "primary": "—",
-      "result": "Newer release: available. Same version: up-to-date. Failure: back to the previous state with no message; Last checked does not change.",
-      "notes": [["Top bar", "Nothing, ever, while checking."], ["On failure", "Silent. Only the Last checked date in About shows it."]]
+      "result": "Newer release: available. Same version: up-to-date. Failure, or no answer in 20 seconds: back to the previous state with no message; Last checked does not change.",
+      "notes": [["Top bar", "Nothing, ever, while checking."], ["On failure", "Silent. Only the Last checked date in About shows it."], ["Timing", "Gives up silently after 20 seconds, so a hung request never leaves About stuck on Checking…; the next daily check tries again."]]
     },
     {
       "id": "auto-check-off", "group": "Nothing pending", "name": "Automatic checks off", "pip": "",
@@ -472,7 +473,7 @@ table.copy code{font-size:12px}
       "about": { "tone": "ok", "icon": "check", "status": "COINCUBE {new} is downloaded and verified.", "actions": [] },
       "navDot": true,
       "primary": "—",
-      "result": "At the moment of restart the holds are checked again: a hold started since the click gives restart-blocked. Otherwise Cubes lock, the app quits and installs: success, updated; declined or failed, install-rolled-back.",
+      "result": "At the moment of restart the holds are checked again: a hold started since the click gives restart-blocked. After a relaunch or Try again the staged file is verified again first: a failure deletes it and gives verify-failed. Otherwise Cubes lock, the app quits and installs: success, updated; declined or failed, install-rolled-back.",
       "notes": [["Screen", "Window-wide scrim and one card listing the steps. No cancel once Cubes start locking."]]
     },
     {
@@ -556,7 +557,8 @@ table.copy code{font-size:12px}
       },
       "navDot": true,
       "primary": "Download again (checksum, once) / none (signature)",
-      "result": "No install, continue or override path. Checksum: one Download again, then none. Signature: no retry; the next daily check fetches a fresh manifest.",
+      "footAutoCheckOff": "Automatic checks are off. Reopen COINCUBE and choose Check for updates to look for a fresh release.",
+      "result": "No install, continue or override path. Checksum: one Download again, then none. Signature: no retry. The next daily check, or reopening COINCUBE, fetches a fresh manifest and replaces this state.",
       "notes": [["No bypass", "No Install anyway, no Continue, no setting to skip verification."], ["Copy details", "Version, platform, which check failed, manifest key ID and UTC time. Never file paths or wallet data."]]
     },
     {
@@ -689,10 +691,15 @@ table.copy code{font-size:12px}
         if (c.state === 'checking-manual' && c.now - c.checkStartedAt >= D.manualTimeoutSec * 1000) {
           c.state = 'check-offline'; c.checkMode = null; fx.push('check:timeout');
         }
+        if (c.state === 'checking-background' && c.now - c.checkStartedAt >= D.backgroundTimeoutSec * 1000) {
+          /* A hung background check gives up silently, like any other background failure. */
+          c.state = c.prev || idleAfterCheck(c); c.checkMode = null; c.checkStartedAt = null;
+          c.nextBackgroundAt = c.now + D.intervalHours * 3600000; fx.push('check:timeout');
+        }
         if (c.state === 'remind-later' && c.now >= c.dismissedUntil) {
           c.state = 'available'; c.dismissedUntil = null; fx.push('announce:polite:Update available');
         }
-        if (c.autoCheck && (c.state === 'up-to-date' || c.state === 'check-offline') && c.now >= c.nextBackgroundAt) {
+        if (c.autoCheck && (c.state === 'up-to-date' || c.state === 'check-offline' || c.state === 'verify-failed') && c.now >= c.nextBackgroundAt) {
           c.prev = c.state; c.state = 'checking-background'; c.checkMode = 'background'; c.checkStartedAt = c.now;
           fx.push('network:check');
         }
@@ -702,6 +709,7 @@ table.copy code{font-size:12px}
         if (['newer', 'same', 'offline'].indexOf(r) < 0) return 'unknown reply ' + r;
         var manual = c.checkMode === 'manual';
         c.checkMode = null; c.nextBackgroundAt = c.now + D.intervalHours * 3600000;
+        if (r !== 'offline') { c.failKind = null; c.retriesUsed = 0; } /* a fresh manifest replaces a failed one */
         if (r === 'newer') {
           c.lastCheck = c.now; c.offered = F.release.version;
           c.state = c.install === 'writable' ? 'available' : 'read-only-install';
@@ -752,15 +760,24 @@ table.copy code{font-size:12px}
         c.state = 'verifying'; c.pct = 100; c.partial = false; c.file = true; fx.push('verify:start');
       },
       verifyResult: function (c, k, fx) {
-        if (c.state !== 'verifying') return 'not verifying';
+        var reverify = c.state === 'restarting' && c.phase === 'reverifying';
+        if (c.state !== 'verifying' && !reverify) return 'not verifying';
+        if (reverify && k === 'pass') {
+          /* Re-check of the staged file passed: check the holds once more, then install. */
+          c.needsReverify = false;
+          if (holdGuard(c, fx)) return;
+          c.phase = 'installing'; fx.push('lock:cubes'); fx.push('quit:install');
+          return;
+        }
         if (k === 'pass') {
           c.state = 'staged'; c.needsReverify = false; fx.push('announce:polite:Update ready to install');
           holdGuard(c, fx);
           return;
         }
         if (k !== 'signature' && k !== 'checksum') return 'unknown verification result ' + k;
-        c.file = false; fx.push('delete:file');
+        c.file = false; c.phase = null; c.needsReverify = false; fx.push('delete:file');
         c.state = 'verify-failed'; c.failKind = k; fx.push('announce:assertive:Update blocked: failed a security check');
+        c.nextBackgroundAt = c.now + D.intervalHours * 3600000; /* “COINCUBE will check again tomorrow” */
       },
       downloadAgain: function (c, a, fx) {
         if (c.state !== 'verify-failed') return 'nothing to download again';
@@ -789,7 +806,11 @@ table.copy code{font-size:12px}
       commitRestart: function (c, a, fx) {
         if (c.state !== 'restarting' || c.phase !== 'confirm') return 'no restart pending';
         if (holdGuard(c, fx)) return;
-        if (c.needsReverify) fx.push('verify:staged');
+        if (c.needsReverify) {
+          /* After a relaunch or Try again the staged file is checked again; only verifyResult pass installs. */
+          c.phase = 'reverifying'; fx.push('verify:staged');
+          return;
+        }
         c.phase = 'installing'; fx.push('lock:cubes'); fx.push('quit:install');
       },
       installResult: function (c, r, fx) {
@@ -822,6 +843,8 @@ table.copy code{font-size:12px}
           case 'verifying': c.state = 'available'; c.pct = 0; c.file = false; fx.push('delete:file'); break;
           case 'staged': case 'restart-blocked': case 'restarting': c.state = 'staged'; c.needsReverify = true; break;
           case 'updated': c.state = 'up-to-date'; break;
+          /* The failed file is already gone; a new session starts clean and checks a fresh manifest. */
+          case 'verify-failed': c.state = idleAfterCheck(c); c.failKind = null; c.retriesUsed = 0; c.offered = null; break;
           case 'checking-manual': case 'checking-background': c.state = c.prev || idleAfterCheck(c); c.checkMode = null; break;
           default: break;
         }
@@ -923,7 +946,7 @@ table.copy code{font-size:12px}
           .concat([{ label: c.copied ? 'Copied' : 'Copy details', event: 'copyDetails', kind: 'secondary', icon: 'copy' },
             { label: 'What this means', event: 'openExternal', arg: 'what-this-means', kind: 'link' }]);
         s.panel.body = [V.reason + ' COINCUBE deleted it and installed nothing. Your Cubes, wallets and keys are not affected.'];
-        s.panel.actions = acts; s.panel.foot = V.foot;
+        s.panel.actions = acts; s.panel.foot = !V.retry && !c.autoCheck ? s.footAutoCheckOff : V.foot;
         s.about.detail.body = [V.reason + ' Your Cubes, wallets and keys are not affected. Install COINCUBE only from coincube.io.'];
         s.about.detail.actions = acts;
       }
