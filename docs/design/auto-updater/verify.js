@@ -396,6 +396,16 @@ check('only Restart to update installs: restart → restarting → updated, toas
   go(ui, 'relaunch'); same(ui.state, 'idle', 'second launch'); same(d(ui).toast, false, 'toast shows once'); same(d(ui).version, NEW, 'version kept');
   go(ui, 'check'); go(ui, 'advance'); same(ui.state, 'idle', 'no update offered for the version just installed');
 });
+check('Updated toast hides after 10 seconds (Next event) or on close while keeping the Updated status', () => {
+  const ui = at('updated');
+  same(d(ui).toast, true, 'toast shown on first launch');
+  go(ui, 'advance');
+  same(ui.rejected, false, '10-second expiry accepted'); same(ui.state, 'updated', 'state stays updated');
+  same(d(ui).toast, false, 'toast hidden'); same(d(ui).panelTitle, null, 'no toast title');
+  same(d(ui).version, NEW, 'installed version kept');
+  assert.ok(!M.html.launcher(ui).includes('class="toast"') && !M.html.cube(ui).includes('class="toast"'), 'toast removed from both contexts');
+  go(ui, 'advance'); same(ui.rejected, true, 'nothing else pending once the toast is gone');
+});
 check('Windows: the installer permission prompt is announced before and during restart, and nowhere on macOS', () => {
   const prompt = 'Windows will ask once for permission';
   ['ready', 'restarting'].forEach(s => {
@@ -442,6 +452,21 @@ check('state is checked again at action time: an operation that starts as Restar
 check('Try again after a failed install is held by the same guard', () => {
   const ui = at('rolledback', { op: 'kit' });
   go(ui, 'tryAgain'); same(M.fixtureId(ui), 'blocked.kit', 'fixture');
+});
+check('verification finishing during a sensitive operation holds restart and does not announce ready', () => {
+  Object.keys(fixtures.operations).forEach(op => {
+    const f = fixtures.operations[op];
+    const ui = at('verifying', { op });
+    go(ui, 'advance');
+    same(M.fixtureId(ui), 'blocked.' + op, op + ' fixture'); same(ui.file, 'staged', op + ' staged');
+    same(d(ui).primary.disabled, true, op + ' Restart disabled');
+    same(ui.announce.level, 'polite', op + ' politeness');
+    same(ui.announce.text, 'Update staged. ' + f.status, op + ' waiting announcement');
+    assert.ok(ui.announce.text !== 'Update ready to install', op + ' must not announce ready while held');
+    env(ui, 'op', 'none');
+    same(ui.state, 'ready', op + ' ready once operation ends');
+    same(ui.announce.text, 'You can restart to update now.', op + ' ready announcement');
+  });
 });
 
 section('Verification failure: no bypass');
@@ -676,7 +701,7 @@ section('Page wiring, driven through stand-in DOM objects (no browser)');
    then fires the same events a click, key press or control change would. It proves the
    handlers reach the model and repaint every board; it does not lay anything out. */
 function openPage(hash){
-  const els = {}, handlers = {}, timers = [], calls = { theme: null, hash: null };
+  const els = {}, handlers = {}, timers = [], activeTimers = new Set(), calls = { theme: null, hash: null };
   const el = id => els[id] || (els[id] = { id, innerHTML: '', textContent: '', style: {}, dataset: {}, classList: { toggle(){} }, querySelector(){ return null; }, getBoundingClientRect(){ return { left: 0, width: 0 }; }, focus(){} });
   el('fixtures').textContent = fixturesSrc[1];
   const page = {
@@ -686,7 +711,8 @@ function openPage(hash){
     location: { hash: hash || '' },
     history: { replaceState(a, b, h){ calls.hash = h; } },
     localStorage: { getItem(){ return null; }, setItem(){} },
-    setTimeout(f){ timers.push(f); return timers.length; }, clearTimeout(){}
+    setTimeout(f){ const id = timers.length + 1; timers.push(f); activeTimers.add(id); return id; },
+    clearTimeout(id){ activeTimers.delete(id); }
   };
   vm.runInNewContext(scriptSrc[1], page, { filename: 'mock.html#mock-script' });
   const target = props => {
@@ -695,7 +721,7 @@ function openPage(hash){
     return t;
   };
   return {
-    el, calls, timers,
+    el, calls, timers, activeTimers,
     click: dataset => handlers.click({ target: target({ dataset }) }),
     change: props => handlers.change({ target: target(props) }),
     key: key => handlers.keydown({ key })
@@ -769,6 +795,47 @@ check('simulation strip: Next event plays the 24-hour reminder, Background check
   p.change({ dataset: { env: 'verify' }, value: 'checksum' }); p.click({ do: 'tryAgain' });
   same(p.el('stName').textContent, 'Security check failed', 'Try again with a failing re-check'); same(p.el('alert').textContent, 'This update failed a security check', 'assertive announcement');
   assert.ok(!p.el('fSet').innerHTML.includes('Restart to update'), 'no restart offered');
+});
+check('Checking fixture stays selected without auto-advancing; Check for updates uses a timer that select or Next event cancels', () => {
+  const p = openPage('');
+  p.click({ state: 'manual' });
+  same(p.el('stName').textContent, 'Checking, by hand', 'rail selects manual');
+  same(p.timers.length, 0, 'rail selection starts no auto-advance timer');
+  p.change({ name: 'win', value: 'narrow' });
+  p.change({ name: 'plat', value: 'win' });
+  p.change({ dataset: { env: 'network' }, value: 'offline' });
+  same(p.el('stName').textContent, 'Checking, by hand', 'manual stays selected across control changes');
+  same(p.timers.length, 0, 'control changes on the manual fixture start no timer');
+  p.change({ id: 'pickSel', value: 'idle' });
+  p.change({ id: 'pickSel', value: 'manual' });
+  same(p.el('stName').textContent, 'Checking, by hand', 'select picks manual');
+  same(p.timers.length, 0, 'select picking manual starts no timer');
+  p.click({ do: 'advance' });
+  same(p.el('stName').textContent, 'Update available', 'Next event still advances from the manual fixture');
+  p.click({ state: 'idle' });
+  p.click({ do: 'check' });
+  same(p.activeTimers.size, 1, 'Check for updates starts one timer');
+  p.change({ dataset: { env: 'release' }, value: 'newer' });
+  same(p.activeTimers.size, 1, 'changing simulation env keeps the single running timer');
+  p.click({ state: 'manual' });
+  same(p.activeTimers.size, 0, 'selecting the manual fixture cancels the pending check timer');
+  p.click({ state: 'verifyfail' });
+  p.change({ id: 'autochk', checked: false });
+  p.click({ do: 'check' });
+  same(p.activeTimers.size, 1, 'manual re-check in verifyfail starts a timer');
+  p.click({ do: 'advance' });
+  same(p.activeTimers.size, 0, 'Next event clears the pending timer');
+});
+check('page live region announces waiting status when verification finishes during an operation, and Next event hides the Updated toast', () => {
+  const p = openPage('#verifying');
+  p.change({ dataset: { env: 'op' }, value: 'psbt' });
+  p.click({ do: 'advance' });
+  same(p.el('stName').textContent, 'Restart refused', 'state is Restart refused');
+  same(p.el('live').textContent, 'Update staged. ' + fixtures.operations.psbt.status, 'live region announces held status, not ready');
+  p.click({ state: 'updated' });
+  assert.ok(p.el('fLaunch').innerHTML.includes('class="toast"'), 'Updated toast initially shown');
+  p.click({ do: 'advance' });
+  assert.ok(!p.el('fLaunch').innerHTML.includes('class="toast"') && !p.el('fCube').innerHTML.includes('class="toast"'), 'Next event hides the Updated toast');
 });
 
 section('Spec sections');

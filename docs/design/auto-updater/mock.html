@@ -619,7 +619,7 @@ const V = {
     status:ui=>({t:'acc', i:'spin', tx:'Verifying the download…'}),
     ctl:ui=>'',
     navDot:true,
-    notes:ui=>[['Top bar','Chip with spinner; panel has no actions.'],['Pass','Goes straight to Ready to restart, with a polite “Update ready to install”.'],['Fail','Goes to Security check failed. The file is already deleted when that screen shows.']]},
+    notes:ui=>[['Top bar','Chip with spinner; panel has no actions.'],['Pass','Goes to Ready to restart with a polite “Update ready to install”, or straight to Restart refused with the waiting status if a sensitive operation is running.'],['Fail','Goes to Security check failed. The file is already deleted when that screen shows.']]},
   ready:{
     chip:ui=>({cls:'ready', i:'restart', label:'Restart to update', aria:`Restart to update to COINCUBE ${nv(ui)}`}),
     pop:ui=>`<h4 id="pt">COINCUBE ${nv(ui)} is ready to install</h4>
@@ -767,9 +767,15 @@ function observeOp(ui){
   else if(ui.state==='blocked' && ui.env.op==='none'){ ui.state = 'ready'; ui.env.opRace = false; ui.note = 'The operation ended. Restart to update is enabled again; nothing restarts by itself.'; announce(ui, 'polite', 'You can restart to update now.'); }
 }
 function stage(ui){
-  ui.file = 'staged'; ui.state = 'ready'; ui.retriesLeft = 1; ui.note = 'Signature and checksum passed. The update is staged.';
-  announce(ui, 'polite', 'Update ready to install');
+  ui.file = 'staged'; ui.state = 'ready'; ui.retriesLeft = 1;
   observeOp(ui);
+  if(ui.state==='ready'){
+    ui.note = 'Signature and checksum passed. The update is staged.';
+    announce(ui, 'polite', 'Update ready to install');
+  } else {
+    ui.note = 'Signature and checksum passed. The update is staged, waiting for '+FLOWS[ui.env.op].label+' to finish.';
+    announce(ui, 'polite', 'Update staged. '+FLOWS[ui.env.op].status);
+  }
 }
 /* Any failed verification, of a fresh download or of a staged file: the file is deleted before the
    warning shows, and no action from here can install it. */
@@ -1045,6 +1051,7 @@ function dispatch(ui, a){
         return ui;
       }
       if(s==='blocked'){ env.op = 'none'; observeOp(ui); return ui; }
+      if(s==='updated' && ui.toast){ ui.toast = false; ui.note = '10 seconds passed. The Updated toast hid by itself.'; return ui; }
       return reject(ui, 'Nothing is in progress in this state.');
   }
   return reject(ui, 'Unknown action: '+a.type);
@@ -1249,11 +1256,16 @@ function mount(M){
     try{ history.replaceState(null, '', '#'+M.fixtureId(ui)); }catch(e){}
   }
   function act(a){
-    clearTimeout(timer);
-    M.dispatch(ui, a);
-    /* A manual check answers by itself after a moment; every other step waits for "Next event". */
     const byHand = () => ui.state==='manual' || (ui.state==='verifyfail' && ui.origin==='manual');
-    if(byHand()) timer = setTimeout(() => { if(byHand()){ M.dispatch(ui, {type:'advance'}); render(); } }, 1600);
+    if(a.type==='select'){ clearTimeout(timer); timer = null; }
+    M.dispatch(ui, a);
+    if(!byHand()){ clearTimeout(timer); timer = null; }
+    /* A manual check started with Check for updates answers by itself after a moment;
+       selecting the Checking fixture stays put, and every other step waits for "Next event". */
+    if(a.type==='check' && !ui.rejected && byHand()){
+      clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; if(byHand()){ M.dispatch(ui, {type:'advance'}); render(); } }, 1600);
+    }
     render();
   }
 

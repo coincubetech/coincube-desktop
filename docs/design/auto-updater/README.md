@@ -651,9 +651,11 @@ unchanged (`rolledback`). How each platform does this is for CDSK-74.
 
 - **Screen readers.** The chip is a button with `aria-haspopup="dialog"` and
   `aria-expanded`. A polite live region says "Update available", "Update ready
-  to install", "Download stopped" and "You can restart to update now." A
-  security failure is announced assertively. Percentages are not announced;
-  the progress bar carries `aria-valuenow`.
+  to install" (or "Update staged." followed by the waiting status if
+  verification finishes while a sensitive operation is running), "Download
+  stopped" and "You can restart to update now." A security failure is announced
+  assertively. Percentages are not announced; the progress bar carries
+  `aria-valuenow`.
 - **Motion.** The only motion is the checking and verifying spinner. With
   reduced motion it is a still icon and the words carry the state.
 - **Tone.** Offline and paused states are not red: being offline is normal for
@@ -775,7 +777,8 @@ node docs/design/auto-updater/verify.js --update-output
   find, such as no network, a failing signature, a running PSBT signing or a
   read-only install. "Next event" plays the next thing that would happen by
   itself (a check answers, a download finishes, verification completes, the
-  app reopens). "Background check" and "Quit and reopen" do what they say.
+  app reopens, the Updated toast hides after 10 seconds). "Background check"
+  and "Quit and reopen" do what they say.
   After a failed security check, "Background check" then "Next event" plays
   the next daily check and its fresh manifest.
   After "Not now", "Next event" plays the 24 hours passing, and "Background
