@@ -137,6 +137,18 @@
               <File Id='mcpExe' Name='coincube-mcp.exe'
                 Source='$(var.CargoTargetBinDir)\coincube-mcp.exe' KeyPath='yes' />
             </Component>
+
+            <!--
+              The Breez API key. The gui reads it at run time from a file of
+              exactly this name beside its own executable
+              (api_key_file_candidates(), coincube-gui/src/app/breez_spark/config.rs),
+              and the executables are built without it. The release workflows
+              write it into $(var.CargoTargetBinDir) before cargo wix runs.
+            -->
+            <Component Id='breezApiKey' Guid='*'>
+              <File Id='breezApiKeyFile' Name='breez-api-key'
+                Source='$(var.CargoTargetBinDir)\breez-api-key' KeyPath='yes' />
+            </Component>
           </Directory>
         </Directory>
       </Directory>
@@ -156,6 +168,7 @@
       <ComponentRef Id='binary0' />
       <ComponentRef Id='binary1' />
       <ComponentRef Id='mcpBinary' />
+      <ComponentRef Id='breezApiKey' />
 
     </Feature>
 

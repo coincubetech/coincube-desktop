@@ -208,6 +208,18 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   expected_name = workflow == 'releases' ? 'release-${{ env.WINDOWS_TARGET }}' : 'coincube-desktop-nightly-${{ env.BUILD_TAG }}-${{ env.WINDOWS_TARGET }}'
   check.call(staged['name'] == expected_name, prefix + 'staged artifact name')
 
+  # The Breez API key ships as a file beside coincube.exe, never inside an
+  # executable: built with the key emptied, written after the signed-payload
+  # check, checked again in the extracted MSI.
+  build_env = step.call('windows_build', 'Build Windows binaries').fetch('env', {})
+  check.call(build_env.key?('BREEZ_API_KEY') && build_env['BREEZ_API_KEY'] == '', prefix + 'Windows binaries must build without BREEZ_API_KEY')
+  order.call(package, ['Verify executable signatures before packaging', 'Write Breez API key file', 'Package Windows MSI'],
+    'key file written after the payload check and before packaging')
+  key_write = step.call(package, 'Write Breez API key file')['run']
+  check.call(key_write.include?('> target/minimal/breez-api-key') &&
+    key_write.include?('check_release_key_file.py --dir target/minimal breez-api-key'), prefix + 'key file written and checked')
+  check.call(extracted.include?('check_release_key_file.py --dir $gui.DirectoryName breez-api-key'), prefix + 'key file checked in the extracted MSI')
+
   if workflow == 'releases'
     checksums = jobs.fetch('checksums')
     check.call(checksums.fetch('needs') == %w[release windows_sign_msi windows_verify], 'checksums must wait for verified Windows MSI')
@@ -244,5 +256,28 @@ check.call(source.end_with?('\\coincube.exe'), 'main.wxs: StartMenuShortcut Icon
 arp_icon = REXML::XPath.first(wix, '/wix:Wix/wix:Product/wix:Property[@Id="ARPPRODUCTICON"]', ns)
 check.call(arp_icon && arp_icon.attributes['Value'] == 'AppIcon', 'main.wxs: ARPPRODUCTICON must remain AppIcon')
 check.call(icons.any? { |entry| entry.attributes['Id'] == 'AppIcon' }, 'main.wxs: missing AppIcon')
+
+# The key file installs into the same directory as coincube.exe, under the
+# exact name the gui looks for, and the Feature installs it.
+gui_exe = REXML::XPath.first(wix, '//wix:File[@Name="coincube.exe"]', ns)
+key_file = REXML::XPath.first(wix, '//wix:File[@Name="breez-api-key"]', ns)
+check.call(key_file, 'main.wxs: missing breez-api-key File')
+check.call(key_file.parent.parent == gui_exe.parent.parent, 'main.wxs: breez-api-key must install beside coincube.exe')
+check.call(key_file.attributes['Source'] == '$(var.CargoTargetBinDir)\\breez-api-key', 'main.wxs: breez-api-key Source')
+key_component = key_file.parent.attributes['Id']
+check.call(REXML::XPath.first(wix, "//wix:Feature/wix:ComponentRef[@Id='#{key_component}']", ns), 'main.wxs: Feature must install breez-api-key')
+
+# macOS: built without the key, which goes into Contents/Resources before
+# signing and is checked before notarization.
+release_steps = YAML.load_file(File.join(root, '.github/workflows/releases.yml')).fetch('jobs').fetch('release').fetch('steps')
+mac = ->(name) { release_steps.find { |s| s['name'] == name } or abort("releases: release lacks #{name}") }
+mac_names = release_steps.map { |s| s['name'] }
+mac_build = mac.call('Build Coincube (macOS ${{ matrix.arch }})')
+check.call(mac_build.fetch('env', {}).key?('BREEZ_API_KEY') && mac_build['env']['BREEZ_API_KEY'] == '', 'releases: macOS binaries must build without BREEZ_API_KEY')
+check.call(mac.call('Assemble .app bundle')['run'].include?('> COINCUBE.app/Contents/Resources/breez-api-key'), 'releases: macOS key file in Contents/Resources')
+key_check = mac.call('Verify Breez key file is bundled (macOS)')['run']
+check.call(key_check.include?('check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key'), 'releases: macOS key file check')
+positions = ['Assemble .app bundle', 'Sign macOS app', 'Verify Breez key file is bundled (macOS)', 'Notarize and staple app'].map { |n| mac_names.index(n) }
+check.call(positions.none?(&:nil?) && positions == positions.sort, 'releases: macOS key file placed before signing, checked before notarization')
 
 puts "PASS: #{checks} Windows workflow checks"

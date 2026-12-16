@@ -223,8 +223,13 @@ jobs:
           echo "$P12_BASE64" | base64 --decode > cert.p12
           echo "$P12_PASSWORD" > cert.pass
 
+      # Built without the Breez API key: the gui reads it at run time from
+      # the breez-api-key file the next step puts in the bundle, so no macOS
+      # binary carries it.
       - name: Build Coincube (macOS ${{ matrix.arch }})
         if: matrix.platform == 'macos'
+        env:
+          BREEZ_API_KEY: ""
         run: |
           rustup target add ${{ matrix.target }}
           export PROTOC="$(brew --prefix)/bin/protoc"
@@ -294,6 +299,14 @@ jobs:
           # docs/MACOS_KEYCHAIN_ENTITLEMENT.md §4. The profile is sealed by the
           # signature, so it has to be in place before the signing step.
           cp contrib/release/macos/embedded.provisionprofile COINCUBE.app/Contents/embedded.provisionprofile
+
+          # The Breez API key, read by the gui at run time
+          # (docs/SPARK_WALLET.md#breez-api-key). In Resources/, not MacOS/:
+          # codesign treats every file in Contents/MacOS as code, and a data
+          # file there breaks the signature. Sealed by the signature, so it
+          # too has to be in place before signing.
+          printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key
+          chmod 644 COINCUBE.app/Contents/Resources/breez-api-key
 
       # rcodesign's XML parser accepts things Apple's AMFI parser rejects —
       # most easily a double hyphen inside a comment, which XML forbids. CI
@@ -483,6 +496,17 @@ jobs:
             echo "skipping the run check: ${{ matrix.target }} cannot exec on $(uname -m)"
           fi
 
+      # A bundle without the key file ships a Spark wallet that reports "not
+      # configured", and codesign, notarization and the bridge check above
+      # all pass on it. Fails too if any file in the bundle contains the key,
+      # or if the key is the DUMMY_BREEZ_API_KEY a workflow_dispatch run gets.
+      - name: Verify Breez key file is bundled (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          python3 contrib/check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key
+          codesign --verify --strict COINCUBE.app \
+            || { echo "the key file is not sealed by the bundle signature"; exit 1; }
+
       - name: Notarize and staple app
         if: matrix.platform == 'macos'
         run: |
@@ -584,7 +608,11 @@ jobs:
       - name: Install protoc (Windows)
         uses: ./.github/actions/install-protoc-windows
 
+      # Built without the Breez API key: the MSI installs a breez-api-key
+      # file beside coincube.exe, which the gui reads at run time.
       - name: Build Windows binaries
+        env:
+          BREEZ_API_KEY: ""
         run: |
           cargo build --package coincube-gui --profile minimal --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -790,6 +818,16 @@ jobs:
           Assert-WindowsStagedDigest -Root windows-icon -Expected $env:EXPECTED_ICON
           Copy-Item windows-icon/Coincube.ico contrib/release/wix/Coincube.ico
 
+      # main.wxs installs breez-api-key beside coincube.exe; the gui reads the
+      # Breez API key from it at run time. Written after the payload check,
+      # which accepts only the three signed executables, and checked: present,
+      # equal to the key, not the placeholder, and in no executable.
+      - name: Write Breez API key file
+        shell: bash
+        run: |
+          printf '%s\n' "$BREEZ_API_KEY" > target/minimal/breez-api-key
+          python contrib/check_release_key_file.py --dir target/minimal breez-api-key
+
       - name: Package Windows MSI
         id: package
         shell: pwsh
@@ -969,6 +1007,10 @@ jobs:
             Write-Host "bridge installs to $($bridge.DirectoryName) but the gui installs to $($gui.DirectoryName) — they must be siblings"
             exit 1
           }
+          # The Breez API key file must install beside coincube.exe, and no
+          # installed executable may contain the key.
+          python contrib/check_release_key_file.py --dir $gui.DirectoryName breez-api-key
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $mcp = Get-ChildItem -Path $dest -Recurse -Filter coincube-mcp.exe | Select-Object -First 1
           if (-not $mcp -or $mcp.DirectoryName -ne $gui.DirectoryName) {
             Write-Host "coincube-mcp.exe must install beside coincube.exe"; exit 1
