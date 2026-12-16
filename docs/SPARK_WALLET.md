@@ -59,7 +59,7 @@ The [Breez API key](#breez-api-key) file ships the same way, and is just as easy
 | Windows | the MSI's `bin` directory, next to `coincube.exe` (`main.wxs` component `breezApiKey`) |
 | Linux | inside the tarball, next to `coincube` |
 
-Each package is checked by `contrib/check_release_key_file.py`: the file is present and holds the key, the key is not the `DUMMY_BREEZ_API_KEY` placeholder, and no other file in the package contains it (`Verify Breez key file is bundled (macOS)`, the Windows `Write Breez API key file` and `Verify Spark bridge is in the MSI` steps, and the Linux packaging step).
+Release and nightly packages both ship it. Each package is checked by `contrib/check_release_key_file.py`: the file is present and holds the key, the key is not the `DUMMY_BREEZ_API_KEY` placeholder, and no other file in the package contains it (`Verify Breez key file is bundled (macOS)`, the Windows `Write Breez API key file` and `Verify Spark bridge is in the MSI` steps, and the Linux `Package Linux archive` step, in both `releases.yml` and `nightly.yml`).
 
 Two consequences worth knowing before editing a workflow or a `.wxs`:
 
@@ -74,7 +74,7 @@ The gui looks the Breez API key up **at run time** (`coincube-gui/src/app/breez_
 
 1. `BREEZ_API_KEY` in the gui's process environment.
 2. A file named `breez-api-key` beside the gui executable, or, when the executable is a macOS bundle's `Contents/MacOS/Coincube`, in `Contents/Resources/breez-api-key`. Its whole content is the key; surrounding whitespace is ignored.
-3. `BREEZ_API_KEY` at **compile time** (`option_env!`, fed from the build environment or `.env`). This is transitional: it keeps the nightly Linux and macOS packages working until they ship the file. Release packages (Linux, macOS and Windows) and the nightly Windows MSI are built without a key and ship the file. Debug and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, so `cargo test` and the documented test commands work without a key.
+3. `BREEZ_API_KEY` at **compile time** (`option_env!`, fed from the build environment or `.env`). This is transitional: every release and nightly package (Linux, macOS and Windows) is built without a key and ships the file, but a binary someone builds with the key in its build environment still works. Debug and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, so `cargo test` and the documented test commands work without a key.
 
 An empty value counts as unset at every step. A release build that finds no key reports Spark as not configured (`SparkClientError::Config`) and never starts the bridge.
 
