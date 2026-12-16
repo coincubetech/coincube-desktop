@@ -9,8 +9,8 @@
 //!    `Contents/Resources` when the executable sits in a macOS bundle's
 //!    `Contents/MacOS` (see [`api_key_file_candidates`]).
 //! 3. `BREEZ_API_KEY` at compile time (`option_env!`, which `build.rs`
-//!    also feeds from `.env`). This is transitional: it keeps the macOS,
-//!    Windows and nightly packages working until they ship the file. Debug
+//!    also feeds from `.env`). This is transitional: it keeps the nightly
+//!    Linux and macOS packages working until they ship the file. Debug
 //!    and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, as they
 //!    always have.
 //!

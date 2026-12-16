@@ -147,4 +147,7 @@ environment when you start the app, or put the key in a file named `breez-api-ke
 
 Comparing a rebuild with a release binary needs no key: the release workflow builds its binaries
 without one and ships the key as that separate file. (Releases up to v1.1.2 compiled the key into
-the binaries.)
+the binaries.) Only the Linux build is being made reproducible so far; see
+[`RELEASE.md`](./RELEASE.md) and the manual Linux reproducibility check
+(`.github/workflows/reproducibility.yml`). The macOS and Windows binaries carry their code
+signatures, which a rebuild cannot reproduce.

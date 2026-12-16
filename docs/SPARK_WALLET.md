@@ -55,7 +55,7 @@ The [Breez API key](#breez-api-key) file ships the same way, and is just as easy
 
 | Platform | Location |
 |---|---|
-| macOS | `COINCUBE.app/Contents/Resources/breez-api-key`, placed before `rcodesign sign` so the signature seals it. Not `Contents/MacOS/`: codesign treats every file there as code, and a data file breaks the signature |
+| macOS | `COINCUBE.app/Contents/Resources/breez-api-key`, placed before `rcodesign sign` so the signature seals it. Not `Contents/MacOS/`: that is a nested-code location, where a data file gets its signature in extended attributes that copying and archiving can drop (Apple TN2206) |
 | Windows | the MSI's `bin` directory, next to `coincube.exe` (`main.wxs` component `breezApiKey`) |
 | Linux | inside the tarball, next to `coincube` |
 
