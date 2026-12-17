@@ -25,8 +25,10 @@
 #   OpenSSL also records its compiler flags (these prefix maps included) and
 #   its absolute build directory as strings. Building at one fixed path is the
 #   lasting fix; reproducibility.yml shows what still differs.
-# - RUSTFLAGS, CFLAGS and CXXFLAGS from the caller are ignored (with a
-#   warning), so a local flag such as -C target-cpu=native cannot slip in.
+# - Ambient compiler and linker flag variables (RUSTFLAGS, CFLAGS, CXXFLAGS,
+#   CPPFLAGS, LDFLAGS, LDLIBS, and per-target variants) from the caller are
+#   ignored (with a warning), so a local flag such as -C target-cpu=native
+#   cannot slip in.
 # - A repository-root .env is refused: coincube-gui/build.rs bakes every key in
 #   it into the binary.
 #
@@ -67,7 +69,7 @@ cc_flag_vars=($(compgen -e | grep -E '^((TARGET|HOST)_)?C(XX)?FLAGS(_.+)?$' || t
 for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CPPFLAGS LDFLAGS LDLIBS \
   ${cc_flag_vars[@]+"${cc_flag_vars[@]}"}; do
   if [ -n "${!var:-}" ]; then
-    echo "warning: ignoring $var from the environment: the release recipe sets its own" >&2
+    echo "warning: ignoring $var from the environment: the release recipe controls compiler and linker flags" >&2
   fi
   unset "$var"
 done
