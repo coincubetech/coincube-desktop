@@ -3832,6 +3832,22 @@ mod tests {
     }
 
     #[test]
+    fn fallback_kit_limits_match_plan_kit_limit() {
+        // Billing's offline fallback and the kit step's refusal wording
+        // state the same per-network kit limit for every tier.
+        for (plan, account) in [
+            (PlanTier::Free, AccountTier::Free),
+            (PlanTier::Pro, AccountTier::Pro),
+            (PlanTier::Estate, AccountTier::Estate),
+        ] {
+            assert_eq!(
+                fallback_entitlements(&plan).recovery_kit_limit,
+                crate::home::kit_step::plan_kit_limit(account),
+            );
+        }
+    }
+
+    #[test]
     fn recovery_kit_copy_reads_the_kit_limit() {
         assert_eq!(
             recovery_kit_copy(KIT_BULLET, 0),
