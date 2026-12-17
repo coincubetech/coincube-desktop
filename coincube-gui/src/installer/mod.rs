@@ -1143,9 +1143,8 @@ impl Installer {
                 .is_some_and(|cube| cube.network == chain && cube.vault_wallet_id.is_none());
         Self::set_claim_context(&mut context, &user_flow);
         if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor) {
-            // The phrase carries no Cube UUID. Bind the seed and the eventual
-            // Cube settings to the same new identity before either is written.
-            context.cube_id = Some(uuid::Uuid::new_v4().to_string());
+            // Do not mint a Cube UUID before the phrase passes the
+            // duplicate-seed check in `RecoverMnemonic::apply`.
             context.restore_source = Some(RestoreSource::PhraseAndDescriptor);
         }
         // Inherit the open Cube's PIN when the installer was launched from
@@ -2378,6 +2377,11 @@ async fn install_local_wallet_with_seed_mode(
     seed_mode: SeedWriteMode,
 ) -> Result<WalletSettings, Error> {
     require_installable_chain(&ctx)?;
+    // Before touching disk or network, ensure a recovered phrase does not
+    // collide with another Cube or seed file already on this datadir.
+    if let Some(recovered) = &ctx.recovered_signer {
+        verify_recovered_seed_write_allowed(&ctx, recovered)?;
+    }
     #[cfg(feature = "mcp-proposals")]
     {
         let mut reservation = ctx
@@ -2539,27 +2543,7 @@ async fn install_local_wallet_with_seed_mode(
     }
 
     if let Some(signer) = &ctx.recovered_signer {
-        let timestamp = wallet_id
-            .timestamp
-            .expect("Every new wallet have now a timestamp");
-        // Recovery Kit restore: encrypt with the PIN the user chose in
-        // `RestorePinSetupStep` so the on-disk layout matches what a
-        // fresh-install Cube produces. The `RestoreVaultFromRecoveryKit` /
-        // legacy AddWallet flows have no `restore_pin` but do run inside an
-        // already-open Cube, so they fall through to the session PIN — which is
-        // the same PIN that Cube's other seed files already use.
-        let password = seed_password(&ctx)?;
-        signer
-            .store_encrypted_for_chain(
-                &ctx.coincube_directory,
-                cfg.bitcoin_config.chain,
-                &wallet_id.descriptor_checksum,
-                timestamp,
-                password.as_str(),
-                ctx.seed_cube_id(),
-                seed_device_secret(&ctx)?.as_ref(),
-            )
-            .map_err(|e| Error::Unexpected(format!("Failed to store encrypted mnemonic: {}", e)))?;
+        persist_recovered_signer(&ctx, signer, &wallet_id, cfg.bitcoin_config.chain)?;
         info!("Recovered signer mnemonic stored (PIN-encrypted)");
     }
 
@@ -2610,6 +2594,230 @@ pub(crate) fn claim_seed_error(error: Error) -> Error {
         }
         other => other,
     }
+}
+
+fn allow_seed_file_overwrite(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+fn verify_same_cube_seed_file(
+    path: &std::path::Path,
+    recovered: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+    existing_cube_name: Option<&str>,
+) -> Result<(), Error> {
+    let refusal = || {
+        Error::Unexpected(match existing_cube_name {
+            Some(name) => phrase_descriptor::existing_cube_refusal_error(name),
+            None => phrase_descriptor::existing_seed_unnamed_error(),
+        })
+    };
+    if cube_id.is_empty() {
+        return Err(refusal());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|_| Error::Unexpected(phrase_descriptor::existing_seed_unreadable_error()))?;
+    let version = coincube_core::seed_crypt::format_version(&bytes);
+    if !matches!(version, Some(2) | Some(3)) {
+        return Err(refusal());
+    }
+    let plaintext =
+        coincube_core::seed_crypt::decrypt_with(&bytes, password, cube_id, device_secret)
+            .map_err(|_| refusal())?;
+    // Without a `settings.json` record proving this Cube owns `cube_id`, refuse
+    // an unbound legacy v2 file (`cube_id == ""`) whose fallback AAD also opens
+    // under any `cube_id`.
+    if existing_cube_name.is_none()
+        && version == Some(2)
+        && coincube_core::seed_crypt::decrypt_with(&bytes, password, "", None).is_ok()
+    {
+        return Err(refusal());
+    }
+    let expected = zeroize::Zeroizing::new(recovered.mnemonic().join(" "));
+    if plaintext.as_slice() != expected.as_bytes() {
+        return Err(refusal());
+    }
+    Ok(())
+}
+
+/// Inspect existing Cubes and mnemonic files for `recovered.fingerprint()` on
+/// `ctx.bitcoin_config.chain`. Stops before any write when another Cube or
+/// another Cube's seed file already holds that fingerprint; returns any
+/// verified files owned by this same `ctx.seed_cube_id()` so a retry may
+/// replace that Cube's own file.
+fn verify_recovered_seed_write_allowed(
+    ctx: &Context,
+    recovered: &Signer,
+) -> Result<Vec<std::path::PathBuf>, Error> {
+    let found = phrase_descriptor::inspect_existing_seed(
+        &ctx.coincube_directory,
+        ctx.bitcoin_config.chain,
+        recovered.fingerprint(),
+    )
+    .map_err(|_| Error::Unexpected(phrase_descriptor::existing_seed_unreadable_error()))?;
+    let Some(found) = found else {
+        return Ok(Vec::new());
+    };
+    let cube_id = ctx.seed_cube_id();
+    if let Some(cube) = &found.cube {
+        if cube_id.is_empty() || cube.id != cube_id {
+            return Err(Error::Unexpected(
+                phrase_descriptor::existing_cube_refusal_error(&cube.name),
+            ));
+        }
+    }
+    if found.mnemonic_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let password = seed_password(ctx)?;
+    let device_secret = seed_device_secret(ctx)?;
+    let existing_cube_name = found.cube.as_ref().map(|cube| cube.name.as_str());
+    for path in &found.mnemonic_files {
+        verify_same_cube_seed_file(
+            path,
+            recovered,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+            existing_cube_name,
+        )?;
+    }
+    Ok(found.mnemonic_files)
+}
+
+fn replace_seed_file_atomically(
+    target_path: &std::path::Path,
+    signer: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+) -> Result<(), Error> {
+    use std::io::Write;
+
+    let folder = target_path
+        .parent()
+        .ok_or_else(|| Error::Unexpected("Seed file path has no parent directory".to_string()))?;
+    let plaintext = zeroize::Zeroizing::new(signer.mnemonic().join(" "));
+    let sealed =
+        coincube_core::seed_crypt::encrypt(plaintext.as_bytes(), password, cube_id, device_secret)
+            .map_err(|e| Error::Unexpected(format!("Failed to encrypt mnemonic: {}", e)))?;
+
+    let tmp_path = folder.join(format!(".tmp-mnemonic-{}", uuid::Uuid::new_v4()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o400);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Unexpected(format!(
+            "Failed to stage replacement mnemonic: {}",
+            e
+        )));
+    }
+    allow_seed_file_overwrite(target_path);
+    if let Err(e) = std::fs::rename(&tmp_path, target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Unexpected(format!(
+            "Failed to replace encrypted mnemonic: {}",
+            e
+        )));
+    }
+    coincube_core::signer::restrict_permissions(target_path).map_err(|e| {
+        Error::Unexpected(format!("Failed to restrict mnemonic permissions: {}", e))
+    })?;
+    Ok(())
+}
+
+fn persist_recovered_signer(
+    ctx: &Context,
+    signer: &Signer,
+    wallet_id: &WalletId,
+    chain: crate::chain::ChainId,
+) -> Result<(), Error> {
+    let existing_same_cube_files = verify_recovered_seed_write_allowed(ctx, signer)?;
+    let timestamp = wallet_id
+        .timestamp
+        .expect("Every new wallet have now a timestamp");
+    // Recovery Kit / Phrase+Descriptor restore: encrypt with the PIN the user
+    // chose in `RestorePinSetupStep` so the on-disk layout matches what a
+    // fresh-install Cube produces. The `RestoreVaultFromRecoveryKit` / legacy
+    // AddWallet flows have no `restore_pin` but do run inside an already-open
+    // Cube, so they fall through to the session PIN — which is the same PIN
+    // that Cube's other seed files already use.
+    let password = seed_password(ctx)?;
+    let device_secret = seed_device_secret(ctx)?;
+    let cube_id = ctx.seed_cube_id();
+
+    let mnemonics_folder = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
+        ctx.coincube_directory.path(),
+        chain,
+    );
+    let target_filename = coincube_core::signer::MnemonicFileName {
+        fingerprint: signer.fingerprint(),
+        descriptor_info: Some((wallet_id.descriptor_checksum.clone(), timestamp)),
+    };
+    let target_path = mnemonics_folder.join(target_filename.to_string());
+
+    if existing_same_cube_files.iter().any(|p| p == &target_path) {
+        replace_seed_file_atomically(
+            &target_path,
+            signer,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+        )?;
+    } else {
+        signer
+            .store_encrypted_for_chain(
+                &ctx.coincube_directory,
+                chain,
+                &wallet_id.descriptor_checksum,
+                timestamp,
+                password.as_str(),
+                cube_id,
+                device_secret.as_ref(),
+            )
+            .map_err(|e| Error::Unexpected(format!("Failed to store encrypted mnemonic: {}", e)))?;
+    }
+
+    // On a restore retry of the same Cube id, remove any superseded seed files
+    // belonging to that same Cube id so only its newly written file remains.
+    if ctx.restore_source.is_some() {
+        for old_path in existing_same_cube_files {
+            if old_path != target_path {
+                allow_seed_file_overwrite(&old_path);
+                std::fs::remove_file(&old_path).map_err(|e| {
+                    Error::Unexpected(format!("Failed to replace prior mnemonic file: {}", e))
+                })?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// A failed wallet install preserves the Cube's seed-only file. Retry only

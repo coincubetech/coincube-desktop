@@ -8,7 +8,15 @@ use coincube_ui::widget::Element;
 
 use crate::{
     hw::HardwareWallets,
-    installer::{context::Context, message::Message, step::Step, view},
+    installer::{
+        context::Context,
+        message::Message,
+        phrase_descriptor::{
+            existing_seed_unnamed_error, existing_seed_unreadable_error, inspect_existing_seed,
+        },
+        step::{recovery_kit_file_restore::ExistingCube, Step},
+        view,
+    },
     signer::Signer,
 };
 
@@ -58,6 +66,7 @@ pub struct RecoverMnemonic {
     current: usize,
     suggestions: Vec<String>,
     error: Option<String>,
+    existing_cube: Option<ExistingCube>,
     skip: bool,
     recover: bool,
     required: bool,
@@ -71,6 +80,7 @@ impl Default for RecoverMnemonic {
             current: 0,
             suggestions: Vec::new(),
             error: None,
+            existing_cube: None,
             skip: false,
             recover: false,
             required: false,
@@ -105,6 +115,7 @@ impl Step for RecoverMnemonic {
             Message::MnemonicWord(index, value) => {
                 if self.required {
                     self.error = None;
+                    self.existing_cube = None;
                 }
                 if let Some((word, valid)) = self.words.get_mut(index) {
                     if value.len() >= 3 {
@@ -135,6 +146,10 @@ impl Step for RecoverMnemonic {
     }
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
+        if self.required {
+            self.error = None;
+            self.existing_cube = None;
+        }
         if self.required && self.words.iter().any(|(_, valid)| !valid) {
             self.error = Some(coincube_ui::locale::copy("Enter all 12 words.").to_owned());
             return false;
@@ -162,6 +177,36 @@ impl Step for RecoverMnemonic {
         let signer = Signer::new(seed);
         let fingerprint = signer.fingerprint();
 
+        if self.required {
+            match inspect_existing_seed(
+                &ctx.coincube_directory,
+                ctx.bitcoin_config.chain,
+                fingerprint,
+            ) {
+                Ok(None) => {
+                    if ctx.cube_id.is_none() {
+                        ctx.cube_id = Some(uuid::Uuid::new_v4().to_string());
+                    }
+                }
+                Ok(Some(found)) => {
+                    ctx.recovered_signer = None;
+                    ctx.cube_id = None;
+                    if let Some(cube) = found.cube {
+                        self.existing_cube = Some(cube);
+                    } else {
+                        self.error = Some(existing_seed_unnamed_error());
+                    }
+                    return false;
+                }
+                Err(_) => {
+                    ctx.recovered_signer = None;
+                    ctx.cube_id = None;
+                    self.error = Some(existing_seed_unreadable_error());
+                    return false;
+                }
+            }
+        }
+
         if let Some(descriptor) = &ctx.descriptor {
             let info = descriptor.policy();
             let mut descriptor_keys = HashSet::new();
@@ -188,6 +233,7 @@ impl Step for RecoverMnemonic {
         if self.required {
             ctx.recovered_signer = None;
             ctx.restore_pin = None;
+            ctx.cube_id = None;
         }
     }
 
@@ -203,6 +249,7 @@ impl Step for RecoverMnemonic {
                 self.current,
                 &self.suggestions,
                 self.error.as_ref(),
+                self.existing_cube.as_ref(),
             );
         }
         view::recover_mnemonic(

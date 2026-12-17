@@ -2512,7 +2512,16 @@ pub fn recover_mnemonic<'a>(
     recover: bool,
     error: Option<&'a String>,
 ) -> Element<'a, Message> {
-    recovery_phrase(progress, words, current, suggestions, recover, error, false)
+    recovery_phrase(
+        progress,
+        words,
+        current,
+        suggestions,
+        recover,
+        error,
+        None,
+        false,
+    )
 }
 
 pub fn required_recovery_phrase<'a>(
@@ -2521,10 +2530,21 @@ pub fn required_recovery_phrase<'a>(
     current: usize,
     suggestions: &'a [String],
     error: Option<&'a String>,
+    existing_cube: Option<&'a crate::installer::step::recovery_kit_file_restore::ExistingCube>,
 ) -> Element<'a, Message> {
-    recovery_phrase(progress, words, current, suggestions, true, error, true)
+    recovery_phrase(
+        progress,
+        words,
+        current,
+        suggestions,
+        true,
+        error,
+        existing_cube,
+        true,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recovery_phrase<'a>(
     progress: (usize, usize),
     words: &'a [(String, bool); 12],
@@ -2532,6 +2552,7 @@ fn recovery_phrase<'a>(
     suggestions: &'a [String],
     recover: bool,
     error: Option<&'a String>,
+    existing_cube: Option<&'a crate::installer::step::recovery_kit_file_restore::ExistingCube>,
     required: bool,
 ) -> Element<'a, Message> {
     let footer_actions: Element<'a, Message> = if !recover {
@@ -2547,6 +2568,16 @@ fn recovery_phrase<'a>(
                 button::secondary(None, localized_copy("Import mnemonic"))
                     .on_press(Message::ImportMnemonic(true))
                     .width(Length::Shrink),
+            )
+            .into()
+    } else if let Some(cube) = existing_cube {
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(
+                button::primary(None, localized_copy("Open it"))
+                    .on_press(Message::OpenExistingCube(cube.id.clone()))
+                    .width(FOOTER_BUTTON_WIDTH),
             )
             .into()
     } else {
@@ -2632,6 +2663,13 @@ fn recovery_phrase<'a>(
                             },
                         ))
                         .push(Space::new().height(Length::Fixed(50.0)))
+                        .push(existing_cube.map(|cube| {
+                            card::outlined(p1_bold(localized_format!(
+                                "\"{}\" is already on this device.",
+                                "\"{}\" ya está en este dispositivo.",
+                                cube.name
+                            )))
+                        }))
                         .push(error.map(|e| {
                             card::invalid(
                                 text(coincube_ui::locale::notice(e.clone()))

@@ -13,7 +13,7 @@
 //!   key is "Not on this device". Nothing in it claims a signature the device
 //!   cannot make.
 
-use std::str::FromStr;
+use std::{collections::HashSet, path::PathBuf, str::FromStr};
 
 use coincube_ui::localized_format;
 
@@ -27,9 +27,17 @@ use coincube_core::{
         },
         descriptor::DescriptorPublicKey,
     },
+    signer::{MasterSigner, MnemonicFileName, MASTER_SEED_LABEL},
 };
 
-use crate::{backup::Backup, chain::ChainId, chain::ChainIdExt, signer::Signer};
+use crate::{
+    app::settings,
+    backup::Backup,
+    chain::{ChainId, ChainIdExt},
+    dir::CoincubeDirectory,
+    installer::step::recovery_kit_file_restore::ExistingCube,
+    signer::Signer,
+};
 
 /// Why a descriptor was refused. Every refusal happens before anything is
 /// written, so each message ends by saying nothing has been installed.
@@ -440,4 +448,143 @@ impl VaultKeyReview {
             ),
         )
     }
+}
+
+/// Tolerance between a master-seed file's timestamp and its Cube's
+/// `created_at`, mirroring `services::unlock` and `app::settings`.
+const MASTER_SEED_CREATION_WINDOW_SECS: i64 = 2;
+
+/// An existing Cube and/or mnemonic file on this datadir for a phrase's master
+/// fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExistingSeedMatch {
+    /// The Cube in `settings.json` that owns this fingerprint or mnemonic file,
+    /// when it is recorded there.
+    pub(crate) cube: Option<ExistingCube>,
+    /// All mnemonic files in `mnemonics/` on this chain whose filename carries
+    /// the phrase's fingerprint (excluding any Cube's recorded duress slot).
+    pub(crate) mnemonic_files: Vec<PathBuf>,
+}
+
+/// Why [`inspect_existing_seed`] could not confirm whether this fingerprint is
+/// already on this datadir. Callers fail closed rather than write over an
+/// unreadable state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingSeedCheckError {
+    Unreadable,
+}
+
+/// Inspect `settings.json` and `mnemonics/` on `chain` for an existing Cube or
+/// mnemonic file matching `fingerprint`.
+///
+/// Writing a second mnemonic file for the same fingerprint under a different
+/// Cube id breaks unlock: `services::unlock::master_seed_path` and
+/// `open_seed_by_fingerprint` return the first matching entry and authenticate
+/// its AEAD AAD against only the current Cube id.
+pub(crate) fn inspect_existing_seed(
+    datadir_root: &CoincubeDirectory,
+    chain: ChainId,
+    fingerprint: Fingerprint,
+) -> Result<Option<ExistingSeedMatch>, ExistingSeedCheckError> {
+    let network_dir = datadir_root.network_directory(chain);
+    let settings_path = network_dir.path().join(settings::SETTINGS_FILE_NAME);
+    let cubes = if settings_path.exists() {
+        settings::Settings::from_file(&network_dir)
+            .map_err(|_| ExistingSeedCheckError::Unreadable)?
+            .cubes
+    } else {
+        Vec::new()
+    };
+
+    let duress_slots: HashSet<&str> = cubes
+        .iter()
+        .filter_map(|cube| cube.duress_slot_file.as_deref())
+        .collect();
+
+    let mnemonics_folder = MasterSigner::mnemonics_folder_for_chain(datadir_root.path(), chain);
+    let mut matched_files: Vec<(PathBuf, MnemonicFileName)> = Vec::new();
+    match std::fs::read_dir(&mnemonics_folder) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|_| ExistingSeedCheckError::Unreadable)?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if duress_slots.contains(name.as_str()) {
+                    continue;
+                }
+                let Ok(parsed) = MnemonicFileName::from_str(&name) else {
+                    continue;
+                };
+                if parsed.fingerprint == fingerprint {
+                    matched_files.push((entry.path(), parsed));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ExistingSeedCheckError::Unreadable),
+    }
+    matched_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let matched_cube = cubes
+        .iter()
+        .find(|cube| cube.master_signer_fingerprint == Some(fingerprint))
+        .or_else(|| {
+            cubes.iter().find(|cube| {
+                let Some(wallet_id) = cube.vault_wallet_id.as_ref() else {
+                    return false;
+                };
+                matched_files.iter().any(|(_, parsed)| {
+                    parsed.descriptor_info.as_ref().is_some_and(|(sum, ts)| {
+                        *sum == wallet_id.descriptor_checksum && wallet_id.timestamp == Some(*ts)
+                    })
+                })
+            })
+        })
+        .or_else(|| {
+            cubes.iter().find(|cube| {
+                cube.master_signer_fingerprint.is_none()
+                    && matched_files.iter().any(|(_, parsed)| {
+                        parsed.descriptor_info.as_ref().is_some_and(|(sum, ts)| {
+                            sum.starts_with(MASTER_SEED_LABEL)
+                                && (*ts - cube.created_at).abs() <= MASTER_SEED_CREATION_WINDOW_SECS
+                        })
+                    })
+            })
+        })
+        .map(|cube| ExistingCube {
+            id: cube.id.clone(),
+            name: cube.name.clone(),
+        });
+
+    if matched_cube.is_none() && matched_files.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(ExistingSeedMatch {
+        cube: matched_cube,
+        mnemonic_files: matched_files.into_iter().map(|(path, _)| path).collect(),
+    }))
+}
+
+pub(crate) fn existing_seed_unreadable_error() -> String {
+    localized_format!(
+        "Couldn't check the Cubes on this device. Nothing has been installed.",
+        "No se pudieron comprobar los Cubes de este dispositivo. No se ha instalado nada."
+    )
+}
+
+pub(crate) fn existing_seed_unnamed_error() -> String {
+    localized_format!(
+        "A seed for this recovery phrase is already on this device. Nothing has been installed.",
+        "Ya existe una semilla para esta frase de recuperación en este dispositivo. No se ha instalado nada."
+    )
+}
+
+pub(crate) fn existing_cube_refusal_error(name: &str) -> String {
+    localized_format!(
+        "\"{}\" is already on this device. Open that Cube instead. Nothing has been installed.",
+        "\"{}\" ya está en este dispositivo. Abre ese Cube en su lugar. No se ha instalado nada.",
+        name
+    )
 }

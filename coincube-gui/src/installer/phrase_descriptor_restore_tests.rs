@@ -900,6 +900,11 @@ fn phrase_descriptor_names_the_cube_and_preserves_its_seed_identity() {
     let dir = tempfile::tempdir().unwrap();
     let root = CoincubeDirectory::new(dir.path().to_path_buf());
     let mut installer = installer(&root);
+    assert!(
+        installer.context.cube_id.is_none(),
+        "no Cube id is minted before the phrase passes the duplicate check"
+    );
+    enter_phrase(&mut installer);
     installer.context.descriptor = Some(DESCRIPTOR.parse().unwrap());
     let cube_id = installer.context.cube_id.clone().unwrap();
     let mut name = WalletAlias::restore_cube();
@@ -1085,4 +1090,424 @@ async fn phrase_descriptor_spanish_step_titles_are_translated() {
         )),
         "Elegir archivo de descriptor"
     );
+}
+
+// -------------------------------------------------- duplicate seed guard
+
+fn mnemonic_entries(root: &CoincubeDirectory, chain: ChainId) -> Vec<std::path::PathBuf> {
+    let folder = MasterSigner::mnemonics_folder_for_chain(root.path(), chain);
+    let mut paths: Vec<_> = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries.flatten().map(|e| e.path()).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("read_dir failed: {}", e),
+    };
+    paths.sort();
+    paths
+}
+
+fn unlock_cube_with_pin(
+    root: &CoincubeDirectory,
+    cube: &crate::app::settings::CubeSettings,
+    pin: &str,
+) -> crate::services::unlock::PinOutcome {
+    let loc = crate::services::unlock::CubeLocation::new(root.path(), cube);
+    crate::services::unlock::unlock_blocking(&loc, pin).expect("unlock_blocking")
+}
+
+/// Blocker regression: starting from an existing Cube whose seed is stored in
+/// `mnemonic-{fingerprint}.txt`, restoring the same phrase must stop, name
+/// that Cube, mint no new Cube id, write no second ciphertext, and leave the
+/// existing Cube's PIN opening it through both `unlock_blocking` and
+/// `open_seed_by_fingerprint`.
+#[tokio::test]
+async fn existing_seed_only_cube_stops_phrase_restore_and_keeps_existing_pin_working() {
+    let _guard = crate::app::session::test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let existing_pin = "1357";
+    let existing_name = "Existing Seed Cube";
+
+    // Seed an existing Cube with `mnemonic-{fingerprint}.txt` sealed under its
+    // own Cube id and PIN.
+    let existing_signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = existing_signer.fingerprint();
+    let existing_cube = crate::app::settings::CubeSettings::new(existing_name.to_owned(), chain)
+        .with_master_signer(fp);
+    let existing_id = existing_cube.id.clone();
+
+    let network_dir = root.network_directory(chain);
+    network_dir.init().unwrap();
+    existing_signer
+        .store_encrypted_seed_only_for_chain(&root, chain, existing_pin, &existing_id, None)
+        .unwrap();
+    let existing_seed_path = MasterSigner::mnemonics_folder_for_chain(root.path(), chain)
+        .join(format!("mnemonic-{fp}.txt"));
+    assert!(existing_seed_path.is_file());
+    let original_bytes = std::fs::read(&existing_seed_path).unwrap();
+
+    let cube_to_save = existing_cube.clone();
+    crate::app::settings::update_settings_file(&network_dir, move |mut settings| {
+        settings.cubes.push(cube_to_save);
+        Some(settings)
+    })
+    .await
+    .unwrap();
+
+    // Baseline: the existing Cube opens cleanly before restore is attempted.
+    assert!(matches!(
+        unlock_cube_with_pin(&root, &existing_cube, existing_pin),
+        crate::services::unlock::PinOutcome::Unlock(_)
+    ));
+    assert!(crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        existing_pin,
+        &existing_id,
+    )
+    .is_ok());
+
+    // Step 0: entering the same phrase stops immediately, names the Cube,
+    // mints no Cube id, writes nothing, and offers "Open it".
+    let mut installer = installer(&root);
+    assert!(installer.context.cube_id.is_none());
+    enter_phrase(&mut installer);
+    assert_eq!(installer.current, 0, "must stop on the Phrase step");
+    assert!(
+        installer.context.cube_id.is_none(),
+        "must not mint a new Cube id for an existing phrase"
+    );
+    assert!(installer.context.recovered_signer.is_none());
+
+    let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == &format!("\"{existing_name}\" is already on this device.")),
+        "{:?}",
+        labels
+    );
+    assert!(labels.iter().any(|l| l == "Open it"), "{:?}", labels);
+    assert!(!labels.iter().any(|l| l == "Next"), "{:?}", labels);
+
+    // Spanish view translates both the refusal and the action.
+    let es_view =
+        coincube_ui::locale::render_in(coincube_ui::locale::Language::Spanish, || installer.view());
+    let es_labels = crate::home::restore_frame::rendered_labels(es_view).await;
+    assert!(
+        es_labels
+            .iter()
+            .any(|l| l == &format!("\"{existing_name}\" ya está en este dispositivo.")),
+        "{:?}",
+        es_labels
+    );
+    assert!(es_labels.iter().any(|l| l == "Abrirlo"), "{:?}", es_labels);
+
+    // "Open it" routes back to the Launcher with the existing Cube's id.
+    drop(installer.update(Message::OpenExistingCube(existing_id.clone())));
+    assert_eq!(
+        installer.take_restore_open_cube().as_deref(),
+        Some(existing_id.as_str())
+    );
+
+    // Write boundary (simulating a late duplicate arriving between Step 0 and
+    // Final): `install_local_wallet` refuses under a different Cube id, names
+    // the existing Cube, and writes no second ciphertext.
+    let esplora = esplora_server().await;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut late_ctx = Context::new_for_chain(chain, root.clone(), None, None);
+    late_ctx.cube_id = Some(uuid::Uuid::new_v4().to_string());
+    late_ctx.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+    late_ctx.recovered_signer = Some(Arc::new(signer_from(&phrase(), Network::Bitcoin)));
+    late_ctx.restore_pin = Some(zeroize::Zeroizing::new(PIN.to_owned()));
+    late_ctx.descriptor = Some(fixture.clone());
+    late_ctx.wallet_alias = "Vault".to_owned();
+    late_ctx.bitcoin_backend = Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+        addr: esplora.base_url(),
+        token: None,
+        fallback_addr: None,
+        fallback_token: None,
+        secondary_fallback_addr: None,
+        secondary_fallback_token: None,
+    }));
+    let wallet_id = WalletId::generate(&fixture);
+    let err = install_local_wallet(
+        late_ctx,
+        wallet_id,
+        Arc::new(Mutex::new(other_signer(99, Network::Bitcoin))),
+    )
+    .await
+    .expect_err("install_local_wallet must refuse a duplicate fingerprint under another Cube id");
+    assert!(
+        err.to_string().contains(existing_name),
+        "error should name the existing Cube: {}",
+        err
+    );
+
+    // Only the original `mnemonic-{fp}.txt` exists, byte-for-byte unchanged,
+    // and the existing Cube's PIN still opens it on every unlock path.
+    assert_eq!(
+        mnemonic_entries(&root, chain),
+        vec![existing_seed_path.clone()]
+    );
+    assert_eq!(std::fs::read(&existing_seed_path).unwrap(), original_bytes);
+    assert!(matches!(
+        unlock_cube_with_pin(&root, &existing_cube, existing_pin),
+        crate::services::unlock::PinOutcome::Unlock(_)
+    ));
+    let opened = crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        existing_pin,
+        &existing_id,
+    )
+    .expect("existing Cube PIN must still open mnemonic-{fp}.txt");
+    assert_eq!(
+        opened.fingerprint(&coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new()),
+        fp
+    );
+}
+
+#[tokio::test]
+async fn second_phrase_descriptor_restore_stops_and_preserves_first_cube_pin() {
+    let _guard = crate::app::session::test_guard();
+    let connect = MockServer::start_async().await;
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+
+    let first = restore(&root, &fixture.to_string(), &connect, &esplora).await;
+    let files_after_first = mnemonic_entries(&root, chain);
+    assert_eq!(files_after_first.len(), 1);
+    let fp = first.cube.master_signer_fingerprint.unwrap();
+
+    // A second run of phrase+descriptor restore stops on Step 0 and names the
+    // first Cube without minting a second id or writing a second file.
+    let mut second = installer(&root);
+    enter_phrase(&mut second);
+    assert_eq!(second.current, 0);
+    assert!(second.context.cube_id.is_none());
+    assert!(second.context.recovered_signer.is_none());
+    let labels = crate::home::restore_frame::rendered_labels(second.view()).await;
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == &format!("\"{CUBE_NAME}\" is already on this device.")),
+        "{:?}",
+        labels
+    );
+
+    // No second ciphertext was written, and the first Cube's PIN still unlocks it.
+    assert_eq!(mnemonic_entries(&root, chain), files_after_first);
+    assert!(matches!(
+        unlock_cube_with_pin(&root, &first.cube, PIN),
+        crate::services::unlock::PinOutcome::Unlock(_)
+    ));
+    assert!(crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        PIN,
+        &first.cube.id,
+    )
+    .is_ok());
+}
+
+#[tokio::test]
+async fn orphan_mnemonic_file_without_settings_stops_restore_and_stays_openable() {
+    let _guard = crate::app::session::test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let orphan_id = uuid::Uuid::new_v4().to_string();
+    let orphan_pin = "8642";
+
+    let existing_signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = existing_signer.fingerprint();
+    existing_signer
+        .store_encrypted_seed_only_for_chain(&root, chain, orphan_pin, &orphan_id, None)
+        .unwrap();
+    let orphan_path = MasterSigner::mnemonics_folder_for_chain(root.path(), chain)
+        .join(format!("mnemonic-{fp}.txt"));
+    let original_bytes = std::fs::read(&orphan_path).unwrap();
+
+    // Step 0 refuses even with no `settings.json` entry.
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 0);
+    assert!(inst.context.cube_id.is_none());
+    assert!(inst.context.recovered_signer.is_none());
+
+    // Write boundary also refuses under a different Cube id without writing.
+    let esplora = esplora_server().await;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut ctx = Context::new_for_chain(chain, root.clone(), None, None);
+    ctx.cube_id = Some(uuid::Uuid::new_v4().to_string());
+    ctx.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+    ctx.recovered_signer = Some(Arc::new(signer_from(&phrase(), Network::Bitcoin)));
+    ctx.restore_pin = Some(zeroize::Zeroizing::new(PIN.to_owned()));
+    ctx.descriptor = Some(fixture.clone());
+    ctx.wallet_alias = "Vault".to_owned();
+    ctx.bitcoin_backend = Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+        addr: esplora.base_url(),
+        token: None,
+        fallback_addr: None,
+        fallback_token: None,
+        secondary_fallback_addr: None,
+        secondary_fallback_token: None,
+    }));
+    let err = install_local_wallet(
+        ctx,
+        WalletId::generate(&fixture),
+        Arc::new(Mutex::new(other_signer(99, Network::Bitcoin))),
+    )
+    .await
+    .expect_err("orphan mnemonic file sealed under another Cube id must stop install");
+    assert!(
+        err.to_string().contains("already on this device"),
+        "{}",
+        err
+    );
+    assert_eq!(mnemonic_entries(&root, chain), vec![orphan_path.clone()]);
+    assert_eq!(std::fs::read(&orphan_path).unwrap(), original_bytes);
+    assert!(crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        orphan_pin,
+        &orphan_id,
+    )
+    .is_ok());
+}
+
+#[tokio::test]
+async fn retry_with_same_cube_id_replaces_its_own_seed_file() {
+    let _guard = crate::app::session::test_guard();
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let cube_id = uuid::Uuid::new_v4().to_string();
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+
+    // Simulate a prior attempt for the SAME Cube id that wrote a seed-only file
+    // before failing.
+    signer
+        .store_encrypted_seed_only_for_chain(&root, chain, PIN, &cube_id, None)
+        .unwrap();
+    assert_eq!(mnemonic_entries(&root, chain).len(), 1);
+
+    let make_ctx = || {
+        let mut ctx = Context::new_for_chain(chain, root.clone(), None, None);
+        ctx.cube_id = Some(cube_id.clone());
+        ctx.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+        ctx.recovered_signer = Some(Arc::new(signer_from(&phrase(), Network::Bitcoin)));
+        ctx.restore_pin = Some(zeroize::Zeroizing::new(PIN.to_owned()));
+        ctx.descriptor = Some(fixture.clone());
+        ctx.wallet_alias = "Vault".to_owned();
+        ctx.bitcoin_backend = Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+            addr: esplora.base_url(),
+            token: None,
+            fallback_addr: None,
+            fallback_token: None,
+            secondary_fallback_addr: None,
+            secondary_fallback_token: None,
+        }));
+        ctx
+    };
+
+    // Retry 1 (different target filename): replaces the seed-only file with the
+    // descriptor-tagged file for the same Cube id, leaving exactly one file.
+    let wallet_id_1 = WalletId {
+        timestamp: Some(1_730_000_001),
+        descriptor_checksum: fixture.to_string().split('#').nth(1).unwrap().to_string(),
+    };
+    install_local_wallet(
+        make_ctx(),
+        wallet_id_1.clone(),
+        Arc::new(Mutex::new(other_signer(99, Network::Bitcoin))),
+    )
+    .await
+    .expect("retry of the same Cube id must replace its prior file");
+
+    let after_first_retry = mnemonic_entries(&root, chain);
+    assert_eq!(after_first_retry.len(), 1);
+    assert!(after_first_retry[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("1730000001"));
+
+    // Retry 2 (exact same target filename): atomically replaces in place.
+    let before_bytes = std::fs::read(&after_first_retry[0]).unwrap();
+    install_local_wallet(
+        make_ctx(),
+        wallet_id_1,
+        Arc::new(Mutex::new(other_signer(99, Network::Bitcoin))),
+    )
+    .await
+    .expect("in-place retry of the same Cube id and filename must succeed");
+
+    let after_second_retry = mnemonic_entries(&root, chain);
+    assert_eq!(after_second_retry, after_first_retry);
+    assert_ne!(
+        std::fs::read(&after_second_retry[0]).unwrap(),
+        before_bytes,
+        "replacement writes a fresh ciphertext (new salt/nonce)"
+    );
+    assert!(crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        PIN,
+        &cube_id,
+    )
+    .is_ok());
+}
+
+#[test]
+fn unreadable_settings_and_other_chains_behave_safely() {
+    // Corrupt settings.json fails closed without minting a Cube id.
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let network_dir = root.network_directory(ChainId::Bitcoin);
+    network_dir.init().unwrap();
+    std::fs::write(
+        network_dir
+            .path()
+            .join(crate::app::settings::SETTINGS_FILE_NAME),
+        b"{not-valid-json",
+    )
+    .unwrap();
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 0);
+    assert!(inst.context.cube_id.is_none());
+    assert!(inst.context.recovered_signer.is_none());
+
+    // Same phrase on another chain (Testnet4) does NOT block Bitcoin restore.
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = CoincubeDirectory::new(dir2.path().to_path_buf());
+    let t4_signer = signer_from(&phrase(), Network::Testnet4);
+    t4_signer
+        .store_encrypted_seed_only_for_chain(
+            &root2,
+            ChainId::Testnet4,
+            "1234",
+            &uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .unwrap();
+    let mut inst2 = installer_on(&root2, ChainId::Bitcoin, None);
+    enter_phrase(&mut inst2);
+    assert_eq!(inst2.current, 1);
+    assert!(inst2.context.cube_id.is_some());
+    assert!(inst2.context.recovered_signer.is_some());
 }
