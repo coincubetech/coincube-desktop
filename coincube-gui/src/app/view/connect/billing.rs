@@ -116,26 +116,27 @@ fn price_for(state: &ConnectAccountPanel, tier: &PlanTier, cycle: BillingCycle) 
     })
 }
 
-/// Hosted Recovery Kits per network for `tier`: Free 0, Pro 3, Estate 10
-/// (Robert, Dec 1, 2026). Connect still decides whether a kit can upload.
-fn fallback_recovery_kit_limit(tier: &PlanTier) -> u32 {
+fn account_tier(tier: &PlanTier) -> AccountTier {
     match tier {
-        PlanTier::Free => 0,
-        PlanTier::Pro => 3,
-        PlanTier::Estate => 10,
+        PlanTier::Free => AccountTier::Free,
+        PlanTier::Pro => AccountTier::Pro,
+        PlanTier::Estate => AccountTier::Estate,
     }
+}
+
+/// Hosted Recovery Kits per network for `tier`: Free 0, Pro 3, Estate 10
+/// (Robert, Dec 1, 2026), matching [`crate::home::kit_step::plan_kit_limit`].
+/// Connect still decides whether a kit can upload.
+fn fallback_recovery_kit_limit(tier: &PlanTier) -> u32 {
+    crate::home::kit_step::plan_kit_limit(account_tier(tier))
 }
 
 /// Offline fallback for a tier's entitlements (I4: the server value wins).
 fn fallback_entitlements(tier: &PlanTier) -> PlanEntitlements {
-    let account_tier = match tier {
-        PlanTier::Free => AccountTier::Free,
-        PlanTier::Pro => AccountTier::Pro,
-        PlanTier::Estate => AccountTier::Estate,
-    };
+    let account_tier = account_tier(tier);
     PlanEntitlements {
         cube_limit: account_tier.cube_limit() as u32,
-        recovery_kit_limit: fallback_recovery_kit_limit(tier),
+        recovery_kit_limit: Some(fallback_recovery_kit_limit(tier)),
         recovery_alerts: true,
         inheritance_escrow: *tier == PlanTier::Estate,
         collaborative_invitations: *tier == PlanTier::Estate,
@@ -158,23 +159,24 @@ fn entitlements_for(state: &ConnectAccountPanel, tier: &PlanTier) -> PlanEntitle
                 .map(|plan| plan.entitlements.cube_limit)
                 .unwrap_or_else(|| fallback_entitlements(tier).cube_limit);
         }
-        // Likewise an omitted recoveryKitLimit: never show a paid plan's
-        // kits as "not included" because the catalog left the field out.
-        if ent.recovery_kit_limit == 0 {
+        // An omitted recoveryKitLimit parses as None: fall back to
+        // /connect/plan's value, else the offline default. An explicit
+        // Some(0) from Connect is preserved as "not included".
+        if ent.recovery_kit_limit.is_none() {
             ent.recovery_kit_limit = state
                 .plan
                 .as_ref()
-                .filter(|plan| plan.tier() == tier && plan.entitlements.recovery_kit_limit > 0)
-                .map(|plan| plan.entitlements.recovery_kit_limit)
-                .unwrap_or_else(|| fallback_recovery_kit_limit(tier));
+                .filter(|plan| plan.tier() == tier)
+                .and_then(|plan| plan.entitlements.recovery_kit_limit)
+                .or_else(|| Some(fallback_recovery_kit_limit(tier)));
         }
         return ent;
     }
     if let Some(plan) = state.plan.as_ref().filter(|plan| plan.tier() == tier) {
         if plan.entitlements.cube_limit > 0 {
             let mut ent = plan.entitlements.clone();
-            if ent.recovery_kit_limit == 0 {
-                ent.recovery_kit_limit = fallback_recovery_kit_limit(tier);
+            if ent.recovery_kit_limit.is_none() {
+                ent.recovery_kit_limit = Some(fallback_recovery_kit_limit(tier));
             }
             return ent;
         }
@@ -754,15 +756,12 @@ pub(super) enum FeatureValue {
     ComingSoon,
 }
 
-/// The server's "Cube Recovery Kit (up to N)" bullet is hand-written and
-/// can lag the plan's `recoveryKitLimit` entitlement; restate it from the
-/// entitlement, as the "Cubes per network" row is. A plan without hosted
-/// kits (limit 0) shows the row muted, as not included.
-fn recovery_kit_copy(name: &str, recovery_kit_limit: u32) -> Option<(String, FeatureValue)> {
-    if !name.to_ascii_lowercase().starts_with("cube recovery kit") {
-        return None;
-    }
-    Some(if recovery_kit_limit == 0 {
+fn is_recovery_kit_feature(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("cube recovery kit")
+}
+
+fn recovery_kit_row(recovery_kit_limit: u32) -> (String, FeatureValue) {
+    if recovery_kit_limit == 0 {
         (
             "Cube Recovery Kit (not included)".to_string(),
             FeatureValue::Muted("Not included".to_string()),
@@ -772,7 +771,15 @@ fn recovery_kit_copy(name: &str, recovery_kit_limit: u32) -> Option<(String, Fea
             format!("Cube Recovery Kit (up to {recovery_kit_limit} per network)"),
             FeatureValue::Included,
         )
-    })
+    }
+}
+
+/// The server's "Cube Recovery Kit (up to N)" bullet is hand-written and
+/// can lag the plan's `recoveryKitLimit` entitlement; restate it from the
+/// entitlement, as the "Cubes per network" row is. A plan without hosted
+/// kits (limit 0) shows the row muted, as not included.
+fn recovery_kit_copy(name: &str, recovery_kit_limit: u32) -> Option<(String, FeatureValue)> {
+    is_recovery_kit_feature(name).then(|| recovery_kit_row(recovery_kit_limit))
 }
 
 /// "Features on this account" (board 1): "Cubes per network" first, then
@@ -816,6 +823,16 @@ pub(super) fn account_feature_rows(state: &ConnectAccountPanel) -> Vec<(String, 
     )];
     let mut coming_soon = Vec::new();
     append_catalog_feature_rows(state, tier, &ent, &mut rows, &mut coming_soon);
+    // Hosted Recovery Kit allowance is an entitlement (Free 0, Pro 3, Estate 10),
+    // so list it even when the catalog omits its bullet (as Free does) or is
+    // unavailable.
+    if !rows
+        .iter()
+        .chain(coming_soon.iter())
+        .any(|(n, _)| is_recovery_kit_feature(n))
+    {
+        rows.push(recovery_kit_row(ent.recovery_kit_limit.unwrap_or(0)));
+    }
     // Recovery alerts are on every tier (decision 10); inheritance escrow is
     // Estate's. Both are entitlements, so list them even when the catalog's
     // bullets don't.
@@ -2582,13 +2599,13 @@ fn append_catalog_feature_rows(
     rows: &mut Vec<(String, FeatureValue)>,
     coming_soon: &mut Vec<(String, FeatureValue)>,
 ) {
+    let kit_limit = ent.recovery_kit_limit.unwrap_or(0);
     if let Some(info) = plan_info(state, tier) {
         for feature in &info.features {
             let Some((name, value)) = launch_feature_copy(feature) else {
                 continue;
             };
-            let (name, value) =
-                recovery_kit_copy(&name, ent.recovery_kit_limit).unwrap_or((name, value));
+            let (name, value) = recovery_kit_copy(&name, kit_limit).unwrap_or((name, value));
             if rows
                 .iter()
                 .chain(coming_soon.iter())
@@ -3823,11 +3840,17 @@ mod tests {
 
     #[test]
     fn fallback_kit_limits_match_hosted_plan_limits() {
-        assert_eq!(fallback_entitlements(&PlanTier::Free).recovery_kit_limit, 0);
-        assert_eq!(fallback_entitlements(&PlanTier::Pro).recovery_kit_limit, 3);
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Free).recovery_kit_limit,
+            Some(0)
+        );
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Pro).recovery_kit_limit,
+            Some(3)
+        );
         assert_eq!(
             fallback_entitlements(&PlanTier::Estate).recovery_kit_limit,
-            10
+            Some(10)
         );
     }
 
@@ -3842,7 +3865,7 @@ mod tests {
         ] {
             assert_eq!(
                 fallback_entitlements(&plan).recovery_kit_limit,
-                crate::home::kit_step::plan_kit_limit(account),
+                Some(crate::home::kit_step::plan_kit_limit(account)),
             );
         }
     }
@@ -3877,12 +3900,18 @@ mod tests {
     fn kit_row_uses_recovery_kit_limit_not_cube_limit() {
         // cubeLimit is 3 everywhere; the row follows recoveryKitLimit.
         assert_eq!(
-            kit_row(&panel("estate", Some(10), Some(10))).0,
-            "Cube Recovery Kit (up to 10 per network)"
+            kit_row(&panel("estate", Some(10), Some(10))),
+            (
+                "Cube Recovery Kit (up to 10 per network)".to_string(),
+                FeatureValue::Included,
+            )
         );
         assert_eq!(
-            kit_row(&panel("pro", Some(3), Some(3))).0,
-            "Cube Recovery Kit (up to 3 per network)"
+            kit_row(&panel("pro", Some(3), Some(3))),
+            (
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                FeatureValue::Included,
+            )
         );
         assert_eq!(
             kit_row(&panel("free", Some(0), Some(0))),
@@ -3891,6 +3920,28 @@ mod tests {
                 FeatureValue::Muted("Not included".to_string()),
             )
         );
+    }
+
+    #[test]
+    fn explicit_zero_kit_limit_is_preserved_on_paid_tiers() {
+        let not_included = (
+            "Cube Recovery Kit (not included)".to_string(),
+            FeatureValue::Muted("Not included".to_string()),
+        );
+        // Catalog explicitly reports 0 for Pro / Estate: do not replace with 3 / 10.
+        assert_eq!(kit_row(&panel("pro", Some(0), Some(3))), not_included);
+        assert_eq!(kit_row(&panel("estate", Some(0), Some(10))), not_included);
+        // Catalog omits recoveryKitLimit, /connect/plan explicitly reports 0.
+        assert_eq!(kit_row(&panel("pro", None, Some(0))), not_included);
+        assert_eq!(kit_row(&panel("estate", None, Some(0))), not_included);
+        // Catalog omits entitlements entirely, /connect/plan explicitly reports 0.
+        let mut state = panel("estate", None, Some(0));
+        state.features.as_mut().unwrap().plans[0].entitlements = None;
+        assert_eq!(
+            entitlements_for(&state, &PlanTier::Estate).recovery_kit_limit,
+            Some(0)
+        );
+        assert_eq!(kit_row(&state), not_included);
     }
 
     #[test]
@@ -3914,7 +3965,68 @@ mod tests {
         state.features.as_mut().unwrap().plans[0].entitlements = None;
         assert_eq!(
             entitlements_for(&state, &PlanTier::Estate).recovery_kit_limit,
-            10
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn kit_row_is_added_when_catalog_omits_bullet_or_is_unavailable() {
+        let not_included = (
+            "Cube Recovery Kit (not included)".to_string(),
+            FeatureValue::Muted("Not included".to_string()),
+        );
+        // Catalog present without a Recovery Kit bullet (matches Connect's Free payload).
+        for (tier, kits, expected) in [
+            ("free", Some(0), not_included.clone()),
+            (
+                "pro",
+                Some(3),
+                (
+                    "Cube Recovery Kit (up to 3 per network)".to_string(),
+                    FeatureValue::Included,
+                ),
+            ),
+            (
+                "estate",
+                Some(10),
+                (
+                    "Cube Recovery Kit (up to 10 per network)".to_string(),
+                    FeatureValue::Included,
+                ),
+            ),
+        ] {
+            let mut state = panel(tier, kits, kits);
+            state.features.as_mut().unwrap().plans[0].features.clear();
+            assert_eq!(kit_row(&state), expected);
+
+            // Catalog completely unavailable (offline / not yet fetched).
+            state.features = None;
+            assert_eq!(kit_row(&state), expected);
+        }
+    }
+
+    #[test]
+    fn per_network_kit_bullet_is_not_filtered_out() {
+        let mut state = panel("pro", Some(3), Some(3));
+        state.features.as_mut().unwrap().plans[0].features = vec![
+            "Cube Recovery Kit (up to 7 per network)".to_string(),
+            "Esplora access".to_string(),
+        ];
+        let rows = account_feature_rows(&state);
+        // Stays in its catalog slot (index 1, right after "Cubes per network")
+        // rather than being dropped by launch_feature_copy and re-appended.
+        assert_eq!(
+            rows[1],
+            (
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                FeatureValue::Included,
+            )
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(n, _)| n.starts_with("Cube Recovery Kit"))
+                .count(),
+            1
         );
     }
 }
