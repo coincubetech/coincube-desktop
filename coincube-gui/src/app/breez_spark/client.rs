@@ -2858,6 +2858,7 @@ mod p0_contract_tests {
             pay_from,
             conversion: conversion.map(Box::new),
             token_payment: None,
+            supports_matched_spark_invoice: false,
         }
     }
 

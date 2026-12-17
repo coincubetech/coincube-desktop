@@ -54,7 +54,9 @@ The bridge checks the payment method and invoice in the stored preparation
 against Branta's match before executing it. For a native Spark invoice, Breez
 parses the receiving asset from the original invoice. The bridge checks the
 matched invoice and that asset against the prepared invoice and token identifiers.
-A sats invoice can still be funded from either balance.
+A sats invoice can still be funded from either balance. A bridge that cannot
+check the match stops a matched send before dispatch. If the send times out, a
+history entry must name the same invoice to confirm settlement.
 
 After the SDK classifies a BOLT11 invoice, Spark preparation receives the bare
 invoice with outer whitespace and one case-insensitive `lightning:` wrapper removed.

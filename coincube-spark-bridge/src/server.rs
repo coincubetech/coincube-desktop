@@ -1431,6 +1431,7 @@ async fn handle_prepare_send_from(
         Ok((prepare, conversion)) => Response::ok(
             id,
             OkPayload::PrepareSendFrom(PrepareSendFromOk {
+                supports_matched_spark_invoice: prepare.method == "SparkInvoice",
                 prepare,
                 pay_from,
                 conversion,
@@ -1648,6 +1649,7 @@ async fn prepare_usdb_transfer(
             pay_from: WalletAsset::Usdb,
             conversion: None,
             token_payment: Some(token_payment),
+            supports_matched_spark_invoice: destination == UsdbDestination::Invoice,
         }),
     )
 }
@@ -2931,6 +2933,7 @@ async fn handle_prepare_lnurl_pay_from(
         Ok((prepare, conversion)) => Response::ok(
             id,
             OkPayload::PrepareSendFrom(PrepareSendFromOk {
+                supports_matched_spark_invoice: false,
                 prepare,
                 pay_from,
                 conversion,
