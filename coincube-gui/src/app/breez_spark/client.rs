@@ -764,22 +764,31 @@ impl SparkClient {
         .await
     }
 
-    pub async fn send_matched_bolt11(
+    pub async fn send_matched_invoice(
         &self,
         prepare_handle: String,
         idempotency_key: Option<String>,
         invoice: String,
+        native_spark_asset: Option<WalletAsset>,
     ) -> Result<SendPaymentOk, SparkClientError> {
-        self.send_with_method(Method::SendMatchedBolt11(
-            coincube_spark_protocol::SendMatchedBolt11Params {
-                payment: SendPaymentParams {
-                    prepare_handle,
-                    idempotency_key,
+        let payment = SendPaymentParams {
+            prepare_handle,
+            idempotency_key,
+        };
+        let method = match native_spark_asset {
+            Some(receiving_asset) => Method::SendMatchedSparkInvoice(
+                coincube_spark_protocol::SendMatchedSparkInvoiceParams {
+                    payment,
+                    invoice,
+                    receiving_asset,
                 },
+            ),
+            None => Method::SendMatchedBolt11(coincube_spark_protocol::SendMatchedBolt11Params {
+                payment,
                 invoice,
-            },
-        ))
-        .await
+            }),
+        };
+        self.send_with_method(method).await
     }
 
     async fn send_with_method(&self, method: Method) -> Result<SendPaymentOk, SparkClientError> {

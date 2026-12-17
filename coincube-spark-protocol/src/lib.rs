@@ -199,6 +199,8 @@ pub enum Method {
     SendPayment(SendPaymentParams),
     /// Pay only if the stored preparation is for this exact matched BOLT11 invoice.
     SendMatchedBolt11(SendMatchedBolt11Params),
+    /// Pay only if the stored preparation matches the native Spark invoice and its receiving asset.
+    SendMatchedSparkInvoice(SendMatchedSparkInvoiceParams),
     /// Generate a BOLT11 Lightning invoice to receive funds.
     ReceiveBolt11(ReceiveBolt11Params),
     /// Generate an on-chain Bitcoin deposit address. Spark's on-chain
@@ -484,6 +486,22 @@ pub struct SendMatchedBolt11Params {
     #[serde(flatten)]
     pub payment: SendPaymentParams,
     pub invoice: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SendMatchedSparkInvoiceParams {
+    #[serde(flatten)]
+    pub payment: SendPaymentParams,
+    pub invoice: String,
+    /// The invoice's receiving asset, independent of the wallet's funding balance.
+    pub receiving_asset: WalletAsset,
+}
+
+impl std::fmt::Debug for SendMatchedSparkInvoiceParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendMatchedSparkInvoiceParams")
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for SendMatchedBolt11Params {

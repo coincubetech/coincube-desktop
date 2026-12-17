@@ -120,6 +120,34 @@ impl LookupRequest {
         self.kind == DestinationType::Bolt11 && self.destination.eq_ignore_ascii_case(invoice)
     }
 
+    pub fn matches_spark_invoice(&self, invoice: &str) -> bool {
+        self.kind == DestinationType::SparkInvoice && self.destination.eq_ignore_ascii_case(invoice)
+    }
+
+    pub fn spark_invoice(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        // Branta 4.8 accepts bare invoices on these networks. A plain address
+        // is shorter. Breez independently parses and validates the invoice.
+        if !(101..=MAX_REQUEST_BYTES).contains(&raw.len()) || !raw.is_ascii() {
+            return None;
+        }
+        let destination = raw.to_ascii_lowercase();
+        let payload = ["spark1", "sparkrt1", "sparkt1", "sparks1", "sparkl1"]
+            .iter()
+            .find_map(|&prefix| destination.strip_prefix(prefix))?;
+        if !payload
+            .bytes()
+            .all(|byte| b"qpzry9x8gf2tvdw0s3jn54khce6mua7l".contains(&byte))
+        {
+            return None;
+        }
+        Some(Self {
+            raw: raw.into(),
+            destination,
+            kind: DestinationType::SparkInvoice,
+        })
+    }
+
     pub fn bolt11(raw: &str) -> Option<Self> {
         let raw = raw.trim();
         if !raw.is_ascii() || has_control_or_space(raw) || raw.len() > MAX_REQUEST_BYTES {
@@ -255,6 +283,7 @@ pub enum LookupResult {
 pub enum MatchedDestination {
     Bitcoin(ScriptBuf),
     Bolt11(String),
+    SparkInvoice(String),
 }
 
 impl fmt::Debug for MatchedDestination {
@@ -271,6 +300,7 @@ impl MatchedDestination {
                 .ok()
                 .map(|address| Self::Bitcoin(address.assume_checked().script_pubkey())),
             DestinationType::Bolt11 => Some(Self::Bolt11(value.to_ascii_lowercase())),
+            DestinationType::SparkInvoice => Some(Self::SparkInvoice(value.to_ascii_lowercase())),
             _ => None,
         }
     }
@@ -546,7 +576,10 @@ fn safe_percent_encoding(raw: &str) -> bool {
     true
 }
 fn destination_matches(a: &str, b: &str, kind: DestinationType) -> bool {
-    if kind == DestinationType::Bolt11 {
+    if matches!(
+        kind,
+        DestinationType::Bolt11 | DestinationType::SparkInvoice
+    ) {
         return a.eq_ignore_ascii_case(b);
     }
     let parse = |s: &str| {
@@ -936,6 +969,32 @@ mod tests {
         ));
         assert_eq!(fake.logos.load(Ordering::SeqCst), 0);
     }
+    #[tokio::test]
+    async fn a_native_spark_invoice_requires_a_match_of_the_same_type_and_value() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../vendor/branta/tests/fixtures/spark-invoices.json"
+        ))
+        .unwrap();
+        let invoice = fixtures["crypto"][0]["invoice"].as_str().unwrap();
+        let request = LookupRequest::spark_invoice(invoice).unwrap();
+        let (ticket, _) = fake_ticket(0);
+        assert!(matches!(ticket.lookup(request.clone()).await,
+            LookupResult::Identified(_, MatchedDestination::SparkInvoice(value))
+                if value.eq_ignore_ascii_case(invoice)));
+        let (ticket, _) = fake_ticket(4);
+        assert!(matches!(
+            ticket.lookup(request.clone()).await,
+            LookupResult::Silent
+        ));
+        for mode in [6, 12] {
+            let (ticket, _) = fake_ticket(mode);
+            assert!(matches!(
+                ticket.lookup(request.clone()).await,
+                LookupResult::Tampered
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn ordinary_errors_are_silent_but_an_unbound_match_blocks() {
         for mode in [2, 3, 4, 11] {

@@ -300,7 +300,25 @@ async fn handle_request(request: Request, state: Arc<ServerState>) -> Response {
         Method::PrepareCrossChain(params) => handle_prepare_cross_chain(id, params, state).await,
         Method::SendPayment(params) => handle_send_payment(id, params, None, state).await,
         Method::SendMatchedBolt11(params) => {
-            handle_send_payment(id, params.payment, Some(params.invoice), state).await
+            handle_send_payment(
+                id,
+                params.payment,
+                Some(MatchedSendInvoice::Bolt11(params.invoice)),
+                state,
+            )
+            .await
+        }
+        Method::SendMatchedSparkInvoice(params) => {
+            handle_send_payment(
+                id,
+                params.payment,
+                Some(MatchedSendInvoice::Spark(
+                    params.invoice,
+                    params.receiving_asset,
+                )),
+                state,
+            )
+            .await
         }
         Method::ReceiveBolt11(params) => handle_receive_bolt11(id, params, state).await,
         Method::ReceiveOnchain(params) => handle_receive_onchain(id, params, state).await,
@@ -2401,10 +2419,49 @@ fn cross_chain_prepare_failed(
     }
 }
 
+enum MatchedSendInvoice {
+    Bolt11(String),
+    Spark(String, WalletAsset),
+}
+
+impl MatchedSendInvoice {
+    fn binds(&self, prepare: &PrepareSendPaymentResponse) -> bool {
+        match (self, &prepare.payment_method) {
+            (
+                Self::Bolt11(invoice),
+                SendPaymentMethod::Bolt11Invoice {
+                    invoice_details, ..
+                },
+            ) => {
+                prepare.token_identifier.is_none()
+                    && invoice_details.invoice.bolt11.eq_ignore_ascii_case(invoice)
+            }
+            (
+                Self::Spark(invoice, receiving_asset),
+                SendPaymentMethod::SparkInvoice {
+                    spark_invoice_details,
+                    token_identifier,
+                    ..
+                },
+            ) => {
+                let expected_token = match receiving_asset {
+                    WalletAsset::Bitcoin => None,
+                    WalletAsset::Usdb => Some(sdk_adapter::USDB_MAINNET_TOKEN_IDENTIFIER),
+                };
+                spark_invoice_details.invoice.eq_ignore_ascii_case(invoice)
+                    && spark_invoice_details.token_identifier.as_deref() == expected_token
+                    && token_identifier.as_deref() == expected_token
+                    && prepare.token_identifier.as_deref() == expected_token
+            }
+            _ => false,
+        }
+    }
+}
+
 async fn handle_send_payment(
     id: u64,
     params: coincube_spark_protocol::SendPaymentParams,
-    matched_invoice: Option<String>,
+    matched_invoice: Option<MatchedSendInvoice>,
     state: Arc<ServerState>,
 ) -> Response {
     // Phase 4e: the same `SendPayment` RPC handles both regular sends
@@ -2425,14 +2482,11 @@ async fn handle_send_payment(
         let guard = state.pending_prepares.lock().await;
         guard.get(&handle).map(|(_, prepare)| prepare.clone())
     };
-    if let Some(invoice) = matched_invoice.as_deref() {
+    if let Some(invoice) = matched_invoice {
         let Some(prepare) = peeked.as_ref() else {
             return missing_send_prepare(id, &handle);
         };
-        let binds = prepare.token_identifier.is_none()
-            && matches!(&prepare.payment_method, SendPaymentMethod::Bolt11Invoice { invoice_details, .. }
-                if invoice_details.invoice.bolt11.eq_ignore_ascii_case(invoice));
-        if !binds {
+        if !invoice.binds(prepare) {
             return Response::err(
                 id,
                 ErrorKind::BadRequest,
@@ -5062,6 +5116,110 @@ mod p0_stub_tests {
             token_identifier: None,
             conversion_estimate: None,
             fee_policy: breez_sdk_spark::FeePolicy::FeesExcluded,
+        }
+    }
+
+    #[tokio::test]
+    async fn matched_native_spark_checks_the_invoice_and_every_prepared_asset_field() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(ServerState::new(tx));
+        let usdb = sdk_adapter::USDB_MAINNET_TOKEN_IDENTIFIER;
+        let invoice = "spark1native-test-invoice";
+        let assert_result = |err: coincube_spark_protocol::ErrorPayload, binds: bool| {
+            if binds {
+                // With no SDK attached, reaching this error establishes that the prepare passed.
+                assert_eq!(err.kind, ErrorKind::NotConnected);
+            } else {
+                assert_eq!(err.kind, ErrorKind::BadRequest);
+                assert_eq!(
+                    err.message,
+                    coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH
+                );
+            }
+        };
+        for (receiving_asset, embedded, method, overall, expected_invoice, binds) in [
+            (WalletAsset::Bitcoin, None, None, None, invoice, true),
+            (
+                WalletAsset::Usdb,
+                Some(usdb),
+                Some(usdb),
+                Some(usdb),
+                invoice,
+                true,
+            ),
+            (
+                WalletAsset::Usdb,
+                None,
+                Some(usdb),
+                Some(usdb),
+                invoice,
+                false,
+            ),
+            (
+                WalletAsset::Usdb,
+                Some(usdb),
+                None,
+                Some(usdb),
+                invoice,
+                false,
+            ),
+            (
+                WalletAsset::Usdb,
+                Some(usdb),
+                Some(usdb),
+                None,
+                invoice,
+                false,
+            ),
+            (
+                WalletAsset::Bitcoin,
+                Some(usdb),
+                Some(usdb),
+                Some(usdb),
+                invoice,
+                false,
+            ),
+            (
+                WalletAsset::Bitcoin,
+                None,
+                None,
+                None,
+                "different-invoice",
+                false,
+            ),
+        ] {
+            let mut prepare = send_prepare();
+            prepare.payment_method = SendPaymentMethod::SparkInvoice {
+                spark_invoice_details: breez_sdk_spark::SparkInvoiceDetails {
+                    invoice: invoice.into(),
+                    identity_public_key: String::new(),
+                    network: breez_sdk_spark::BitcoinNetwork::Bitcoin,
+                    amount: Some(1_000),
+                    token_identifier: embedded.map(str::to_owned),
+                    expiry_time: None,
+                    description: None,
+                    sender_public_key: None,
+                },
+                fee: 0,
+                token_identifier: method.map(str::to_owned),
+            };
+            prepare.token_identifier = overall.map(str::to_owned);
+            state
+                .pending_prepares
+                .lock()
+                .await
+                .insert("native".into(), (Instant::now(), prepare));
+            let method = Method::SendMatchedSparkInvoice(
+                coincube_spark_protocol::SendMatchedSparkInvoiceParams {
+                    payment: coincube_spark_protocol::SendPaymentParams {
+                        prepare_handle: "native".into(),
+                        idempotency_key: None,
+                    },
+                    invoice: expected_invoice.to_ascii_uppercase(),
+                    receiving_asset,
+                },
+            );
+            assert_result(answer(&state, method).await, binds);
         }
     }
 
