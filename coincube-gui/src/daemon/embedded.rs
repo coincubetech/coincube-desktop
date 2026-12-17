@@ -378,6 +378,15 @@ impl Daemon for EmbeddedDaemon {
         .await
     }
 
+    async fn quantum_readiness(&self) -> Result<coincubed::exposure::ExposureStatus, DaemonError> {
+        self.command(|daemon| {
+            daemon
+                .quantum_readiness()
+                .map_err(|e| DaemonError::Unexpected(e.to_string()))
+        })
+        .await
+    }
+
     async fn get_new_address(&self) -> Result<GetAddressResult, DaemonError> {
         self.command(|daemon| {
             daemon

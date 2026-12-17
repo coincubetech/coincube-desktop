@@ -130,6 +130,14 @@ pub trait Daemon: Debug {
     /// Hooked into the GUI on app focus, Receive panel opens, and
     /// new receive-address generation.
     async fn request_sync(&self) -> Result<(), DaemonError>;
+    /// The wallet's public-key exposure from the daemon's durable exposure
+    /// ledger (`getquantumreadiness`). The daemon reports
+    /// [`coincubed::exposure::ExposureStatus::IncompleteHistory`] while its
+    /// history is not known to be complete. Backends without the ledger fail
+    /// closed.
+    async fn quantum_readiness(&self) -> Result<coincubed::exposure::ExposureStatus, DaemonError> {
+        Err(DaemonError::NotImplemented)
+    }
     async fn get_new_address(&self) -> Result<model::GetAddressResult, DaemonError>;
     async fn list_revealed_addresses(
         &self,

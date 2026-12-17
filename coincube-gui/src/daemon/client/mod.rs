@@ -99,6 +99,11 @@ impl<C: Client + Send + Sync + Debug> Daemon for Coincubed<C> {
         Ok(())
     }
 
+    async fn quantum_readiness(&self) -> Result<coincubed::exposure::ExposureStatus, DaemonError> {
+        self.call("getquantumreadiness", Option::<Request>::None)
+            .await
+    }
+
     async fn get_new_address(&self) -> Result<GetAddressResult, DaemonError> {
         self.call("getnewaddress", Option::<Request>::None).await
     }
