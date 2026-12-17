@@ -44,10 +44,12 @@ the supported signing devices, and run the checks below.
 ## Artifact contents check
 
 Before publishing, confirm each artifact contains **all three** binaries: the GUI,
-`coincube-spark-bridge` and `coincube-mcp`. CI asserts this on every build, and nothing else does,
-so check it by hand too: a bundle missing `coincube-spark-bridge` signs, notarizes and passes
-`spctl` exactly like a good one — it just has a Spark wallet that never starts. See
-[`SPARK_WALLET.md`](./SPARK_WALLET.md#packaging).
+`coincube-spark-bridge` and `coincube-mcp`. The release workflow checks these contents on every
+platform and fails the job if a binary is missing (Linux tarball checks, the macOS bundle contents
+step, and the Windows staged-file and MSI checks). This hand check before the second Windows
+approval is a second look, not the only check, because signing, notarization and `spctl` do not
+notice a missing `coincube-spark-bridge` — a bundle without it signs and notarizes cleanly, and
+just has a Spark wallet that never starts. See [`SPARK_WALLET.md`](./SPARK_WALLET.md#packaging).
 
 ```
 # macOS — inside the mounted DMG

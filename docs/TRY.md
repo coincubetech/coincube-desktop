@@ -59,9 +59,10 @@ A note for **Linux users only**: released binaries may not be working on your sy
 running a too old glibc. In this case you may have to build from source. See the [short section
 about this in USAGE.md](USAGE.md#a-note-on-linux-binaries-and-glibc-version).
 
-The Linux archive extracts to a `coincube-desktop-<version>-<target>/` directory holding two executables:
-`coincube` and `coincube-spark-bridge`. Keep them together — COINCUBE Desktop looks for the Spark bridge next
-to its own executable, and moving one without the other disables the Spark wallet.
+The Linux archive extracts to a `coincube-desktop-<version>-<target>/` directory holding three
+executables: `coincube`, `coincube-spark-bridge` and `coincube-mcp`. Keep them together — COINCUBE
+Desktop looks for the Spark bridge next to its own executable, and moving `coincube` without
+`coincube-spark-bridge` disables the Spark wallet.
 
 ### Verify your download
 
