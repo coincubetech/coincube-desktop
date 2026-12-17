@@ -2377,7 +2377,16 @@ mod registered_account_stats_tests {
                 .body(r#"{"points":[{"date":"2026-12-16","count":412}]}"#);
         });
 
-        let mut client = CoincubeClient::for_test(server.base_url());
+        let mut identity = reqwest::header::HeaderMap::new();
+        identity.insert(
+            "x-device-fingerprint",
+            reqwest::header::HeaderValue::from_static("fixture-fingerprint"),
+        );
+        identity.insert(
+            "x-device-name",
+            reqwest::header::HeaderValue::from_static("fixture-device"),
+        );
+        let mut client = CoincubeClient::for_test_with_identity(server.base_url(), identity);
         client.set_token("sample-token");
         let series = client
             .fetch_registered_accounts_timeseries(StatsPeriod::Month)
