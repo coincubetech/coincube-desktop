@@ -3041,7 +3041,7 @@ fn restore_password_panel<'a>(
     mut content: Column<'a, Message>,
     ui_instance: u64,
     selected: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
-    password: &'a str,
+    password_input: &'a str,
     processing: bool,
 ) -> (Column<'a, Message>, Element<'a, Message>) {
     use crate::installer::message::RecoveryKitRestoreMsg;
@@ -3053,7 +3053,7 @@ fn restore_password_panel<'a>(
             selected.name
         )))
         .push(
-            TextInput::new(CopyText::RecoveryPassword.get(), password)
+            TextInput::new(CopyText::RecoveryPassword.get(), password_input)
                 .id(format!(
                     "tenshu.installer.restore.{ui_instance}.password-input"
                 ))
@@ -3069,25 +3069,24 @@ fn restore_password_panel<'a>(
                     ))
                 })
                 .secure(true)
-                .on_submit_maybe((!password.is_empty() && !processing).then_some(
+                .on_submit_maybe((!password_input.is_empty() && !processing).then_some(
                     Message::RecoveryKitRestore(RecoveryKitRestoreMsg::SubmitPassword),
                 ))
                 .size(16)
                 .padding(12)
                 .width(Length::Fixed(400.0)),
         );
-    let action =
-        button::primary_action(
-            format!("tenshu.installer.restore.{ui_instance}.restore"),
-            None,
-            localized_copy("Restore"),
-            Message::FocusAction,
-        )
-        .width(FOOTER_BUTTON_WIDTH)
-        .on_press_maybe((!password.is_empty() && !processing).then_some(
-            Message::RecoveryKitRestore(RecoveryKitRestoreMsg::SubmitPassword),
-        ))
-        .into();
+    let action = button::primary_action(
+        format!("tenshu.installer.restore.{ui_instance}.restore"),
+        None,
+        localized_copy("Restore"),
+        Message::FocusAction,
+    )
+    .width(FOOTER_BUTTON_WIDTH)
+    .on_press_maybe((!password_input.is_empty() && !processing).then_some(
+        Message::RecoveryKitRestore(RecoveryKitRestoreMsg::SubmitPassword),
+    ))
+    .into();
 
     (content, action)
 }
@@ -3103,7 +3102,7 @@ pub fn recovery_kit_restore<'a>(
     phase: &'a crate::installer::step::recovery_kit_restore::RestorePhase,
     email: &'a form::Value<String>,
     otp: &'a form::Value<String>,
-    password: &'a str,
+    password_input: &'a str,
     processing: bool,
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
@@ -3193,7 +3192,7 @@ pub fn recovery_kit_restore<'a>(
         }
         RestorePhase::PasswordEntry { selected, .. } => {
             let (next_content, action) =
-                restore_password_panel(content, ui_instance, selected, password, processing);
+                restore_password_panel(content, ui_instance, selected, password_input, processing);
             content = next_content;
             primary_action = Some(action);
         }
@@ -6020,6 +6019,8 @@ mod node_management_chain_tests {
                     ),
                     false,
                 );
+                let empty_input = String::new();
+                let sample_input = "layout-sample";
                 assert_footer(
                     "recovery_kit_restore_email",
                     language,
@@ -6031,7 +6032,7 @@ mod node_management_chain_tests {
                         &RestorePhase::Email,
                         &valid_email,
                         &otp,
-                        "",
+                        &empty_input,
                         false,
                         None,
                     ),
@@ -6048,7 +6049,7 @@ mod node_management_chain_tests {
                         &RestorePhase::OtpEntry,
                         &valid_email,
                         &otp,
-                        "",
+                        &empty_input,
                         false,
                         None,
                     ),
@@ -6065,7 +6066,7 @@ mod node_management_chain_tests {
                         &picker_phase,
                         &valid_email,
                         &otp,
-                        "",
+                        &empty_input,
                         false,
                         None,
                     ),
@@ -6082,7 +6083,7 @@ mod node_management_chain_tests {
                         &password_phase,
                         &valid_email,
                         &otp,
-                        "secret",
+                        sample_input,
                         false,
                         None,
                     ),
@@ -6099,7 +6100,7 @@ mod node_management_chain_tests {
                         &ready_phase,
                         &valid_email,
                         &otp,
-                        "",
+                        &empty_input,
                         false,
                         None,
                     ),
@@ -6116,7 +6117,7 @@ mod node_management_chain_tests {
                         &existing_phase,
                         &valid_email,
                         &otp,
-                        "",
+                        &empty_input,
                         false,
                         None,
                     ),
@@ -6133,7 +6134,7 @@ mod node_management_chain_tests {
                         &error_phase,
                         &valid_email,
                         &otp,
-                        "",
+                        &empty_input,
                         false,
                         None,
                     ),
