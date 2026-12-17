@@ -173,13 +173,19 @@ fn entitlements_for(state: &ConnectAccountPanel, tier: &PlanTier) -> PlanEntitle
         return ent;
     }
     if let Some(plan) = state.plan.as_ref().filter(|plan| plan.tier() == tier) {
-        if plan.entitlements.cube_limit > 0 {
-            let mut ent = plan.entitlements.clone();
-            if ent.recovery_kit_limit.is_none() {
-                ent.recovery_kit_limit = Some(fallback_recovery_kit_limit(tier));
+        let mut ent = if plan.entitlements.cube_limit > 0 {
+            plan.entitlements.clone()
+        } else {
+            let mut fallback = fallback_entitlements(tier);
+            if let Some(limit) = plan.entitlements.recovery_kit_limit {
+                fallback.recovery_kit_limit = Some(limit);
             }
-            return ent;
+            fallback
+        };
+        if ent.recovery_kit_limit.is_none() {
+            ent.recovery_kit_limit = Some(fallback_recovery_kit_limit(tier));
         }
+        return ent;
     }
     fallback_entitlements(tier)
 }
@@ -777,7 +783,9 @@ fn recovery_kit_row(recovery_kit_limit: u32) -> (String, FeatureValue) {
 /// The server's "Cube Recovery Kit (up to N)" bullet is hand-written and
 /// can lag the plan's `recoveryKitLimit` entitlement; restate it from the
 /// entitlement, as the "Cubes per network" row is. A plan without hosted
-/// kits (limit 0) shows the row muted, as not included.
+/// kits (limit 0) shows the row muted, as not included. Server-marked
+/// coming-soon bullets keep their `ComingSoon` status in
+/// [`append_catalog_feature_rows`].
 fn recovery_kit_copy(name: &str, recovery_kit_limit: u32) -> Option<(String, FeatureValue)> {
     is_recovery_kit_feature(name).then(|| recovery_kit_row(recovery_kit_limit))
 }
@@ -2605,7 +2613,11 @@ fn append_catalog_feature_rows(
             let Some((name, value)) = launch_feature_copy(feature) else {
                 continue;
             };
-            let (name, value) = recovery_kit_copy(&name, kit_limit).unwrap_or((name, value));
+            let (name, value) = if value == FeatureValue::ComingSoon {
+                (name, value)
+            } else {
+                recovery_kit_copy(&name, kit_limit).unwrap_or((name, value))
+            };
             if rows
                 .iter()
                 .chain(coming_soon.iter())
@@ -3942,6 +3954,27 @@ mod tests {
             Some(0)
         );
         assert_eq!(kit_row(&state), not_included);
+
+        // Catalog unavailable (or omits entitlements) and /connect/plan omits
+        // cubeLimit while explicitly reporting recoveryKitLimit: 0.
+        for (tier_name, tier, expected_cubes) in
+            [("pro", PlanTier::Pro, 3), ("estate", PlanTier::Estate, 10)]
+        {
+            let mut state = ConnectAccountPanel::new();
+            state.plan = Some(
+                serde_json::from_value::<ConnectPlan>(json!({
+                    "plan": tier_name,
+                    "status": "active",
+                    "renewalAt": "2099-01-01T00:00:00Z",
+                    "entitlements": { "recoveryKitLimit": 0 },
+                }))
+                .expect("plan"),
+            );
+            let ent = entitlements_for(&state, &tier);
+            assert_eq!(ent.cube_limit, expected_cubes);
+            assert_eq!(ent.recovery_kit_limit, Some(0));
+            assert_eq!(kit_row(&state), not_included);
+        }
     }
 
     #[test]
@@ -4028,5 +4061,40 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn coming_soon_kit_bullet_preserves_coming_soon_status_even_with_positive_limit() {
+        for (bullet, expected_label) in [
+            (
+                "Cube Recovery Kit (up to 3 per network) (coming soon)",
+                "Cube Recovery Kit (up to 3 per network)",
+            ),
+            ("Cube Recovery Kit (coming soon)", "Cube Recovery Kit"),
+        ] {
+            let mut state = panel("pro", Some(3), Some(3));
+            state.features.as_mut().unwrap().plans[0].features =
+                vec![bullet.to_string(), "Esplora access".to_string()];
+            let rows = account_feature_rows(&state);
+            let kit_rows: Vec<_> = rows
+                .iter()
+                .filter(|(n, _)| is_recovery_kit_feature(n))
+                .collect();
+            assert_eq!(
+                kit_rows,
+                vec![&(expected_label.to_string(), FeatureValue::ComingSoon)]
+            );
+            // Appears in the trailing Coming soon section rather than among
+            // included features.
+            let kit_pos = rows
+                .iter()
+                .position(|(n, _)| is_recovery_kit_feature(n))
+                .expect("kit row");
+            let esplora_pos = rows
+                .iter()
+                .position(|(n, _)| n == "Esplora access")
+                .expect("esplora row");
+            assert!(kit_pos > esplora_pos);
+        }
     }
 }

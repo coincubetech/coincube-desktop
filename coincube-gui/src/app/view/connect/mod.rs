@@ -1444,9 +1444,13 @@ fn plan_provenance_display(plan: &ConnectPlan) -> Option<(&str, Option<&str>)> {
 ///   recovery- and duress-alert bullets read as included "Recovery alerts".
 /// - Connect-enforced spending policies are not sold yet (decision 9, I9):
 ///   any policy bullet becomes the Coming soon row.
-/// - A bullet the server marks "(coming soon)" is Coming soon.
+/// - A bullet the server marks "(coming soon)" is Coming soon (including
+///   Recovery Kit bullets, which keep `ComingSoon` in
+///   `billing::append_catalog_feature_rows` instead of being restated from
+///   `recovery_kit_limit`).
 /// - The per-network Cube count is its own "Cubes per network" row, built
-///   from the entitlement, so a "N cubes per network" bullet is dropped.
+///   from the entitlement, so a "N cubes per network" bullet is dropped
+///   while "Cube Recovery Kit ..." bullets are kept for billing.
 fn launch_feature_copy(feature: &str) -> Option<(String, billing::FeatureValue)> {
     use billing::FeatureValue;
     let trimmed = feature.trim();
@@ -3510,12 +3514,20 @@ mod renewal_banner_tests {
         assert_eq!(copy("4 cubes per network"), None);
         assert_eq!(copy("1 cube per network"), None);
         // Recovery Kit bullets mentioning "per network" are kept for
-        // `recovery_kit_copy` to restate from `recovery_kit_limit`.
+        // `recovery_kit_copy` to restate from `recovery_kit_limit`, while
+        // server-marked coming-soon kit bullets keep `ComingSoon`.
         assert_eq!(
             copy("Cube Recovery Kit (up to 3 per network)"),
             Some((
                 "Cube Recovery Kit (up to 3 per network)".to_string(),
                 Included
+            ))
+        );
+        assert_eq!(
+            copy("Cube Recovery Kit (up to 3 per network) (coming soon)"),
+            Some((
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                ComingSoon
             ))
         );
         assert_eq!(
@@ -4264,6 +4276,33 @@ mod renewal_banner_tests {
                 Included
             )
         );
+        assert_eq!(
+            rows.iter()
+                .filter(|(n, _)| n.starts_with("Cube Recovery Kit"))
+                .count(),
+            1
+        );
+
+        // A server-marked coming-soon Recovery Kit bullet keeps ComingSoon
+        // even when the tier has a positive kit limit, without duplicating the
+        // kit row.
+        let mut features = billing_v2_features();
+        features
+            .plans
+            .iter_mut()
+            .find(|p| p.name == "estate")
+            .unwrap()
+            .features
+            .insert(
+                0,
+                "Cube Recovery Kit (up to 10 per network) (coming soon)".to_string(),
+            );
+        account.features = Some(features);
+        let rows = billing::account_feature_rows(&account);
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 10 per network)".to_string(),
+            billing::FeatureValue::ComingSoon
+        )));
         assert_eq!(
             rows.iter()
                 .filter(|(n, _)| n.starts_with("Cube Recovery Kit"))
