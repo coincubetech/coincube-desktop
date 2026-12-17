@@ -20,7 +20,7 @@ use coincube_ui::{
     widget::Element,
 };
 use iced::{
-    widget::{button, column, scrollable},
+    widget::{column, scrollable},
     Task,
 };
 use std::{
@@ -523,11 +523,29 @@ impl Step for Review {
         for signer in &self.signers {
             content = content.push(text(signer));
         }
-        content = content
-            .push(button(localized_copy("Back to setup")).on_press(Message::Previous))
-            .push(button(localized_copy("Create this Vault")).on_press_maybe(
-                (self.snapshot.is_some() && self.session.active()).then_some(Message::Next),
-            ));
+        content = content.push(
+            iced::widget::Row::new()
+                .align_y(iced::Alignment::Center)
+                .push(
+                    coincube_ui::component::button::secondary(
+                        Some(coincube_ui::icon::previous_icon()),
+                        localized_copy("Back to setup"),
+                    )
+                    .width(iced::Length::Shrink)
+                    .on_press(Message::Previous),
+                )
+                .push(iced::widget::Space::new().width(iced::Length::Fill))
+                .push(
+                    coincube_ui::component::button::primary(
+                        None,
+                        localized_copy("Create this Vault"),
+                    )
+                    .width(iced::Length::Shrink)
+                    .on_press_maybe(
+                        (self.snapshot.is_some() && self.session.active()).then_some(Message::Next),
+                    ),
+                ),
+        );
         scrollable(content).into()
     }
     fn revert(&self, _ctx: &mut Context) {
@@ -950,5 +968,92 @@ pub(crate) mod tests {
             reserve(&ctx).is_err(),
             "OS lock must block the independent child process"
         );
+    }
+
+    #[test]
+    fn review_footer_buttons_share_row_and_height() {
+        use coincube_ui::locale::{render_in, Language};
+        use iced::advanced::{layout, renderer::Headless, widget::Tree, Layout};
+
+        let _guard = crate::app::session::test_guard();
+        let temp = TestDir::new();
+        let (mut ctx, session) = fixture(temp.path());
+        let hws = crate::hw::HardwareWallets::new(
+            crate::dir::CoincubeDirectory::new(temp.path().to_owned()),
+            Network::Regtest,
+        );
+        let mut review = Review::new(session);
+        review.load_context(&ctx);
+
+        for bytes in coincube_ui::font::load() {
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap()
+                .load_font(bytes);
+        }
+        let renderer =
+            iced::futures::executor::block_on(<coincube_ui::widget::Renderer as Headless>::new(
+                coincube_ui::font::REGULAR,
+                iced::Pixels(16.0),
+                Some("tiny-skia"),
+            ))
+            .expect("software renderer");
+
+        for language in [Language::English, Language::Spanish] {
+            render_in(language, || {
+                let mut element = review.view(&hws, (7, 8));
+                let mut tree = Tree::new(element.as_widget());
+                let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(980.0, 900.0));
+                let node = element
+                    .as_widget_mut()
+                    .layout(&mut tree, &renderer, &limits);
+                let scroll_content = Layout::new(&node)
+                    .children()
+                    .next()
+                    .expect("scrollable content");
+                let footer = scroll_content.children().last().expect("review footer");
+                let children: Vec<_> = footer.children().collect();
+                assert_eq!(
+                    children.len(),
+                    3,
+                    "{:?}: expected [Back, Space, Create]",
+                    language
+                );
+                let back = children[0].bounds();
+                let create = children[2].bounds();
+                let footer_bounds = footer.bounds();
+                assert!(
+                    (back.x - footer_bounds.x).abs() < 0.5,
+                    "{:?}: back={:?} footer={:?}",
+                    language,
+                    back,
+                    footer_bounds
+                );
+                assert!(
+                    ((create.x + create.width) - (footer_bounds.x + footer_bounds.width)).abs()
+                        < 0.5,
+                    "{:?}: create={:?} footer={:?}",
+                    language,
+                    create,
+                    footer_bounds
+                );
+                assert!(
+                    (back.y - create.y).abs() < 0.5,
+                    "{:?}: back={:?} create={:?}",
+                    language,
+                    back,
+                    create
+                );
+                assert!(
+                    (back.height - create.height).abs() < 0.5,
+                    "{:?}: back={:?} create={:?}",
+                    language,
+                    back,
+                    create
+                );
+            });
+        }
+        let _ = &mut ctx;
+        crate::app::session::close();
     }
 }
