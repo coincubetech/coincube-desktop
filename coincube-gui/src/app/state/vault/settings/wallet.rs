@@ -19,7 +19,13 @@ use crate::{
         menu::Menu,
         message::Message,
         settings::{self, update_settings_file},
-        state::{vault::export::VaultExportModal, State},
+        state::{
+            vault::{
+                export::VaultExportModal,
+                quantum_readiness::{self, QuantumReadiness},
+            },
+            State,
+        },
         view,
         wallet::Wallet,
         Config,
@@ -56,11 +62,15 @@ pub struct WalletSettingsState {
     updated: bool,
     expert_open: bool,
     descriptor_copy_review: bool,
+    /// The Quantum readiness group; `None` (never built) while
+    /// `QUANTUM_HARDENING_ENABLED` is off or for an imported wallet.
+    quantum: Option<QuantumReadiness>,
     _config: Arc<Config>,
 }
 
 impl WalletSettingsState {
     pub fn new(data_dir: CoincubeDirectory, wallet: Arc<Wallet>, config: Arc<Config>) -> Self {
+        let quantum = QuantumReadiness::for_wallet(&wallet);
         WalletSettingsState {
             data_dir,
             descriptor: wallet.main_descriptor.clone(),
@@ -78,6 +88,7 @@ impl WalletSettingsState {
             updated: false,
             expert_open: false,
             descriptor_copy_review: false,
+            quantum,
             _config: config,
         }
     }
@@ -164,6 +175,9 @@ impl State for WalletSettingsState {
             self.name_status(),
             self.hardware_registration_allowed(),
             self.expert_open,
+            self.quantum
+                .as_ref()
+                .map(|quantum| quantum.panel(&self.wallet, cache)),
         );
 
         if self.descriptor_copy_review {
@@ -218,6 +232,12 @@ impl State for WalletSettingsState {
                 };
             }
             Message::WalletUpdated(res) => return self.apply_wallet_update(daemon, cache, res),
+            Message::QuantumReadiness(result) => {
+                if let Some(quantum) = self.quantum.as_mut() {
+                    quantum.apply(result);
+                }
+                return Task::none();
+            }
             Message::View(view::Message::Close) => {
                 self.modal = Modal::None;
                 return Task::none();
@@ -310,6 +330,18 @@ impl State for WalletSettingsState {
             Message::View(view::Message::Settings(
                 view::SettingsMessage::ExportEncryptedDescriptor,
             )) => self.launch_encrypted_descriptor_export(daemon),
+            Message::View(view::Message::Settings(
+                view::SettingsMessage::RetryQuantumReadiness,
+            )) => self.load_quantum_readiness(daemon),
+            // A new block can change every counted row.
+            Message::UpdatePanelCache(true)
+                if self
+                    .quantum
+                    .as_ref()
+                    .is_some_and(|quantum| quantum.stale_at(cache.blockheight())) =>
+            {
+                self.load_quantum_readiness(daemon)
+            }
             _ => match &mut self.modal {
                 Modal::RegisterWallet(m) => m.update(Some(daemon.clone()), cache, message),
                 _ => Task::none(),
@@ -335,14 +367,31 @@ impl State for WalletSettingsState {
         self.wallet = wallet;
         self.expert_open = false;
         self.descriptor_copy_review = false;
-        Task::perform(
-            async move { daemon.get_info().await.map_err(|e| e.into()) },
-            Message::Info,
-        )
+        self.quantum = QuantumReadiness::for_wallet(&self.wallet);
+        let quantum = self.load_quantum_readiness(daemon.clone());
+        Task::batch([
+            Task::perform(
+                async move { daemon.get_info().await.map_err(|e| e.into()) },
+                Message::Info,
+            ),
+            quantum,
+        ])
     }
 }
 
 impl WalletSettingsState {
+    /// Ask the daemon for the Quantum readiness values. Nothing when the
+    /// group is not built.
+    fn load_quantum_readiness(&mut self, daemon: Arc<dyn Daemon + Sync + Send>) -> Task<Message> {
+        match self.quantum.as_mut() {
+            Some(quantum) => {
+                quantum.start_loading();
+                quantum_readiness::load(daemon)
+            }
+            None => Task::none(),
+        }
+    }
+
     fn update_import_export_modal(&mut self, message: ImportExportMessage) -> Task<Message> {
         if let Modal::ImportExport(modal) = &mut self.modal {
             modal.update(message)
@@ -830,6 +879,157 @@ mod chain_tests {
     use super::*;
     use crate::chain::ChainId;
     use iced::futures::StreamExt;
+
+    /// CDSK-54: the Quantum readiness group does not exist with
+    /// `QUANTUM_HARDENING_ENABLED` off, and with it on shows the daemon's
+    /// values once they land, refreshing on a new block.
+    #[tokio::test]
+    async fn quantum_readiness_group_hidden_when_disabled_and_rendered_when_enabled() {
+        use crate::app::menu::{SettingsOption, VaultSubMenu};
+        use crate::app::state::vault::quantum_readiness::{Snapshot, OFF_CHAIN_STATUS};
+        use crate::app::view::shared::landing::capture;
+        use crate::feature_flags::test_override::quantum_hardening;
+        let descriptor = crate::app::state::vault::test_support::unified::fixture().descriptor;
+        let wallet = Arc::new(Wallet::new(descriptor).with_chain(ChainId::Bitcoin));
+        let dir = CoincubeDirectory::new(
+            std::env::temp_dir().join(format!("coincube-quantum-{}", uuid::Uuid::new_v4())),
+        );
+        let daemon: Arc<dyn Daemon + Sync + Send> = Arc::new(
+            crate::daemon::client::Coincubed::new(crate::utils::mock::Daemon::new(vec![]).run()),
+        );
+        let cache = Cache {
+            connect_registered: true,
+            ..Cache::default()
+        };
+        let menu = Menu::Vault(VaultSubMenu::Settings(Some(SettingsOption::Wallet)));
+        let draw = |state: &WalletSettingsState| {
+            capture::inspect(
+                "wallet-quantum-readiness",
+                state.view(&menu, &cache),
+                (1440, 900),
+                "dark",
+                coincube_ui::theme::Theme::dark(),
+            )
+        };
+        let snapshot = || {
+            Box::new(Snapshot {
+                status: coincubed::exposure::ExposureStatus::Clean,
+                coins: Vec::new(),
+                block_height: 874_312,
+                scan_progress: None,
+            })
+        };
+
+        {
+            let _off = quantum_hardening(false);
+            let mut state =
+                WalletSettingsState::new(dir.clone(), wallet.clone(), Arc::new(Config::new(false)));
+            assert!(state.quantum.is_none());
+            drop(state.update(
+                Some(daemon.clone()),
+                &cache,
+                Message::QuantumReadiness(Ok(snapshot())),
+            ));
+            let task = state.update(
+                Some(daemon.clone()),
+                &cache,
+                Message::UpdatePanelCache(true),
+            );
+            assert_eq!(task.units(), 0, "nothing is fetched");
+            let shown = draw(&state);
+            assert!(shown.contains("Identity and policy"));
+            for hidden in ["Quantum readiness", "Script type", OFF_CHAIN_STATUS] {
+                assert!(
+                    !shown.contains(hidden),
+                    "{} shown with the flag off",
+                    hidden
+                );
+            }
+            let legacy = WalletSettingsState::new(
+                dir.clone(),
+                Arc::new(crate::app::state::vault::quantum_readiness::tests::vault(
+                    true,
+                )),
+                Arc::new(Config::new(false)),
+            );
+            assert!(!draw(&legacy).contains("Create a P2WSH Vault…"));
+        }
+
+        let _on = quantum_hardening(true);
+        let legacy = WalletSettingsState::new(
+            dir.clone(),
+            Arc::new(crate::app::state::vault::quantum_readiness::tests::vault(
+                true,
+            )),
+            Arc::new(Config::new(false)),
+        );
+        assert!(draw(&legacy).contains("Create a P2WSH Vault…"));
+        let mut state =
+            WalletSettingsState::new(dir.clone(), wallet.clone(), Arc::new(Config::new(false)));
+        let loading = draw(&state);
+        assert!(loading.contains("Quantum readiness") && loading.contains("Checking…"));
+        drop(state.update(
+            Some(daemon.clone()),
+            &cache,
+            Message::QuantumReadiness(Ok(snapshot())),
+        ));
+        let shown = draw(&state);
+        for needle in [
+            "Quantum readiness",
+            "P2WSH",
+            "Keys hidden until spent",
+            "No reuse",
+            "0 BTC",
+            OFF_CHAIN_STATUS,
+            "Checked at block 874,312",
+        ] {
+            assert!(shown.contains(needle), "{} missing", needle);
+        }
+        assert!(!shown.contains("Keychain"));
+        // The cache's tip (0) differs from the checked block: refresh.
+        let task = state.update(
+            Some(daemon.clone()),
+            &cache,
+            Message::UpdatePanelCache(true),
+        );
+        assert!(task.units() > 0, "a new block refreshes the group");
+        assert!(
+            draw(&state).contains("No reuse"),
+            "values stay while the refresh runs"
+        );
+        let task = state.update(
+            Some(daemon.clone()),
+            &cache,
+            Message::UpdatePanelCache(true),
+        );
+        assert_eq!(task.units(), 0, "one refresh at a time");
+        drop(state.update(
+            Some(daemon.clone()),
+            &cache,
+            Message::QuantumReadiness(Err(Error::Unexpected("synthetic".into()))),
+        ));
+        let failed = draw(&state);
+        assert!(failed.contains("Couldn't check this Vault's coins"));
+        let retry = state.update(
+            Some(daemon),
+            &cache,
+            Message::View(view::Message::Settings(
+                view::SettingsMessage::RetryQuantumReadiness,
+            )),
+        );
+        assert!(retry.units() > 0);
+        assert!(draw(&state).contains("Checking…"));
+        // Even if the daemon is temporarily absent when an in-flight readiness
+        // fetch settles, the result must still clear `in_flight` and surface
+        // Retry instead of staying stuck on "Checking…".
+        drop(state.update(
+            None,
+            &cache,
+            Message::QuantumReadiness(Err(Error::Unexpected("daemon restarting".into()))),
+        ));
+        assert!(draw(&state).contains("Couldn't check this Vault's coins"));
+        assert!(!draw(&state).contains("Checking…"));
+    }
 
     /// The Vault name field says what happened: not saved yet while typed,
     /// Saving after Return, then saved, or the failure. A later save that

@@ -259,6 +259,9 @@ pub enum ViewMessage {
     OpenConnectSignIn,
     /// Return to the Launcher while the originating Cube tab stays open.
     OpenLauncher,
+    /// Open the Launcher's Create Cube form while keeping the originating
+    /// legacy Taproot Cube tab open (CDSK-54).
+    MigrateToP2wshVault,
     /// Bubbled from a tab whose paid-feature locked card emitted
     /// [`crate::app::view::Message::OpenPlanBilling`]. The handler focuses an
     /// existing Home tab and routes it to Connect → Plan & Billing.
@@ -464,6 +467,27 @@ impl Pane {
             )),
             cfg,
         )
+    }
+
+    pub(crate) fn focus_launcher_to_create_cube(&mut self, cfg: &Config) -> Task<Message> {
+        let focus = self.focus_launcher(cfg);
+        let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|t| matches!(&t.state, tab::State::Home(_)))
+            .map(|t| t.id)
+        else {
+            return focus;
+        };
+        Task::batch([
+            focus,
+            Task::done(Message::tab(
+                tab_id,
+                tab::Message::Launch(crate::home::Message::View(
+                    crate::home::ViewMessage::ShowCreateCube(true),
+                )),
+            )),
+        ])
     }
 
     /// [`Self::focus_launcher`], then the Launcher's delete confirmation for
@@ -687,6 +711,9 @@ impl Pane {
                     Task::done(Message::View(ViewMessage::OpenConnectSignIn))
                 }
                 tab::Message::OpenLauncher => Task::done(Message::View(ViewMessage::OpenLauncher)),
+                tab::Message::MigrateToP2wshVault => {
+                    Task::done(Message::View(ViewMessage::MigrateToP2wshVault))
+                }
                 tab::Message::OpenPlanBilling => {
                     Task::done(Message::View(ViewMessage::OpenPlanBilling))
                 }
@@ -791,6 +818,14 @@ impl Pane {
                     }
                 }
                 return self.focus_launcher(cfg);
+            }
+            Message::View(ViewMessage::MigrateToP2wshVault) => {
+                for tab in &mut self.tabs {
+                    if let tab::State::App(app) = &mut tab.state {
+                        app.dismiss_shell_disclosures();
+                    }
+                }
+                return self.focus_launcher_to_create_cube(cfg);
             }
             Message::View(ViewMessage::OpenPlanBilling) => {
                 // Focus/spawn a Home tab and land on Connect → Plan & Billing,
@@ -938,5 +973,49 @@ mod tab_menu_tests {
             let _one = super::tab_context_menu(0, false);
             let _two = super::tab_context_menu(1, true);
         }
+    }
+
+    #[tokio::test]
+    async fn taproot_migration_cta_focuses_launcher_to_create_cube() {
+        use crate::dir::CoincubeDirectory;
+        use crate::gui::{pane, tab, Config};
+        use crate::home;
+        use iced::futures::StreamExt;
+
+        let dir = CoincubeDirectory::new(
+            std::env::temp_dir().join(format!("coincube-taproot-cta-{}", uuid::Uuid::new_v4())),
+        );
+        let cfg = Config {
+            coincube_directory: dir.clone(),
+            network: Some(coincube_core::miniscript::bitcoin::Network::Bitcoin),
+        };
+        let (mut p, init) = pane::Pane::new(&cfg);
+        drop(init);
+        let task = p.update(
+            pane::Message::View(pane::ViewMessage::MigrateToP2wshVault),
+            &cfg,
+        );
+        let mut saw_cubes = false;
+        let mut saw_create_cube = false;
+        let mut stream = iced_runtime::task::into_stream(task).expect("migration emits tasks");
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(pane::Message::Tab(_, tab_msg)) = action {
+                if let tab::Message::Launch(home::Message::View(view_msg)) = *tab_msg {
+                    match view_msg {
+                        home::ViewMessage::GoToSection(home::HomeSection::Cubes) => {
+                            saw_cubes = true;
+                        }
+                        home::ViewMessage::ShowCreateCube(true) => saw_create_cube = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(saw_cubes, "must focus the Launcher Cubes section");
+        assert!(
+            saw_create_cube,
+            "must open Create Cube so the new P2WSH Vault gets its own Cube"
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }
