@@ -31,10 +31,12 @@ tests/e2e/run --qa-gui-mac2-preflight \
 ```
 
 The command verifies the Developer ID signature, launches a fresh profile for
-each chain, and checks the visible Recovery Kit entry from the running Desktop
-app. It disables Appium screenshots and screen recordings and sends only
-public navigation inputs. After a stale observation it can activate the exact
-bound window, then waits for a new native receipt before sending more input.
+each chain, opens and closes the Create Cube form, and checks the visible
+Recovery Kit entry from the running Desktop app. It disables Appium screenshots and screen recordings and sends only
+public navigation inputs. If Desktop replaces a receipt while the driver is
+reading it, the driver polls for a fresh one. After a stale observation it can
+activate the exact bound window and wait for a new native receipt before
+sending more input.
 Its result covers public Restore from File and Restore from Connect entry.
 The live restore, funding, Pixel signing, broadcast and txid checks still
 require `--qa-flow` and a complete protected session.
