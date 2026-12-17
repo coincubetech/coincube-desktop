@@ -1,4 +1,6 @@
 import errno
+import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -78,3 +80,37 @@ def test_mac2_waits_for_delayed_webdriveragent_shutdown(monkeypatch):
     monkeypatch.setattr(mac2_public.time, "sleep", delays.append)
     mac2_public.wait_for_closed_listeners(1234, 5678)
     assert delays == [0.2]
+
+
+@pytest.mark.parametrize("replace_on_stat", [1, 2])
+def test_mac2_retries_an_atomically_replaced_receipt(tmp_path, monkeypatch, replace_on_stat):
+    current = tmp_path / mac2_public.RECEIPT
+    replacement = tmp_path / "next.json"
+    for sequence, path in enumerate((current, replacement), start=1):
+        path.write_text(json.dumps({"version": 1, "sequence": sequence, "layout": {}}))
+        path.chmod(0o600)
+    fstat = os.fstat
+    calls = 0
+
+    def replace_while_open(fd):
+        nonlocal calls
+        calls += 1
+        if calls == replace_on_stat:
+            replacement.replace(current)
+        return fstat(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mac2_public.os, "fstat", replace_while_open)
+        stale = mac2_public.read_observation(tmp_path)
+    assert stale is None
+    assert mac2_public.read_observation(tmp_path)["sequence"] == 2
+
+
+def test_mac2_refuses_a_hard_linked_receipt(tmp_path):
+    current = tmp_path / mac2_public.RECEIPT
+    current.write_text(json.dumps({"version": 1, "sequence": 1, "layout": {}}))
+    current.chmod(0o600)
+    os.link(current, tmp_path / "alias.json")
+
+    with pytest.raises(mac2_public.Blocked, match="observation file is not private"):
+        mac2_public.read_observation(tmp_path)

@@ -54,11 +54,19 @@ def read_observation(profile):
         info = os.fstat(stream.fileno())
         if not (
             stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink <= 1
             and 0 < info.st_size <= 4096
         ):
             raise Blocked("The control observation file is not private.")
+        # A new receipt can atomically replace the open file during either stat.
+        if info.st_nlink == 0:
+            return None
         raw = stream.read(4097)
+        links = os.fstat(stream.fileno()).st_nlink
+        if links == 0:
+            return None
+        if links != 1:
+            raise Blocked("The control observation file is not private.")
     if len(raw) != info.st_size:
         raise Blocked("The control observation changed while being read.")
     receipt = json.loads(raw)
@@ -271,6 +279,8 @@ def restore_entry(driver, chain):
         ("close_preferences", "preferences", ("choose_testnet",)),
         ("open_network_menu", "choose_testnet", ("network_menu",)),
         (select, "network_menu", ("launcher",), lambda x: x["chain"] == chain_code),
+        ("create_cube", "launcher", ("create_form",), lambda x: x["chain"] == chain_code),
+        ("close_create", "create_form", ("launcher",), lambda x: x["chain"] == chain_code),
         ("open_restore", "launcher", ("restore_hub",)),
     )
     if chain == "testnet4":
