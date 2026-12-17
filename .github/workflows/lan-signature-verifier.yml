@@ -63,9 +63,20 @@ jobs:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
       # Build settings compiled into the binary (API URL, passkey flags).
-      # contrib/release/build.env is their single source of truth.
+      # contrib/release/build.env is their single source of truth. The loader
+      # comes from this workflow's revision: a PR head checked out above may
+      # predate it (it then loads this revision's file).
+      - name: Fetch build-settings loader
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-build-env
+          sparse-checkout: |
+            .github/actions/load-build-env
+            contrib/release
+          persist-credentials: false
       - name: Load build settings
-        uses: ./.github/actions/load-build-env
+        uses: ./.ci-build-env/.github/actions/load-build-env
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.97.1

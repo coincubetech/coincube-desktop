@@ -1,13 +1,16 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import load_build_env  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).with_name("load_build_env.py")
 GOOD = (
     "# comment\n\n"
@@ -91,6 +94,61 @@ class CliTests(unittest.TestCase):
             ["bash", "-c", f'eval "$({sys.executable} {SCRIPT} --shell)" && echo "$COINCUBE_API_URL"'],
             check=True, capture_output=True, text=True)
         self.assertEqual(result.stdout.strip(), "https://api.coincube.io")
+
+
+class WorkflowLoaderTests(unittest.TestCase):
+    def test_lan_signature_verifier_fetches_loader_from_workflow_revision(self):
+        workflow = (REPO_ROOT / ".github/workflows/lan-signature-verifier.yml").read_text()
+        self.assertNotIn("uses: ./.github/actions/load-build-env", workflow)
+        verify_idx = workflow.index("name: Verify exact checked-out revision")
+        fetch_idx = workflow.index("ref: ${{ github.workflow_sha }}")
+        path_idx = workflow.index("path: .ci-build-env")
+        load_idx = workflow.index("uses: ./.ci-build-env/.github/actions/load-build-env")
+        tests_idx = workflow.index("phone_signer::signature_tests")
+        self.assertLess(verify_idx, fetch_idx)
+        self.assertLess(fetch_idx, path_idx)
+        self.assertLess(path_idx, load_idx)
+        self.assertLess(load_idx, tests_idx)
+
+    def test_action_falls_back_when_checked_out_root_predates_build_env(self):
+        action_src = REPO_ROOT / ".github/actions/load-build-env/action.yml"
+        lines = action_src.read_text().splitlines()
+        run_idx = lines.index("      run: |")
+        script = textwrap.dedent("\n".join(lines[run_idx + 1:])) + "\n"
+
+        with tempfile.TemporaryDirectory() as d:
+            workspace = Path(d)
+            loader_root = workspace / ".ci-build-env"
+            action_dir = loader_root / ".github/actions/load-build-env"
+            release_dir = loader_root / "contrib/release"
+            action_dir.mkdir(parents=True)
+            release_dir.mkdir(parents=True)
+            shutil.copy2(action_src, action_dir / "action.yml")
+            shutil.copy2(REPO_ROOT / "contrib/release/build.env", release_dir / "build.env")
+            shutil.copy2(SCRIPT, release_dir / "load_build_env.py")
+
+            github_env = workspace / "github_env"
+            github_env.write_text("")
+            env = dict(
+                os.environ,
+                GITHUB_ACTION_PATH=str(action_dir),
+                GITHUB_ENV=str(github_env),
+                ROOT=".",
+            )
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("::warning::", result.stdout)
+            expected = load_build_env.parse((REPO_ROOT / "contrib/release/build.env").read_text())
+            self.assertEqual(
+                github_env.read_text().splitlines(),
+                [f"{k}={v}" for k, v in expected.items()],
+            )
 
 
 if __name__ == "__main__":
