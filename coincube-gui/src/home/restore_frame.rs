@@ -27,41 +27,61 @@ pub(crate) fn import_steps() -> &'static [&'static str] {
     &["Cube", "Backup", "Source", "Keys", "Review", "Scan", "Done"]
 }
 
+fn stepper_row<'a, M: 'a>(steps: &[&'static str], active: usize) -> Row<'a, M> {
+    steps.iter().enumerate().fold(
+        Row::new().spacing(10).align_y(Alignment::Center),
+        |row, (index, label)| {
+            let current = index == active;
+            let done = index < active;
+            let number = step_number(index, current, done);
+            let step = Row::new()
+                .spacing(13)
+                .align_y(Alignment::Center)
+                .push(number)
+                .push(
+                    p2_regular(localized_copy(label))
+                        .size(13)
+                        .style(move |theme| {
+                            if current || done {
+                                theme::text::primary(theme)
+                            } else {
+                                theme::text::secondary(theme)
+                            }
+                        }),
+                );
+            if index + 1 < steps.len() {
+                row.push(
+                    Row::new()
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .push(step)
+                        .push(rule(20.0, 1.0)),
+                )
+            } else {
+                row.push(step)
+            }
+        },
+    )
+}
+
 /// The step strip (P-Restore `.steps`): 24px numbered circles with the
 /// label 13px to their right, joined by 20px rules. The current step is
 /// ringed in accent on the selected fill; a completed one is ringed good and
 /// shows a check in place of its number; a step ahead is ringed in line ink
 /// with a muted label.
 pub(crate) fn stepper<'a, M: 'a>(steps: &[&'static str], active: usize) -> Element<'a, M> {
-    steps
-        .iter()
-        .enumerate()
-        .fold(
-            Row::new().spacing(10).align_y(Alignment::Center),
-            |row, (index, label)| {
-                let current = index == active;
-                let done = index < active;
-                let number = step_number(index, current, done);
-                let row = row.push(
-                    Row::new()
-                        .spacing(13)
-                        .align_y(Alignment::Center)
-                        .push(number)
-                        .push(p2_regular(*label).size(13).style(move |theme| {
-                            if current || done {
-                                theme::text::primary(theme)
-                            } else {
-                                theme::text::secondary(theme)
-                            }
-                        })),
-                );
-                if index + 1 < steps.len() {
-                    row.push(rule(20.0, 1.0))
-                } else {
-                    row
-                }
-            },
-        )
+    stepper_row(steps, active).into()
+}
+
+/// Same strip as [`stepper`], wrapping onto centred lines when the available
+/// width is narrower than the full row (for example Create Vault's 8- or
+/// 9-step strip in a narrow window or longer translation). Each step keeps
+/// its trailing rule attached so a wrapped line never starts with a bare rule.
+pub(crate) fn wrapping_stepper<'a, M: 'a>(steps: &[&'static str], active: usize) -> Element<'a, M> {
+    stepper_row(steps, active)
+        .wrap()
+        .vertical_spacing(10)
+        .align_x(iced::alignment::Horizontal::Center)
         .into()
 }
 
@@ -570,6 +590,157 @@ pub(crate) fn nav_style(
     }
 }
 
+/// An Overview row's style: no fill and no outline at rest, the hover fill
+/// under the pointer, on a 10px corner.
+pub(crate) fn hub_row_style(
+    theme: &theme::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    use iced::widget::button::Status;
+    iced::widget::button::Style {
+        background: matches!(status, Status::Hovered | Status::Pressed)
+            .then_some(iced::Background::Color(theme.colors.shell.hover)),
+        text_color: theme.colors.shell.ink,
+        border: iced::Border {
+            radius: 10.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// The tone of a note's icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteTone {
+    Plain,
+    Warn,
+    Bad,
+}
+
+/// A note (`.note`): a filled box with no outline, and an icon in the
+/// tone's colour. With `titled`, the message's first sentence is the note's
+/// title and the rest its detail, as the design's alerts read.
+pub(crate) fn note<'a, M: 'a>(tone: NoteTone, message: String, titled: bool) -> Element<'a, M> {
+    let glyph = match tone {
+        NoteTone::Plain => coincube_ui::icon::tooltip_icon(),
+        NoteTone::Warn => coincube_ui::icon::exclamation_circle_icon(),
+        NoteTone::Bad => coincube_ui::icon::x_circle_icon(),
+    }
+    .size(16)
+    .style(move |theme: &theme::Theme| iced::widget::text::Style {
+        color: Some(match tone {
+            NoteTone::Plain => theme.colors.shell.muted,
+            NoteTone::Warn => theme.colors.shell.warn,
+            NoteTone::Bad => theme.colors.shell.bad,
+        }),
+    });
+    let text = match message.split_once(". ").filter(|_| titled) {
+        Some((title, detail)) => Column::new()
+            .spacing(2)
+            .push(coincube_ui::component::text::p2_bold(format!("{title}.")))
+            .push(p2_regular(detail.to_owned()).style(theme::text::secondary)),
+        None => Column::new().push(p2_regular(message).style(if titled {
+            theme::text::primary
+        } else {
+            theme::text::secondary
+        })),
+    };
+    Container::new(
+        Row::new()
+            .spacing(10)
+            .align_y(Alignment::Start)
+            .push(glyph)
+            .push(text.width(Length::Fill)),
+    )
+    .padding([11, 13])
+    .width(Length::Fill)
+    // Inside the panel-filled sheet: the page fill sets it apart (R4).
+    .style(theme::card::inset)
+    .into()
+}
+
+/// A Recovery Kit file's card (`.file`): its name, what it holds, and the
+/// way to pick another.
+pub(crate) fn kit_file_card<'a, M: 'a>(
+    name: String,
+    meta: Option<String>,
+    action: Option<Element<'a, M>>,
+) -> Element<'a, M> {
+    let tile = Container::new(
+        coincube_ui::component::text::caption("KIT").font(coincube_ui::font::SEMIBOLD),
+    )
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(40.0))
+    .center_x(Length::Fixed(38.0))
+    .center_y(Length::Fixed(40.0))
+    .style(|theme: &theme::Theme| iced::widget::container::Style {
+        background: Some(iced::Background::Color(theme.colors.shell.panel)),
+        text_color: Some(theme.colors.shell.muted),
+        border: iced::Border {
+            radius: 6.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    Container::new(
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(tile)
+            .push(
+                Column::new()
+                    .spacing(3)
+                    .width(Length::Fill)
+                    .push(coincube_ui::component::text::p2_medium(name))
+                    .push(meta.map(|meta| {
+                        coincube_ui::component::text::caption(meta).style(theme::text::secondary)
+                    })),
+            )
+            .push(action),
+    )
+    .padding([12, 14])
+    .width(Length::Fill)
+    .style(theme::card::inset)
+    .into()
+}
+
+/// A Connect network name as the app shows it, or the name itself when
+/// this build does not know the network.
+pub(crate) fn network_label(api: &str) -> String {
+    ChainId::from_api_str(api).map_or_else(|| api.to_owned(), |chain| chain.label().to_owned())
+}
+
+/// What a kit file says it holds, for its card: "Master seed and wallet
+/// descriptor · Bitcoin · Dec 02, 2026". Read from the plain header, so a
+/// claim until the password opens the kit. The header says whether the kit
+/// has a wallet part, not whether that part is a Vault or an imported
+/// wallet, so the card names neither. A date that does not read is left
+/// out, with its separator.
+pub(crate) fn kit_file_meta(header: &crate::services::recovery::KitFileHeader) -> String {
+    let holds = if header.includes_wallet_descriptor {
+        localized_copy("Master seed and wallet descriptor")
+    } else {
+        localized_copy("Master seed only")
+    };
+    let date = chrono::DateTime::parse_from_rfc3339(&header.created_at)
+        .ok()
+        .map(|made| {
+            let local = made.with_timezone(&chrono::Local);
+            local
+                .format(&coincube_ui::locale::date_pattern("%b %d, %Y", &local))
+                .to_string()
+        });
+    vec![
+        Some(holds.to_owned()),
+        Some(network_label(&header.network)),
+        date,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 /// A full-width horizontal rule.
 pub(crate) fn full_rule<'a, M: 'a>() -> Element<'a, M> {
     Container::new(Space::new())
@@ -632,6 +803,38 @@ pub(crate) async fn rendered_bounds<M>(
         .as_widget_mut()
         .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
     find.1
+}
+
+/// A view's layout in a `width`×`height` window, for tests that measure
+/// where its parts land.
+#[cfg(test)]
+pub(crate) async fn layout_at<M>(
+    element: Element<'_, M>,
+    width: f32,
+    height: f32,
+) -> iced::advanced::layout::Node {
+    use iced::advanced::{layout, renderer::Headless, widget::Tree};
+
+    for bytes in coincube_ui::font::load() {
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(bytes);
+    }
+    let renderer = <iced::Renderer as Headless>::new(
+        coincube_ui::font::REGULAR,
+        iced::Pixels(14.0),
+        Some("tiny-skia"),
+    )
+    .await
+    .expect("software renderer");
+    let mut element = element;
+    let mut tree = Tree::new(element.as_widget());
+    element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, height)),
+    )
 }
 
 /// Every text a view lays out at 1440×900, in tree order.

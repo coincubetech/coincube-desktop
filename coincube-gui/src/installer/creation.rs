@@ -234,6 +234,7 @@ pub(crate) mod tests {
         for chain in Chain::ALL {
             let input = input_for_chain(chain);
             let prepared = validate(&input).unwrap();
+            assert!(prepared.descriptor.to_string().starts_with("wsh("));
             let mainnet = matches!(chain, Chain::Bitcoin | Chain::BitcoinBlake2b);
             assert!(prepared.descriptor.all_xpubs_net_is(if mainnet {
                 Network::Bitcoin

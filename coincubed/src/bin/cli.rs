@@ -172,24 +172,29 @@ fn main() {
         match serde_json::from_slice::<Json>(&raw_response) {
             Ok(response) => {
                 if response.get("id") == request.get("id") {
-                    if raw {
-                        print!("{}", response);
-                    } else if let Some(r) = response.get("result") {
-                        println!("{:#}", serde_json::json!({ "result": r }));
-                    } else if let Some(e) = response.get("error") {
-                        println!("{:#}", serde_json::json!({ "error": e }));
-                    } else {
-                        log::warn!(
-                            "coincubed response doesn't contain result or error: '{}'",
-                            response
-                        );
-                        println!("{:#}", response);
-                    }
+                    print_rpc_response(response, raw);
                     return;
                 }
             }
             Err(_) => continue,
         }
+    }
+}
+
+#[cfg(unix)]
+fn print_rpc_response(response: Json, raw: bool) {
+    if raw {
+        print!("{}", response);
+    } else if let Some(r) = response.get("result") {
+        println!("{:#}", serde_json::json!({ "result": r }));
+    } else if let Some(e) = response.get("error") {
+        println!("{:#}", serde_json::json!({ "error": e }));
+    } else {
+        log::warn!(
+            "coincubed response doesn't contain result or error: '{}'",
+            response
+        );
+        println!("{:#}", response);
     }
 }
 

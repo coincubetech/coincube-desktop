@@ -219,6 +219,28 @@ const DETAIL_RAIL_ID: &str = "tenshu.activity.detail.rail";
 /// `.dl` key and value: the label names what the value is.
 pub type Fact = (&'static str, String);
 
+/// Generated fallback title for an unlabelled Vault row, resolved in the active
+/// worldview and locale at render time so a retained `Activity::opened` row
+/// updates live when either device preference changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeneratedVaultTitle {
+    Incoming(crate::chain::ChainId),
+    Received(crate::chain::ChainId),
+    Sent(crate::chain::ChainId),
+    SelfTransfer,
+}
+
+impl GeneratedVaultTitle {
+    fn english(self) -> &'static str {
+        match self {
+            Self::Incoming(chain) => crate::chain::incoming_title(chain),
+            Self::Received(chain) => crate::chain::received_title(chain),
+            Self::Sent(chain) => crate::chain::sent_title(chain),
+            Self::SelfTransfer => "Self-transfer",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub id: String,
@@ -233,8 +255,9 @@ pub struct Entry {
     /// "payment settled".
     pub status_note: Option<&'static str>,
     pub title: String,
-    /// Vault fallback text is localized when shown, even for a retained row.
-    generated_vault_title: bool,
+    /// Vault fallback text is resolved in the active worldview and locale when
+    /// shown, even for a retained row.
+    generated_vault_title: Option<GeneratedVaultTitle>,
     /// The amount's figure, grouped by thousands (`4,200`), unsigned.
     pub amount: String,
     /// The amount's unit (`.u`): "SATS", "USDt", a token ticker.
@@ -413,10 +436,9 @@ fn spark_entry_facts(
 
 impl Entry {
     fn display_title(&self) -> &str {
-        if self.generated_vault_title {
-            localized_copy(&self.title)
-        } else {
-            &self.title
+        match self.generated_vault_title {
+            Some(kind) => localized_copy(kind.english()),
+            None => &self.title,
         }
     }
 
@@ -435,17 +457,17 @@ impl Entry {
             tx.outgoing_amount
         };
         let (label_key, label) = vault_entry_label(&tx);
-        let generated_vault_title = label.is_none();
+        let generated_vault_title = label.is_none().then(|| match direction {
+            DirectionFilter::Received if tx.time.is_none() => GeneratedVaultTitle::Incoming(chain),
+            DirectionFilter::Received => GeneratedVaultTitle::Received(chain),
+            DirectionFilter::Sent => GeneratedVaultTitle::Sent(chain),
+            _ => GeneratedVaultTitle::SelfTransfer,
+        });
         let title = label.unwrap_or_else(|| {
-            match direction {
-                DirectionFilter::Received if tx.time.is_none() => {
-                    crate::chain::incoming_title(chain)
-                }
-                DirectionFilter::Received => crate::chain::received_title(chain),
-                DirectionFilter::Sent => crate::chain::sent_title(chain),
-                _ => "Self-transfer",
-            }
-            .into()
+            generated_vault_title
+                .expect("unlabelled Vault row has a generated title")
+                .english()
+                .into()
         });
         let status = if tx.time.is_some() {
             StatusFilter::Confirmed
@@ -513,17 +535,13 @@ impl Entry {
 
     pub fn psbt(tx: SpendTx) -> Self {
         let txid = tx.psbt.unsigned_tx.compute_txid();
-        let sigs = tx.sigs.primary_path();
-        let signer_status = if sigs.sigs_count >= sigs.threshold {
-            format!(
-                "Ready for review · {} of {} signatures",
-                sigs.sigs_count, sigs.threshold
-            )
+        // Read as the PSBTs page reads it: ready on any path, or with each
+        // coin signed on a path of its own.
+        let (signed, threshold) = crate::app::view::vault::psbts::reported_progress(&tx);
+        let signer_status = if tx.counted_ready() {
+            format!("Ready for review · {signed} of {threshold} signatures")
         } else {
-            format!(
-                "Awaiting signatures · {} of {} collected",
-                sigs.sigs_count, sigs.threshold
-            )
+            format!("Awaiting signatures · {signed} of {threshold} collected")
         };
         Self {
             id: format!("vault:psbt:{txid}"),
@@ -532,7 +550,7 @@ impl Entry {
             timestamp: tx.updated_at.unwrap_or(0) as u64,
             direction: DirectionFilter::Sent,
             status: StatusFilter::Pending,
-            status_label: format!("{}/{} signed", sigs.sigs_count, sigs.threshold),
+            status_label: format!("{signed}/{threshold} signed"),
             status_note: None,
             title: tx
                 .labels
@@ -548,7 +566,7 @@ impl Entry {
             identifiers: Vec::new(),
             rail_details: None,
             label_key: Some(LabelItem::Txid(txid)),
-            generated_vault_title: false,
+            generated_vault_title: None,
             target: ActivityTarget::Psbt(tx),
             signer_status: Some(signer_status),
         }
@@ -670,7 +688,7 @@ impl Entry {
             identifiers,
             rail_details,
             label_key: None,
-            generated_vault_title: false,
+            generated_vault_title: None,
             target: ActivityTarget::Spark(payment),
             signer_status: None,
         }
@@ -1818,10 +1836,7 @@ fn identifier_row<'a>(index: usize, name: &'static str, value: &str) -> Element<
 /// with its signers instead.
 fn next_step(entry: &Entry, replaceable: bool) -> Option<&'static str> {
     match &entry.target {
-        ActivityTarget::Psbt(tx) => {
-            let path = tx.sigs.primary_path();
-            (path.sigs_count >= path.threshold).then_some("Review and broadcast")
-        }
+        ActivityTarget::Psbt(tx) => tx.counted_ready().then_some("Review and broadcast"),
         // The Vault screen offers a replacement only on a wallet that
         // supports it, while unconfirmed, and with a known fee (otherwise
         // coins may be missing).
@@ -2011,13 +2026,7 @@ fn push_detail_rail_disclosure<'a>(
 
 fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> Column<'a, Message> {
     let masked = cache.balance_amounts_masked();
-    let needs_signatures = matches!(
-        &entry.target,
-        ActivityTarget::Psbt(tx) if {
-            let path = tx.sigs.primary_path();
-            path.sigs_count < path.threshold
-        }
-    );
+    let needs_signatures = matches!(&entry.target, ActivityTarget::Psbt(tx) if !tx.counted_ready());
     let close = Action::new(
         DETAIL_CLOSE_ID,
         container(glyph::glyph(glyph::CLOSE, 18.0, glyph::muted))
@@ -2096,7 +2105,7 @@ fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> C
 
     // A PSBT still collecting signatures leads with its signers (`.dsec`).
     if let (true, ActivityTarget::Psbt(tx)) = (needs_signatures, &entry.target) {
-        let path = tx.sigs.primary_path();
+        let (signed, threshold) = crate::app::view::vault::psbts::reported_progress(tx);
         detail = detail
             .push(Space::new().height(Length::Fixed(20.0)))
             .push(words(
@@ -2116,20 +2125,17 @@ fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> C
             .push(rule::horizontal(1))
             .push(fact(
                 localized_copy("Required"),
-                format!("{} signatures", path.threshold),
+                format!("{} signatures", threshold),
                 false,
             ))
             .push(fact(
                 localized_copy("Collected"),
-                format!("{} signatures", path.sigs_count),
+                format!("{} signatures", signed),
                 false,
             ))
             .push(fact(
                 localized_copy("Remaining"),
-                format!(
-                    "{} signatures",
-                    path.threshold.saturating_sub(path.sigs_count)
-                ),
+                format!("{} signatures", threshold.saturating_sub(signed)),
                 false,
             ))
             .push(Space::new().height(Length::Fixed(16.0)))
@@ -2194,12 +2200,12 @@ fn detail_pane<'a>(activity: &'a Activity, entry: &Entry, cache: &'a Cache) -> C
         entry.signer_status.as_ref().filter(|_| !needs_signatures),
         &entry.target,
     ) {
-        let path = tx.sigs.primary_path();
+        let (signed, threshold) = crate::app::view::vault::psbts::reported_progress(tx);
         detail = detail.push(completed_psbt_disclosure(
             &entry.id,
             signer_status,
-            path.threshold,
-            path.sigs_count,
+            threshold,
+            signed,
         ));
     }
     detail
@@ -2576,6 +2582,37 @@ mod tests {
         view::shared::landing::capture,
     };
     use crate::chain::ChainId;
+
+    /// An unbroadcast spend's row reads the counts as the PSBTs page does:
+    /// fully signed on any path, or with each coin signed on a path of its
+    /// own, it is ready for review and not waiting for signatures.
+    #[test]
+    fn a_psbt_row_reads_the_counts_as_the_psbts_page_does() {
+        let mut tx = crate::app::state::vault::psbts::tests::spend_tx();
+        tx.status = crate::daemon::model::SpendStatus::Pending;
+        let threshold = tx.sigs.primary_path().threshold;
+
+        let entry = Entry::psbt(tx.clone());
+        assert_eq!(entry.status_label, format!("0/{threshold} signed"));
+        assert!(entry
+            .signer_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Awaiting signatures")));
+        assert_eq!(next_step(&entry, false), None);
+
+        tx.mixed_paths_ready = true;
+        assert!(tx.path_ready().is_none());
+        let entry = Entry::psbt(tx);
+        assert_eq!(
+            entry.status_label,
+            format!("{threshold}/{threshold} signed")
+        );
+        assert_eq!(
+            entry.signer_status.as_deref(),
+            Some(format!("Ready for review · {threshold} of {threshold} signatures").as_str())
+        );
+        assert_eq!(next_step(&entry, false), Some("Review and broadcast"));
+    }
 
     /// Activity fills the shell's content area below the top bar and its
     /// 1px rule.
@@ -3013,11 +3050,9 @@ mod tests {
     /// head's 1.25 line height is 32.5px tall; the old 22px title was 27.5.
     #[test]
     fn every_page_title_is_26px() {
-        use crate::app::menu::{CubeSettingsOption, CubeSubMenu};
         use crate::app::view::nav::shell::capture_tests;
         let expected = 26.0 * page_head::TITLE_LINE_HEIGHT;
         let cache = capture_tests::cache(false, BalancePrivacy::Shown);
-        let settings = Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::General));
         let activity = Activity::new(None, crate::chain::ChainId::Bitcoin);
         for (appearance, theme) in [
             ("dark", coincube_ui::theme::Theme::dark()),
@@ -3047,13 +3082,6 @@ mod tests {
                             &cache, None,
                         )
                         .view(crate::app::view::page_gutter),
-                    ),
-                    (
-                        "Settings",
-                        "Settings",
-                        crate::app::view::settings::frame::page_head(&settings, &cache)
-                            .expect("a Settings route has a head")
-                            .view(crate::app::view::page_gutter),
                     ),
                     (
                         "Activity",
@@ -3836,6 +3864,158 @@ mod tests {
                 ..Default::default()
             };
             assert!(filters.includes(&entry), "{:?}", chain);
+        }
+    }
+
+    /// Activity's generated Vault titles (`Incoming`, `Received`, `Sent`)
+    /// follow the selected worldview in English and Spanish, keep the technical
+    /// rail and user-authored labels untouched, and update live even for a
+    /// retained `Activity::opened` row after a worldview switch.
+    #[test]
+    fn vault_activity_titles_follow_the_worldview_live() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai, Suitcoiner};
+        use coincube_ui::locale::{render_in as in_language, Language};
+
+        let sent = outgoing_vault_payment();
+        let incoming =
+            HistoryTransaction::new(sent.tx.clone(), None, None, vec![], vec![0], sent.network);
+        let received = HistoryTransaction::new(
+            sent.tx.clone(),
+            Some(104),
+            Some(1_760_000_000),
+            vec![],
+            vec![0],
+            sent.network,
+        );
+        let mut labelled = incoming.clone();
+        labelled.labels.insert(
+            labelled.txid.to_string(),
+            "Incoming Bitcoin Blake2b".to_owned(),
+        );
+
+        for (chain, mode, coin) in [
+            (ChainId::BitcoinBlake2b, Samurai, "Bitcoin Blake2b"),
+            (ChainId::BitcoinBlake2b, Suitcoiner, "LukeCoin"),
+            (ChainId::BitcoinBlake2b, Luke, "Bitcoin"),
+            (ChainId::Bitcoin, Luke, "Spamcoin"),
+            (
+                ChainId::BitcoinBlake2bTestnet4,
+                Suitcoiner,
+                "Bitcoin Blake2b",
+            ),
+            (ChainId::BitcoinBlake2bTestnet4, Luke, "Bitcoin Blake2b"),
+        ] {
+            coincube_ui::worldview_copy::render_in(mode, || {
+                let inc = Entry::vault(incoming.clone(), chain);
+                let rec = Entry::vault(received.clone(), chain);
+                let out = Entry::vault(sent.clone(), chain);
+                let custom = Entry::vault(labelled.clone(), chain);
+                assert_eq!(shown_title(&inc, false), format!("Incoming {coin}"));
+                assert_eq!(shown_title(&rec, false), format!("Received {coin}"));
+                assert_eq!(shown_title(&out, false), format!("Sent {coin}"));
+                assert_eq!(shown_title(&custom, false), "Incoming Bitcoin Blake2b");
+                assert_eq!(inc.rail, crate::chain::onchain_rail(chain));
+                in_language(Language::Spanish, || {
+                    assert_eq!(shown_title(&inc, false), format!("{coin} entrante"));
+                    assert_eq!(shown_title(&rec, false), format!("{coin} recibido"));
+                    assert_eq!(shown_title(&out, false), format!("{coin} enviado"));
+                    assert_eq!(shown_title(&custom, false), "Incoming Bitcoin Blake2b");
+                });
+            });
+        }
+
+        // Open an unconfirmed Blake2b Vault row in Samurai so `activity.opened`
+        // retains the snapshot, then clear the loaded rows so the detail pane
+        // falls back to `activity.opened`. Switching worldviews must update the
+        // rendered detail title and search filter live without rebuilding it.
+        let mut cache = Cache {
+            has_vault: true,
+            fiat_chain: ChainId::BitcoinBlake2b,
+            ..Cache::default()
+        };
+        cache.balance_privacy = Some(crate::app::state::preferences::BalancePrivacyChrome {
+            privacy: crate::app::state::preferences::BalancePrivacy::Shown,
+            busy: false,
+            interactive: false,
+        });
+        let mut activity = Activity::new(None, ChainId::BitcoinBlake2b);
+        let id = Entry::vault(incoming.clone(), ChainId::BitcoinBlake2b).id;
+        drop(activity.update(
+            None,
+            &cache,
+            AppMessage::ActivityVaultLoaded(0, Ok((vec![incoming], false))),
+        ));
+        coincube_ui::worldview_copy::render_in(Samurai, || {
+            drop(activity.update(
+                None,
+                &cache,
+                AppMessage::View(Message::Activity(ActivityMessage::Open(id.clone()))),
+            ));
+        });
+        // Simulate a subsequent failed reload clearing the feed while the
+        // retained `opened` entry still owns the detail pane.
+        drop(activity.update(
+            None,
+            &cache,
+            AppMessage::ActivityVaultLoaded(0, Ok((vec![], false))),
+        ));
+        assert!(activity.opened.is_some());
+
+        for (mode, language, expected, absent, query) in [
+            (
+                Suitcoiner,
+                Language::English,
+                "Incoming LukeCoin",
+                "Incoming Bitcoin Blake2b",
+                "lukecoin",
+            ),
+            (
+                Suitcoiner,
+                Language::Spanish,
+                "LukeCoin entrante",
+                "Bitcoin Blake2b entrante",
+                "lukecoin",
+            ),
+            (
+                Luke,
+                Language::English,
+                "Incoming Bitcoin",
+                "Incoming Bitcoin Blake2b",
+                "incoming bitcoin",
+            ),
+        ] {
+            let page = in_language(language, || {
+                coincube_ui::worldview_copy::render_in(mode, || {
+                    let filters = Filters {
+                        search: query.into(),
+                        ..Default::default()
+                    };
+                    assert!(
+                        filters.includes(activity.opened.as_ref().expect("opened")),
+                        "{:?} {:?} ({})",
+                        mode,
+                        language,
+                        query
+                    );
+                    capture::inspect_full_window(
+                        "activity-opened-worldview-live",
+                        render(&activity, &cache),
+                        (1440, 900),
+                        "dark",
+                        coincube_ui::theme::Theme::dark(),
+                    )
+                })
+            });
+            assert!(
+                page.contains(expected),
+                "{mode:?} {language:?}: {:?}",
+                page.text
+            );
+            assert!(
+                !page.contains(absent),
+                "{mode:?} {language:?}: {:?}",
+                page.text
+            );
         }
     }
 

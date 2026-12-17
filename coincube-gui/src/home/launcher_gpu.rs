@@ -1583,7 +1583,7 @@ mod tests {
             imported_bitcoin: false,
             spark: false,
             passkey: false,
-            backup: BackupMark::Confirmed,
+            backup: BackupMark::Clear,
             ghost: None,
         };
         let svg = rest_face_svg(Face::Top, marks, false).unwrap();
@@ -1628,7 +1628,6 @@ mod tests {
                 FaceText {
                     name: &format!("Budget {i}"),
                     lock: "Locked",
-                    backup: "Recorded",
                     connect: "Signed in",
                     wallets: "Vault",
                     passkey: false,
@@ -1652,13 +1651,12 @@ mod tests {
             imported_bitcoin: false,
             spark: false,
             passkey: false,
-            backup: BackupMark::NotConfirmed,
+            backup: BackupMark::Attention,
             ghost: None,
         };
         let text = FaceText {
             name: "Everyday",
             lock: "Locked",
-            backup: "Not confirmed",
             connect: "Signed out",
             wallets: "Spark",
             passkey: false,
@@ -1718,7 +1716,7 @@ mod tests {
             imported_bitcoin: false,
             spark: true,
             passkey: false,
-            backup: BackupMark::Confirmed,
+            backup: BackupMark::Clear,
             ghost: None,
         };
         let ghost = CubeMarks::ghost(ChainId::Bitcoin, launcher_scene::Ghost::Unrestorable);

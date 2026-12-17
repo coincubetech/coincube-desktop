@@ -192,8 +192,9 @@ impl Activity {
             .filter(|tx| tx.status == SpendStatus::Pending)
         {
             // Ready as the PSBTs page reads it: any spending path complete,
-            // a recovery path included.
-            if tx.path_ready().is_some() {
+            // a recovery path included, or every coin complete on a path of
+            // its own.
+            if tx.counted_ready() {
                 summary.ready += 1;
             } else {
                 summary.awaiting += 1;
@@ -992,6 +993,18 @@ pub(crate) mod tests {
             view::activity::DraftSummary {
                 awaiting: 1,
                 ready: 1
+            }
+        );
+        // So does one whose coins are each signed on a path of their own.
+        let mut across_paths = draft();
+        across_paths.mixed_paths_ready = true;
+        assert!(across_paths.path_ready().is_none());
+        activity.psbts.push(across_paths);
+        assert_eq!(
+            activity.vault_drafts(),
+            view::activity::DraftSummary {
+                awaiting: 1,
+                ready: 2
             }
         );
     }

@@ -2,22 +2,14 @@ use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 use iced::{Alignment, Length};
 
-use coincube_ui::{
-    color,
-    component::{
-        button, collapse,
-        text::{text, Text},
-    },
-    icon, theme,
-    widget::*,
-};
+use coincube_ui::{color, component::button, icon, widget::*};
 
 use crate::installer::{
     descriptor::Path,
     message::{self, Message},
     view::{
         editor::{
-            define_descriptor_advanced_settings, defined_key, path,
+            defined_key, path,
             template::diagram::{PolicyRow, Timelock},
             undefined_key,
         },
@@ -58,8 +50,6 @@ pub fn custom_template_description(
 #[allow(clippy::too_many_arguments)]
 pub fn custom_template<'a>(
     progress: (usize, usize),
-    use_taproot: bool,
-    allow_taproot: bool,
     primary_path: &'a Path,
     recovery_paths: &mut dyn Iterator<Item = (usize, &'a Path)>,
     safety_net_path: Option<(usize, &'a Path)>,
@@ -73,39 +63,11 @@ pub fn custom_template<'a>(
         Column::new()
             .align_x(Alignment::Start)
             .max_width(1000.0)
-            .push(collapse::Collapse::new(
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapse_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                || {
-                    Button::new(
-                        Row::new()
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .push(text(localized_copy("Advanced settings")).small().bold())
-                            .push(icon::collapsed_icon()),
-                    )
-                    .style(theme::button::transparent)
-                },
-                move || define_descriptor_advanced_settings(use_taproot, allow_taproot),
-            ))
-            .push(custom_primary_path_section(
-                use_taproot,
-                primary_path,
-                prim_keys_fixed,
-            ))
+            .push(custom_primary_path_section(primary_path, prim_keys_fixed))
             .push(recovery_paths.into_iter().enumerate().fold(
                 Column::new().spacing(20),
                 |col, (i, (p_idx, p))| {
                     col.push(custom_recovery_path_section(
-                        use_taproot,
                         num_non_primary_paths,
                         i,
                         p_idx,
@@ -128,12 +90,7 @@ pub fn custom_template<'a>(
                     .spacing(10),
             )
             .push(safety_net_path.map(|(sn_index, sn_path)| {
-                custom_safety_net_path_section(
-                    use_taproot,
-                    num_non_primary_paths,
-                    sn_index,
-                    sn_path,
-                )
+                custom_safety_net_path_section(num_non_primary_paths, sn_index, sn_path)
             }))
             .spacing(20),
         true,
@@ -142,11 +99,7 @@ pub fn custom_template<'a>(
     )
 }
 
-fn custom_primary_path_section(
-    use_taproot: bool,
-    primary_path: &Path,
-    prim_keys_fixed: bool,
-) -> Element<'_, Message> {
+fn custom_primary_path_section(primary_path: &Path, prim_keys_fixed: bool) -> Element<'_, Message> {
     path(
         color::GREEN,
         Some("Primary spending option:".to_string()),
@@ -163,11 +116,6 @@ fn custom_primary_path_section(
                         &key.name,
                         color::GREEN,
                         "Primary key".to_string(),
-                        if use_taproot && !key.source.is_compatible_taproot() {
-                            Some("This device does not support Taproot")
-                        } else {
-                            None
-                        },
                         prim_keys_fixed,
                     )
                 } else {
@@ -187,7 +135,6 @@ fn custom_primary_path_section(
 }
 
 fn custom_recovery_path_section(
-    use_taproot: bool,
     num_non_primary_paths: usize,
     i: usize,
     p_idx: usize,
@@ -212,17 +159,7 @@ fn custom_recovery_path_section(
                 // and there is no safety net path.
                 let fixed = num_non_primary_paths < 2 && p.keys.len() < 2;
                 if let Some(key) = recovery_key {
-                    defined_key(
-                        &key.name,
-                        color::ORANGE,
-                        "Recovery key".to_string(),
-                        if use_taproot && !key.source.is_compatible_taproot() {
-                            Some("This device does not support Taproot")
-                        } else {
-                            None
-                        },
-                        fixed,
-                    )
+                    defined_key(&key.name, color::ORANGE, "Recovery key".to_string(), fixed)
                 } else {
                     undefined_key(
                         color::ORANGE,
@@ -245,7 +182,6 @@ fn custom_recovery_path_section(
 }
 
 fn custom_safety_net_path_section(
-    use_taproot: bool,
     num_non_primary_paths: usize,
     sn_index: usize,
     sn_path: &Path,
@@ -265,17 +201,7 @@ fn custom_safety_net_path_section(
                 // and there are no other recovery paths.
                 let fixed = num_non_primary_paths < 2 && sn_path.keys.len() < 2;
                 if let Some(key) = sn_key {
-                    defined_key(
-                        &key.name,
-                        color::WHITE,
-                        "Safety Net key".to_string(),
-                        if use_taproot && !key.source.is_compatible_taproot() {
-                            Some("This key source does not support Taproot")
-                        } else {
-                            None
-                        },
-                        fixed,
-                    )
+                    defined_key(&key.name, color::WHITE, "Safety Net key".to_string(), fixed)
                 } else {
                     undefined_key(
                         color::WHITE,

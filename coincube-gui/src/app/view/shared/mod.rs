@@ -2,6 +2,7 @@ pub mod activity_row;
 pub mod connect_control;
 pub mod feerate_picker;
 pub mod glyph;
+pub mod kit_badge;
 pub mod landing;
 pub mod payment_columns;
 pub mod picker;

@@ -441,10 +441,27 @@ fn reported_path(tx: &SpendTx) -> (&PathSpendInfo, bool) {
     (path, std::ptr::eq(path, tx.sigs.primary_path()))
 }
 
+/// Signatures collected and needed, as a row's meter shows them: those of
+/// the path the row reports. A spend signed across paths, each coin on a
+/// path of its own, is described by no one path's count and reads full.
+pub fn reported_progress(tx: &SpendTx) -> (usize, usize) {
+    let (path, _) = reported_path(tx);
+    if signed_across_paths(tx) {
+        (path.threshold, path.threshold)
+    } else {
+        (path.sigs_count.min(path.threshold), path.threshold)
+    }
+}
+
+/// Counted as fully signed with no one path counted on every coin.
+fn signed_across_paths(tx: &SpendTx) -> bool {
+    tx.mixed_paths_ready && tx.path_ready().is_none()
+}
+
 /// What a row says is next, and its tone.
 pub fn row_status(tx: &SpendTx) -> (String, Tone) {
     match tx.status {
-        SpendStatus::Pending if tx.path_ready().is_some() => {
+        SpendStatus::Pending if tx.counted_ready() => {
             (localized_copy("Ready to broadcast").to_string(), Tone::Good)
         }
         SpendStatus::Pending if !tx.signers().is_empty() => {
@@ -610,8 +627,10 @@ fn spend_tx_row<'a>(
 ) -> Element<'a, Message> {
     let closed = !is_open(&tx.status);
     let (status, tone) = row_status(tx);
-    let (path, primary) = reported_path(tx);
-    let signed = path.sigs_count.min(path.threshold);
+    let (_, primary) = reported_path(tx);
+    // Signed across paths: the meter reads full and the caption says why.
+    let across_paths = signed_across_paths(tx);
+    let (signed, threshold) = reported_progress(tx);
     let amount: Element<'_, Message> = if tx.is_send_to_self() {
         tt::label(localized_copy("Self-transfer")).into()
     } else if mask_amounts {
@@ -643,13 +662,17 @@ fn spend_tx_row<'a>(
                 Column::new()
                     .spacing(5)
                     .width(Length::FillPortion(3))
-                    .push(signature_pips(signed, path.threshold))
-                    .push(tt::caption(format!(
-                        "{} of {} · {}",
-                        signed,
-                        path.threshold,
-                        localized_copy(if primary { "Primary" } else { "Recovery" })
-                    ))),
+                    .push(signature_pips(signed, threshold))
+                    .push(tt::caption(if across_paths {
+                        localized_copy("Signed · more than one path").to_string()
+                    } else {
+                        format!(
+                            "{} of {} · {}",
+                            signed,
+                            threshold,
+                            localized_copy(if primary { "Primary" } else { "Recovery" })
+                        )
+                    })),
             )
             .push(
                 Column::new()

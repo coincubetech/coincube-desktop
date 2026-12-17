@@ -101,6 +101,13 @@ fn notice_field(english: &str) -> Cow<'_, str> {
             ));
         }
     }
+    if let Some(detail) = english.strip_prefix("Unexpected error: ") {
+        return Cow::Owned(format!(
+            "{} {}",
+            copy("Unexpected error:"),
+            notice_value(detail)
+        ));
+    }
     notice_value(english)
 }
 
@@ -112,6 +119,7 @@ fn notice_value(english: &str) -> Cow<'_, str> {
     // Interpolate only the original value. A diagnostic is never translated
     // by pattern unless the surrounding app-authored template matches.
     const TEMPLATES: &[(&str, &str, &str)] = &[
+        ("Wait ", " seconds before trying again.", "Espera {value} segundos antes de volver a intentarlo."),
         ("Too many incorrect PINs. Try again in ", "s.", "Demasiados intentos con un PIN incorrecto. Inténtalo de nuevo en {value} s."),
         ("Too many incorrect PINs. Try again in ", " minute(s).", "Demasiados intentos con un PIN incorrecto. Inténtalo de nuevo en {value} min."),
         ("Password must be at least ", " characters.", "La contraseña debe tener al menos {value} caracteres."),
@@ -307,6 +315,17 @@ mod tests {
             assert_eq!(
                 notice("SDK diagnostic 0x019af".into()),
                 "SDK diagnostic 0x019af"
+            );
+            assert_eq!(
+                notice(
+                    "Unexpected error: Bitcoin Blake2b is disabled. Check App preferences before reopening this Cube."
+                        .into()
+                ),
+                "Error inesperado: Bitcoin Blake2b está desactivado. Revisa Preferencias de la aplicación antes de volver a abrir este Cube."
+            );
+            assert_eq!(
+                notice("Unexpected error: raw diagnostic".into()),
+                "Error inesperado: raw diagnostic"
             );
         });
         assert_eq!(notice(error.to_owned()), error);

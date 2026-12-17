@@ -13,6 +13,10 @@ fn main() {
 
 #[cfg(feature = "integration-tests")]
 fn main() {
+    if cfg!(all(feature = "test-kdf", debug_assertions)) {
+        println!("{{\"ok\":false,\"network\":\"testnet4\",\"code\":\"test_kdf_forbidden\"}}");
+        std::process::exit(2);
+    }
     std::panic::set_hook(Box::new(|_| {}));
     match std::panic::catch_unwind(run::main).unwrap_or(Err("native_panic")) {
         Ok(value) => println!("{}", value),
@@ -1053,7 +1057,6 @@ mod run {
                     KeySetting {
                         name: "QA Master Signer".into(),
                         master_fingerprint: local_fp,
-                        provider_key: None,
                         is_border_wallet: false,
                         grid_seed_source: None,
                         replay_protected: None,
@@ -1065,7 +1068,6 @@ mod run {
                     KeySetting {
                         name: "QA Keychain".into(),
                         master_fingerprint: phone_fp,
-                        provider_key: None,
                         is_border_wallet: false,
                         grid_seed_source: None,
                         replay_protected: None,
@@ -1077,7 +1079,6 @@ mod run {
                     KeySetting {
                         name: "QA Border Wallet".into(),
                         master_fingerprint: border_fp,
-                        provider_key: None,
                         is_border_wallet: true,
                         grid_seed_source: Some(GridSeedSource::Independent),
                         replay_protected: None,

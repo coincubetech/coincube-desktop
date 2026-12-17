@@ -14,7 +14,7 @@
 //! transactions *with the witness the block commits to*. A txid commits to
 //! no witness, so this is the way to learn which signatures were confirmed.
 
-use std::{error, fmt};
+use std::{convert::TryFrom, error, fmt};
 
 use miniscript::bitcoin::{
     block::{Header, Version},
@@ -96,6 +96,24 @@ struct Extended {
     xor_key: [u8; 16],
     height: i32,
     mm_rhs: [u8; 32],
+}
+
+/// Validate a standalone extended header against its expected BTCB2 hash and height.
+/// This verifies serialization and identity, not proof of work or chain inclusion.
+pub fn verify_extended_header(
+    raw: &[u8],
+    expected: BlockHash,
+    height: u32,
+) -> Result<(), BlockError> {
+    let (header, size) = BlockHeader::parse(raw).ok_or(BlockError::Malformed)?;
+    let extended = header.extended.as_ref().ok_or(BlockError::Malformed)?;
+    if raw.len() != size || u32::try_from(extended.height).ok() != Some(height) {
+        return Err(BlockError::Malformed);
+    }
+    if header.block_hash(raw) != expected {
+        return Err(BlockError::WrongHash);
+    }
+    Ok(())
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -346,6 +364,33 @@ mod tests {
 
     fn hash(s: &str) -> BlockHash {
         BlockHash::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn public_wallet_header_requires_extended_encoding_exact_height_and_hash() {
+        let raw = Vec::<u8>::from_hex(FORK_HEADER).unwrap();
+        assert_eq!(
+            verify_extended_header(&raw, hash(FORK_HASH), 961640),
+            Ok(())
+        );
+        assert_eq!(
+            verify_extended_header(&raw[..80], hash(FORK_HASH), 961640),
+            Err(BlockError::Malformed)
+        );
+        assert_eq!(
+            verify_extended_header(&raw, hash(FORK_HASH), 961641),
+            Err(BlockError::Malformed)
+        );
+        assert_eq!(
+            verify_extended_header(&raw, BlockHash::all_zeros(), 961640),
+            Err(BlockError::WrongHash)
+        );
+        let mut trailing = raw;
+        trailing.push(0);
+        assert_eq!(
+            verify_extended_header(&trailing, hash(FORK_HASH), 961640),
+            Err(BlockError::Malformed)
+        );
     }
 
     #[test]

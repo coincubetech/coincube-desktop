@@ -154,10 +154,12 @@ pub enum RecoveredWalletBlob {
     Imported(super::imported::ImportedDescriptorBlob),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RecoveredKit {
     pub seed: Option<SeedBlob>,
     pub wallet: Option<RecoveredWalletBlob>,
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) qa_connect_kit_sha256: Option<String>,
 }
 
 /// Download and decrypt either supported wallet half without routing an
@@ -187,7 +189,21 @@ pub async fn fetch_and_decrypt_wallet_kit(
             &cube,
         )?)
     };
-    Ok(RecoveredKit { seed, wallet })
+    Ok(RecoveredKit {
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        qa_connect_kit_sha256: seed.as_ref().zip(wallet.as_ref()).map(|_| {
+            use coincube_core::miniscript::bitcoin::hashes::{sha256, Hash, HashEngine};
+            // Both fields have passed authenticated base64 decoding, so a NUL
+            // cannot occur inside either field. Hash the wire pair in seed order.
+            let mut engine = sha256::Hash::engine();
+            engine.input(kit.encrypted_cube_seed.as_bytes());
+            engine.input(b"\0");
+            engine.input(kit.encrypted_wallet_descriptor.as_bytes());
+            sha256::Hash::from_engine(engine).to_string()
+        }),
+        seed,
+        wallet,
+    })
 }
 
 pub fn decrypt_wallet_descriptor_blob(
@@ -713,6 +729,12 @@ mod integration_tests {
             .await
             .expect("wallet kit fetch+decrypt should succeed");
         mock.assert_hits(2);
+        #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+        {
+            use coincube_core::miniscript::bitcoin::hashes::{sha256, Hash};
+            let expected = sha256::Hash::hash(format!("{seed_ct}\0{desc_ct}").as_bytes());
+            assert_eq!(kit.qa_connect_kit_sha256, Some(expected.to_string()));
+        }
         assert_eq!(kit.seed.unwrap().cube.uuid, "cube-uuid");
         assert!(matches!(kit.wallet, Some(RecoveredWalletBlob::Vault(_))));
     }

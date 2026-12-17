@@ -116,8 +116,6 @@ impl error::Error for SignerError {}
 pub const MNEMONICS_FOLDER_NAME: &str = "mnemonics";
 /// Label embedded in the checksum portion of mnemonic filenames for master seeds.
 pub const MASTER_SEED_LABEL: &str = "master_";
-/// Legacy label kept for backward-compat reading of old Liquid-signer files.
-pub const LEGACY_LIQUID_SEED_LABEL: &str = "liquid_";
 
 /// A signer that keeps the key on the laptop. Based on BIP39.
 ///
@@ -525,18 +523,7 @@ impl MasterSigner {
         }
     }
 
-    /// Read mnemonics from datadir (with optional password for encrypted files).
-    /// To exclude Liquid/master-seed files, use [`Self::from_datadir_with_password_filtered`].
-    pub fn from_datadir_with_password(
-        datadir_root: &path::Path,
-        network: bitcoin::Network,
-        password: Option<&str>,
-        cube_id: &str,
-    ) -> Result<Vec<Self>, SignerError> {
-        Self::from_datadir_with_password_filtered(datadir_root, network, password, cube_id, false)
-    }
-
-    /// Read mnemonics from datadir, optionally filtering out Liquid-wallet and master-seed mnemonics.
+    /// Read mnemonics from datadir, optionally filtering out master-seed mnemonics.
     pub fn from_datadir_with_password_filtered(
         datadir_root: &path::Path,
         network: bitcoin::Network,
@@ -570,12 +557,10 @@ impl MasterSigner {
         for entry in mnemonic_paths {
             let path = entry.map_err(SignerError::MnemonicStorage)?.path();
 
-            // Skip Liquid and master-seed mnemonics when in vault-only mode.
+            // Skip master-seed mnemonics when in vault-only mode.
             if vault_only {
                 if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
-                    if filename.contains(&format!("-{}", LEGACY_LIQUID_SEED_LABEL))
-                        || filename.contains(&format!("-{}", MASTER_SEED_LABEL))
-                    {
+                    if filename.contains(&format!("-{}", MASTER_SEED_LABEL)) {
                         continue;
                     }
                 }
@@ -647,23 +632,6 @@ impl MasterSigner {
         Err(SignerError::SignerNotFound(target_fingerprint))
     }
 
-    /// Legacy method (backward compatible)
-    /// Loads all mnemonics from datadir without password
-    pub fn from_datadir(
-        datadir_root: &path::Path,
-        network: bitcoin::Network,
-    ) -> Result<Vec<Self>, SignerError> {
-        Self::from_datadir_with_password_filtered(datadir_root, network, None, "", false)
-    }
-
-    /// Load only Vault mnemonics (skip Liquid wallet mnemonics)
-    pub fn from_datadir_vault_only(
-        datadir_root: &path::Path,
-        network: bitcoin::Network,
-    ) -> Result<Vec<Self>, SignerError> {
-        Self::from_datadir_with_password_filtered(datadir_root, network, None, "", true)
-    }
-
     /// The BIP39 mnemonics from which the master key of this signer is derived.
     ///
     /// Length is 12 for both creation paths — [`Self::generate`] and
@@ -696,33 +664,6 @@ impl MasterSigner {
         secp: &secp256k1::Secp256k1<impl secp256k1::Signing>,
     ) -> bip32::Fingerprint {
         self.master_xpriv.fingerprint(secp)
-    }
-
-    /// Derive the SLIP-0077 master blinding key for Liquid/Elements confidential transactions.
-    /// Returns the 32-byte master blinding key derived from the BIP39 seed.
-    pub fn slip77_master_blinding_key(&self) -> [u8; 32] {
-        use bitcoin::hashes::{sha512, Hash, HashEngine, Hmac, HmacEngine};
-
-        // Get BIP39 seed (without passphrase)
-        let seed = self.mnemonic.to_seed("");
-
-        // Step 1: Derive SLIP-0021 root node
-        // root = HMAC-SHA512(key="Symmetric key seed", msg=seed)
-        let mut engine = HmacEngine::<sha512::Hash>::new(b"Symmetric key seed");
-        engine.input(&seed);
-        let root = Hmac::<sha512::Hash>::from_engine(engine);
-        let root_bytes = root.as_byte_array();
-        // Step 2: Derive SLIP-0077 node from root
-        // The derivation uses root[0:32] as the key and "\x00SLIP-0077" as the message
-        // The \x00 prefix is required by SLIP-0021 for child derivation
-        let mut engine = HmacEngine::<sha512::Hash>::new(&root_bytes[..32]);
-        engine.input(b"\x00SLIP-0077");
-        let node = Hmac::<sha512::Hash>::from_engine(engine);
-        let node_bytes = node.as_byte_array();
-        // Step 3: Master blinding key is bytes [32:64] of the node (the "chain code" portion)
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&node_bytes[32..64]);
-        result
     }
 
     /// Reconstructs an equivalent signer by re-deriving from this signer's mnemonic.
@@ -1493,12 +1434,17 @@ mod tests {
                 signer.words()
             })
             .collect();
-        let words_read: HashSet<_> =
-            MasterSigner::from_datadir_with_password(&tmp_dir, network, Some("1234"), "cube-a")
-                .unwrap()
-                .into_iter()
-                .map(|signer| signer.words())
-                .collect();
+        let words_read: HashSet<_> = MasterSigner::from_datadir_with_password_filtered(
+            &tmp_dir,
+            network,
+            Some("1234"),
+            "cube-a",
+            false,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|signer| signer.words())
+        .collect();
         assert_eq!(words_set, words_read);
 
         fs::remove_dir_all(tmp_dir).unwrap();

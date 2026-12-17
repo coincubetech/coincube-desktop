@@ -207,6 +207,23 @@ impl NetworkAnchor {
     }
 }
 
+async fn read_anchor_body(mut response: reqwest::Response) -> Result<Vec<u8>, NetworkStatusError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_ANCHOR_BODY_BYTES as u64)
+    {
+        return Err(NetworkStatusError::InvalidResponse);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(CoincubeError::from)? {
+        if chunk.len() > MAX_ANCHOR_BODY_BYTES.saturating_sub(bytes.len()) {
+            return Err(NetworkStatusError::InvalidResponse);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl CoincubeClient {
     /// A successful authenticated endpoint response attests that Connect checked
     /// an active post-fork version-2 header in a coherent, bracketed RPC snapshot.
@@ -226,7 +243,7 @@ impl CoincubeClient {
             .ok()
             .and_then(|d| i64::try_from(d.as_secs()).ok())
             .unwrap_or(-1);
-        let mut response = client
+        let response = client
             .get(format!(
                 "{}/api/v1/connect/networks/{}/anchor",
                 self.base_url,
@@ -236,19 +253,7 @@ impl CoincubeClient {
             .await
             .map_err(CoincubeError::from)?;
         let http = response.status();
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_ANCHOR_BODY_BYTES as u64)
-        {
-            return Err(NetworkStatusError::InvalidResponse);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(CoincubeError::from)? {
-            if chunk.len() > MAX_ANCHOR_BODY_BYTES.saturating_sub(bytes.len()) {
-                return Err(NetworkStatusError::InvalidResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_anchor_body(response).await?;
         if http != reqwest::StatusCode::OK && http != reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return Err(NetworkStatusError::Request(CoincubeError::Unsuccessful(
                 NotSuccessResponseInfo {
@@ -257,8 +262,16 @@ impl CoincubeClient {
                 },
             )));
         }
-        let envelope: Envelope =
-            serde_json::from_slice(&bytes).map_err(|_| NetworkStatusError::InvalidResponse)?;
+        let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| {
+            if http.is_server_error() {
+                NetworkStatusError::Request(CoincubeError::Unsuccessful(NotSuccessResponseInfo {
+                    status_code: http.as_u16(),
+                    text: String::new(),
+                }))
+            } else {
+                NetworkStatusError::InvalidResponse
+            }
+        })?;
         let available = envelope.data.state == AnchorState::Available;
         let valid_payload = if available {
             envelope
@@ -293,23 +306,59 @@ impl CoincubeClient {
         })
     }
 
+    /// Wallet availability only. Split/claim callers continue to use network_anchor
+    /// and their independent fresh observation and replay-protection checks.
+    async fn wallet_anchor(
+        &self,
+        chain: ChainId,
+    ) -> Result<TrustedChainAnchor, AnchorStartupError> {
+        let result = self.network_anchor(chain).await;
+        let unavailable = match &result {
+            Err(NetworkStatusError::Request(CoincubeError::Network(_))) => true,
+            Err(NetworkStatusError::Request(CoincubeError::Unsuccessful(info))) => {
+                info.status_code >= 500
+            }
+            Ok(status) => matches!(
+                status.state,
+                AnchorState::RpcUnavailable | AnchorState::Syncing
+            ),
+            _ => false,
+        };
+        if chain == ChainId::BitcoinBlake2b && unavailable {
+            if let Ok(anchor) = super::public_btcb2::anchor_at(&self.btcb2_public_base).await {
+                return Ok(anchor);
+            }
+        }
+        let status = result.map_err(AnchorStartupError::from)?;
+        if status.state != AnchorState::Available {
+            return Err(AnchorStartupError::State(status.state));
+        }
+        status
+            .anchor
+            .ok_or(AnchorStartupError::InvalidResponse)?
+            .trusted(chain, SystemTime::now())
+            .map_err(Into::into)
+    }
+
     /// Whether an authenticated start on `chain` would be admitted now: the
     /// anchor is available and trusted, as [`Self::authenticated_backend`]
     /// requires. Checked before a change that only such a start can reopen.
     pub async fn anchor_admits_start(&self, chain: ChainId) -> Result<(), String> {
-        let status = self
-            .network_anchor(chain)
-            .await
-            .map_err(|_| "Connect's Bitcoin Blake2b status could not be read".to_string())?;
-        if status.state != AnchorState::Available {
-            return Err("Connect's Bitcoin Blake2b backend is not available".into());
+        if !chain.is_blake2b() {
+            return Err("The Bitcoin Blake2b status could not be read".to_owned());
         }
-        status
-            .anchor
-            .ok_or_else(|| "Connect returned no Bitcoin Blake2b anchor".to_string())?
-            .trusted(chain, SystemTime::now())
+        self.wallet_anchor(chain)
+            .await
             .map(|_| ())
-            .map_err(|_| "Connect's Bitcoin Blake2b anchor is not trusted".into())
+            .map_err(|error| match error {
+                AnchorStartupError::Admission(_) => {
+                    "The Bitcoin Blake2b anchor is not trusted".to_owned()
+                }
+                AnchorStartupError::State(_) => {
+                    "The Bitcoin Blake2b backend is not available".to_owned()
+                }
+                _ => "The Bitcoin Blake2b status could not be read".to_owned(),
+            })
     }
 
     /// Creates one immutable chain/account/provider context. Caller must invalidate
@@ -335,17 +384,7 @@ impl CoincubeClient {
         if selected_endpoint != endpoint {
             return Err(AdmissionError::InvalidBackend.into());
         }
-        let initial = self
-            .network_anchor(chain)
-            .await
-            .map_err(AnchorStartupError::from)?;
-        if initial.state != AnchorState::Available {
-            return Err(AnchorStartupError::State(initial.state));
-        }
-        let initial = initial
-            .anchor
-            .ok_or(AnchorStartupError::InvalidResponse)?
-            .trusted(chain, SystemTime::now())?;
+        let initial = self.wallet_anchor(chain).await?;
         let session = Arc::new(ConnectAnchorSession {
             snapshot: Mutex::new(SessionSnapshot {
                 active: true,
@@ -358,16 +397,17 @@ impl CoincubeClient {
         let task = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                let result = client
-                    .network_anchor(chain)
-                    .await
-                    .ok()
-                    .and_then(|s| s.anchor)
-                    .and_then(|anchor| anchor.trusted(chain, SystemTime::now()).ok());
+                let result = client.wallet_anchor(chain).await;
                 let Some(session) = weak.upgrade() else {
                     break;
                 };
-                if !session.apply_refresh(result) {
+                // A known account denial must not later be revived by a public
+                // provider during an API outage.
+                if matches!(result, Err(AnchorStartupError::Http(401 | 403 | 404))) {
+                    session.invalidate();
+                    break;
+                }
+                if !session.apply_refresh(result.ok()) {
                     break;
                 }
             }
@@ -376,7 +416,8 @@ impl CoincubeClient {
             .refresh
             .lock()
             .map_err(|_| AdmissionError::Unavailable)? = Some(task.abort_handle());
-        let backend = ConnectBackend::new(chain, endpoint, token.to_string(), session.clone())?;
+        let backend = ConnectBackend::new(chain, endpoint, token.to_string(), session.clone())?
+            .with_btcb2_public_fallback();
         Ok((backend, session))
     }
 }
@@ -447,6 +488,54 @@ mod tests {
     use crate::services::coincube::network_status::RdtsStatus;
     use httpmock::prelude::*;
     use serde_json::{json, Value};
+    #[tokio::test]
+    async fn wallet_api_outage_uses_public_chain_anchor_but_split_contract_does_not() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.path("/api/v1/connect/networks/bitcoin-blake2b/anchor");
+            then.status(503).body("unavailable");
+        });
+        super::super::public_btcb2::tests::fixture(&server, "/public-btcb2");
+        let mut identity = reqwest::header::HeaderMap::new();
+        identity.insert("X-Device-Fingerprint", "synthetic-device".parse().unwrap());
+        identity.insert("X-Device-Name", "synthetic-name".parse().unwrap());
+        let mut client = CoincubeClient::for_test_with_identity(server.base_url(), identity);
+        client.set_token("synthetic-jwt");
+        assert_eq!(
+            client
+                .wallet_anchor(ChainId::BitcoinBlake2b)
+                .await
+                .unwrap()
+                .height,
+            979904
+        );
+        assert!(
+            client
+                .network_anchor(ChainId::BitcoinBlake2b)
+                .await
+                .is_err(),
+            "split/claim evidence never uses public fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn wallet_auth_denial_never_contacts_public_fallback() {
+        for status in [401, 403, 404, 429] {
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.path("/api/v1/connect/networks/bitcoin-blake2b/anchor");
+                then.status(status);
+            });
+            let public = server.mock(|when, then| {
+                when.path("/public-btcb2/block-height/961640");
+                then.status(200);
+            });
+            let client = CoincubeClient::for_test(server.base_url());
+            assert!(client.wallet_anchor(ChainId::BitcoinBlake2b).await.is_err());
+            public.assert_hits(0);
+        }
+    }
+
     #[tokio::test]
     async fn oversized_anchor_body_is_rejected() {
         let server = MockServer::start();
@@ -549,8 +638,7 @@ mod tests {
         }}})
     }
     fn client(server: &MockServer) -> CoincubeClient {
-        let mut client = CoincubeClient::new();
-        client.base_url = server.base_url();
+        let mut client = CoincubeClient::for_test(server.base_url());
         client.set_token("synthetic-test-token");
         client
     }

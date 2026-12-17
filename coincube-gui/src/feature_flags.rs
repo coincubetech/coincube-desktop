@@ -93,11 +93,39 @@ pub fn passkey_creation_available() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        PASSKEY_ENABLED && crate::services::passkey::macos::prf_supported()
+        PASSKEY_ENABLED && passkey_platform_supported()
     }
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+/// Whether this Mac's OS has the passkey PRF API, so a passkey Cube can be
+/// created, opened or checked here at all.
+///
+/// The answer comes only from `services::passkey::macos::prf_supported()`, a
+/// runtime probe for the PRF class. Nothing compares macOS version strings, so
+/// a 14.x point release or a 15 beta answers correctly. On macOS 14 (the Intel
+/// build's floor) it is `false`: the Create Cube form is PIN-only, and a
+/// passkey Cube is refused on the launcher with
+/// [`crate::services::passkey::PasskeyError::PlatformUnsupported`] before any
+/// ceremony starts.
+///
+/// Off macOS this is `true`: the macOS 15 requirement does not apply there,
+/// and passkeys on other platforms are gated elsewhere.
+pub fn passkey_platform_supported() -> bool {
+    #[cfg(test)]
+    if let Some(value) = test_override::PASSKEY_PLATFORM.with(std::cell::Cell::get) {
+        return value;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::services::passkey::macos::prf_supported()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
     }
 }
 
@@ -169,6 +197,25 @@ pub mod test_override {
     thread_local! {
         pub(super) static AI_ACCESS: Cell<Option<bool>> = const { Cell::new(None) };
         pub(super) static PASSKEY_CREATION: Cell<Option<bool>> = const { Cell::new(None) };
+        pub(super) static PASSKEY_PLATFORM: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Simulate whether this OS has the passkey PRF API (`prf_supported()`),
+    /// without starting a passkey ceremony. `false` stands in for macOS 14.
+    #[must_use = "the override ends when the guard is dropped"]
+    pub fn passkey_platform(value: bool) -> PasskeyPlatformGuard {
+        let previous = PASSKEY_PLATFORM.with(|cell| cell.replace(Some(value)));
+        PasskeyPlatformGuard { previous }
+    }
+
+    pub struct PasskeyPlatformGuard {
+        previous: Option<bool>,
+    }
+
+    impl Drop for PasskeyPlatformGuard {
+        fn drop(&mut self) {
+            PASSKEY_PLATFORM.with(|cell| cell.set(self.previous));
+        }
     }
 
     /// Simulate native creation capability without starting a passkey ceremony.

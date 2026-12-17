@@ -36,6 +36,11 @@ def phone(views):
     return p
 
 
+@pytest.mark.parametrize("build,expected", [(50, False), (51, True), (52, True), (53, False)])
+def test_v3_dispatch_only_reviewed_mobile_builds(build, expected):
+    assert Phone(SimpleNamespace(), build).v3 is expected
+
+
 def review_xml(rows, fee=1000, *, details=(), network="Testnet4"):
     root = ElementTree.Element("Application", visible="true")
     for texts in [("Network fee", f"{fee:,} sats"), ("Network", network), *rows, *details]:

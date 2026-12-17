@@ -1164,7 +1164,6 @@ fn gallery_renders_choices_in_both_themes_and_window_sizes() {
                                         (0u8, "All wallets"),
                                         (1, "Spark · Daily spending"),
                                         (2, "Vault · Family savings"),
-                                        (3, "Liquid · Travel"),
                                     ],
                                     Some(1),
                                     Msg::Focus,

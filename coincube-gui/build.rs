@@ -3,6 +3,8 @@ use dotenvy::dotenv;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Re-run this build script whenever .env changes so rustc-env vars stay current
     println!("cargo:rerun-if-changed=../.env");
+    // BREEZ_API_KEY is read via option_env!/env! in breez_spark/config.rs; rebuild when it changes.
+    println!("cargo:rerun-if-env-changed=BREEZ_API_KEY");
 
     // Load the .env file from the project root for all build profiles
     if dotenv().is_ok() {

@@ -408,6 +408,7 @@ fn session_ended_401_scrubs_connect_cache_on_bitcoin_and_local_blake2b() {
                     crate::services::coincube::DuressCheckOutcome::Unauthorized,
                     gen,
                     0,
+                    crate::services::duress::active_enrollment_revision(),
                 ),
             ))))
             .await;

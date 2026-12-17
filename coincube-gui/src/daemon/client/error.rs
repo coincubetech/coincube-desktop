@@ -22,15 +22,9 @@ use std::{error, fmt};
 
 use serde::{Deserialize, Serialize};
 
-#[allow(dead_code)]
 #[derive(Debug)]
 #[allow(non_camel_case_types)]
 pub enum RpcErrorCode {
-    // Standard errors defined by JSON-RPC 2.0 standard
-    /// Invalid request
-    JSONRPC2_INVALID_REQUEST = -32600,
-    /// Method not found
-    JSONRPC2_METHOD_NOT_FOUND = -32601,
     /// Invalid parameters
     JSONRPC2_INVALID_PARAMS = -32602,
 }

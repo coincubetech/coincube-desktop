@@ -72,6 +72,25 @@ def test_native_response_cannot_select_another_chain(tmp_path, monkeypatch):
     assert caught.value.code == "PROVISION_CHAIN"
 
 
+@pytest.mark.parametrize("network", ["testnet4", "bitcoin-blake2b-testnet4"])
+def test_connect_bridge_binds_both_sides_to_the_selected_chain(monkeypatch, network):
+    def exchange(_, *, input, **kwargs):
+        request = json.loads(input)
+        assert request["network"] == network
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            "ok": True, "network": response_network, "txid": TXID,
+        }).encode())
+
+    monkeypatch.setattr(provision.subprocess, "run", exchange)
+    native = provision.Native("/synthetic/connect", {"expected_txid": TXID}, network=network)
+    response_network = network
+    assert native.call("inspect")["txid"] == TXID
+    response_network = "testnet4" if network != "testnet4" else "bitcoin-blake2b-testnet4"
+    with pytest.raises(Failed) as caught:
+        native.call("inspect")
+    assert caught.value.code == "NATIVE_BINDING"
+
+
 def faucet_stub(monkeypatch, responses, journal):
     calls = []
     outcomes = iter(responses)
@@ -1051,7 +1070,7 @@ def key_generation_case(runner, tmp_path, monkeypatch):
     def http(url, **kwargs):
         assert kwargs["headers"]["Authorization"] == "Bearer synthetic-token"
         if url.endswith("/connect/plan"): return json.dumps(plan).encode()
-        if url.endswith("/keychains/active"): return json.dumps({"data": active}).encode()
+        if url.endswith("/keychains"): return json.dumps({"success": True, "data": {"keychains": [active], "count": 1}}).encode()
         raise AssertionError("Unexpected recovery API endpoint")
     monkeypatch.setattr(provision, "http", http)
     runner.keys = lambda: deepcopy(current)

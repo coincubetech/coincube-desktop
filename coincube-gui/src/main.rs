@@ -41,6 +41,9 @@ Options:
     --datadir <PATH>    Path of coincube datadir
     -v, --version       Display coincube-gui version
     -h, --help          Print help
+    --resume-legacy-full-wipe <DATADIR> <CUBE-ID>
+                        Reauthorize an interrupted legacy FULL wipe using its full-wipe duress PIN
+                        on standard input. See docs/USAGE.md before using this command.
     --bitcoin           Use bitcoin network
     --testnet           Use testnet network
     --signet            Use signet network
@@ -66,7 +69,26 @@ Options:
     Ok(res)
 }
 
+#[cfg(debug_assertions)]
+fn load_dotenv() {
+    if let Err(e) = dotenvy::dotenv() {
+        if !e.not_found() {
+            eprintln!("DOTENV LOAD ERROR: {}", e);
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    if cfg!(all(feature = "test-kdf", debug_assertions)) {
+        return Err(
+            "refusing to run coincube with `test-kdf` enabled; rebuild without `--features test-kdf`"
+                .into(),
+        );
+    }
+
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    coincube_gui::qa_recovery_controls::bootstrap(&std::env::args().collect::<Vec<_>>())?;
+
     // Load .env for runtime env var overrides (COINCUBE_API_URL, etc.) ONLY in
     // debug builds so developers can point at local services without rebuilding.
     // Release builds must never load an untrusted .env from the working directory
@@ -75,11 +97,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // COINCUBE_LINUX_BACKEND. Real session variables still win: dotenvy only
     // fills in names that are not already set.
     #[cfg(debug_assertions)]
-    if let Err(e) = dotenvy::dotenv() {
-        if !e.not_found() {
-            eprintln!("DOTENV LOAD ERROR: {}", e);
-        }
-    }
+    load_dotenv();
 
     // Steer winit onto XWayland so the window manager draws a movable frame,
     // when that is possible and the user has not asked otherwise. Must run
@@ -90,7 +108,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     coincube_gui::linux_backend::prefer_x11_over_wayland();
 
-    let args = parse_args(std::env::args().collect())?;
+    let argv: Vec<_> = std::env::args().collect();
+    if argv
+        .get(1)
+        .is_some_and(|arg| arg == "--resume-legacy-full-wipe")
+    {
+        use std::io::{IsTerminal, Read};
+        let [_, _, root, cube_id] = argv.as_slice() else {
+            return Err("Expected --resume-legacy-full-wipe <DATADIR> <CUBE-ID>.".into());
+        };
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return Err(
+                "Use a hidden PIN prompt piped to standard input as described in docs/USAGE.md."
+                    .into(),
+            );
+        }
+        let root = std::path::Path::new(root);
+        if !std::fs::symlink_metadata(root)?.is_dir() {
+            return Err("Expected the existing COINCUBE data directory.".into());
+        }
+        coincube_gui::services::duress::journal::resume_legacy_full_wipe(root, cube_id, || {
+            let mut input = zeroize::Zeroizing::new(String::with_capacity(7));
+            stdin.lock().take(7).read_to_string(&mut input)?;
+            let len = input.trim_end_matches(['\r', '\n']).len();
+            input.truncate(len);
+            Ok(input)
+        })?;
+        eprintln!("Full-wipe intent confirmed. Start COINCUBE Desktop with this data folder to complete the wipe.");
+        return Ok(());
+    }
+    let args = parse_args(argv)?;
     let config = match args.as_slice() {
         [] => {
             let datadir_path = CoincubeDirectory::new_default().unwrap();
@@ -170,6 +218,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     .settings(settings)
     .window(window_settings)
     .run();
+    wait_for_shutdown();
+    if let Err(e) = result {
+        log::error!("{}", e);
+        Err(format!("Failed to launch UI: {}", e).into())
+    } else {
+        Ok(())
+    }
+}
+
+fn wait_for_shutdown() {
     // A Cube locked just before quitting may still be stopping its daemon.
     if !stopping::wait_for_all(std::time::Duration::from_secs(120)) {
         tracing::warn!("Timed out waiting for a daemon to stop");
@@ -180,12 +238,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         tracing::warn!(
             "Timed out waiting for managed-node cleanup; remaining owner locks will be reconciled on the next start"
         );
-    }
-    if let Err(e) = result {
-        log::error!("{}", e);
-        Err(format!("Failed to launch UI: {}", e).into())
-    } else {
-        Ok(())
     }
 }
 

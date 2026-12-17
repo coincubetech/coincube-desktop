@@ -403,7 +403,6 @@ mod tests {
             },
             page: 0,
             selected_slot: 0,
-            backup: "Status unknown",
             connect: String::new(),
             wallets: "Not yet known".into(),
             peers: Vec::new(),

@@ -18,3 +18,29 @@ pub fn reduces_motion() -> Option<bool> {
 pub fn reduces_motion() -> Option<bool> {
     None
 }
+
+/// Observe only whether the current fixture-only QA app is foreground.
+#[cfg(all(target_os = "macos", feature = "integration-tests"))]
+pub(crate) fn owns_foreground() -> bool {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, MainThreadMarker};
+    use std::convert::TryFrom;
+
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    // AppKit provides the foreground process on the native UI thread. Never
+    // emit information about other processes or ask them for accessibility data.
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            return false;
+        }
+        let running: *mut AnyObject = msg_send![workspace, frontmostApplication];
+        if running.is_null() {
+            return false;
+        }
+        let pid: libc::pid_t = msg_send![running, processIdentifier];
+        u32::try_from(pid) == Ok(std::process::id())
+    }
+}

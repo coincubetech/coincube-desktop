@@ -80,6 +80,26 @@ pub struct CreationRecoveryKit {
     pub has_seed: bool,
 }
 
+/// A Recovery Kit saved **as a file** during creation, recorded on the Cube.
+///
+/// The offline twin of [`CreationRecoveryKit`]: creating and saving a kit file
+/// needs no Connect account, so a Cube made signed out can leave creation with
+/// a kit and nothing on a server. Like the other evidence it records an act,
+/// not that the file still exists.
+///
+/// It is separate from `CubeSettings::recovery_kit_file`, the record the
+/// Recovery Kit badge reads. That one is replaced each time a file is saved and
+/// can be cleared; evidence the gate reads must never go away once written, or
+/// a Cube that opened yesterday is blocked today.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreationRecoveryKitFile {
+    /// Unix seconds when the file was written.
+    pub at: i64,
+    /// Whether the file held the encrypted seed part. Every kit file does;
+    /// the gate reads it back all the same, as it does for a Connect kit.
+    pub has_seed: bool,
+}
+
 /// Text the user must be shown — and must actively accept — to bypass.
 pub const BYPASS_ACKNOWLEDGEMENT: &str =
     "I understand that without a backup, losing this computer means losing the \
@@ -152,10 +172,11 @@ pub enum CreationGate {
 ///
 /// - `local_backup` is evidence, checkable **without a network**, that this
 ///   Cube can be recovered: `CubeSettings::backed_up` (the user wrote the seed
-///   phrase down and confirmed it), or a [`CreationRecoveryKit`] uploaded
-///   during creation. Either alone satisfies the gate — a written mnemonic
-///   recovers a Cube just as well as a server kit does, and demanding a Connect
-///   account to create a local wallet would be wrong.
+///   phrase down and confirmed it), a [`CreationRecoveryKit`] uploaded during
+///   creation, or a [`CreationRecoveryKitFile`] saved during creation. Any one
+///   alone satisfies the gate — a written mnemonic or a kit file recovers a
+///   Cube just as well as a server kit does, and demanding a Connect account
+///   to create a local wallet would be wrong.
 /// - `kit` is the server-side Recovery Kit completeness for this Cube's shape,
 ///   `None` when the Cube isn't registered with Connect at all.
 ///
@@ -221,11 +242,18 @@ pub fn evaluate_for_cube(
     // satisfy a fail-closed gate with a Kit that cannot restore the Cube. A
     // seedless Kit falls through to `kit`, which is `Unknown` at open time and
     // blocks.
+    //
+    // A kit file saved during creation is the same kind of evidence, with no
+    // server half at all, and is held to the same `has_seed` check.
     let local_backup = cube.backed_up
         || cube
             .creation_recovery_kit
             .as_ref()
-            .is_some_and(|kit| kit.has_seed);
+            .is_some_and(|kit| kit.has_seed)
+        || cube
+            .creation_recovery_kit_file
+            .as_ref()
+            .is_some_and(|file| file.has_seed);
     evaluate(local_backup, kit, cube.creation_backup_bypass.as_ref())
 }
 
@@ -328,6 +356,41 @@ mod tests {
             "the gate must still block a Cube with no backup evidence — \
              `finalize_cube_creation` is what guarantees this shape is never persisted"
         );
+    }
+
+    /// A kit file saved during creation opens the Cube with no network and no
+    /// Connect account, and nothing short of that record does.
+    #[test]
+    fn a_kit_file_saved_at_creation_satisfies_the_gate_offline() {
+        use crate::app::settings::CubeSettings;
+        use coincube_core::miniscript::bitcoin::Network;
+
+        let mut cube = CubeSettings::new("Kit file".to_string(), Network::Bitcoin);
+        cube.creation_backup_required = true;
+        cube.creation_recovery_kit_file = Some(CreationRecoveryKitFile {
+            at: 1_700_000_000,
+            has_seed: true,
+        });
+        assert_eq!(evaluate_for_cube(&cube, None), CreationGate::Satisfied);
+
+        // A record that says the file held no seed is not a backup.
+        cube.creation_recovery_kit_file = Some(CreationRecoveryKitFile {
+            at: 1_700_000_000,
+            has_seed: false,
+        });
+        assert!(matches!(
+            evaluate_for_cube(&cube, None),
+            CreationGate::Blocked(_)
+        ));
+
+        // The badge's own record of a saved file is not gate evidence: it can
+        // be replaced or cleared later, and the gate must not follow it.
+        cube.creation_recovery_kit_file = None;
+        cube.record_recovery_kit_file(1_700_000_000, None);
+        assert!(matches!(
+            evaluate_for_cube(&cube, None),
+            CreationGate::Blocked(_)
+        ));
     }
 
     #[test]

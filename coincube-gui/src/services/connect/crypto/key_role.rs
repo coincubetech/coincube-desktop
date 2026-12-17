@@ -87,6 +87,7 @@ impl KeyRole {
         }
     }
 
+    #[cfg(test)]
     fn from_code(code: u8) -> Option<Self> {
         match code {
             0x01 => Some(Self::Primary),
@@ -105,6 +106,7 @@ impl KeyRole {
 
     /// Strict: the version, a known role, and zero padding. Anything else is
     /// not a role.
+    #[cfg(test)]
     fn from_plaintext(pt: &[u8]) -> Option<Self> {
         if pt.len() != KEY_ROLE_PLAINTEXT_LEN
             || pt[0] != KEY_ROLE_PLAINTEXT_VERSION
@@ -201,6 +203,7 @@ fn seal_with_ephemeral(
 ///
 /// Wrong key, wrong binding, a tampered blob and a plaintext that is not a
 /// role are one indistinguishable error.
+#[cfg(test)]
 pub fn open_key_role(
     device_secret: &SecretKey,
     binding: &KeyRoleBinding,

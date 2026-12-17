@@ -84,7 +84,7 @@ impl std::fmt::Debug for EscrowPin {
 }
 
 use coincube_core::miniscript::bitcoin::Amount;
-use coincube_core::miniscript::bitcoin::{bip32::Fingerprint, Address, OutPoint};
+use coincube_core::miniscript::bitcoin::{bip32::Fingerprint, Address};
 use coincube_core::spend::SpendCreationError;
 
 // Type alias for complex transfer PSBT result
@@ -158,8 +158,8 @@ pub enum Message {
     Menu(Menu),
     /// Show the Launcher while keeping this Cube's session in its App tab.
     OpenLauncher,
-    /// Open installation-wide preferences above the retained Cube.
-    OpenAppPreferences,
+    /// Open the unified Settings sheet above the retained Cube.
+    OpenSettings,
     /// Lock through the tab's secure lifecycle, then show the Launcher.
     LockCubeToLauncher,
     /// An import that never finished: lock this Cube and ask to delete it
@@ -197,7 +197,6 @@ pub enum Message {
     SplitFirst,
     /// Dismiss the "pick a date to rescan from" prompt for this session.
     HideRescanPrompt,
-    SelectPayment(OutPoint),
     Label(Vec<String>, LabelMessage),
     NextReceiveAddress,
     ToggleShowPreviousAddresses,
@@ -281,6 +280,18 @@ pub enum Message {
     /// checks the originating App/Cube before invoking the same local wipe
     /// orchestrator used by ordinary PIN unlock; no seed travels in this event.
     DuressActivateLocal(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    /// A settings or cross-Cube transfer PIN trial opened a Duress v2 Decoy
+    /// slot (`CCDC1\0`). The GUI intercepts this and enters Stealth Decoy
+    /// Session Mode — NEVER loud wipe / `State::DuressActive`.
+    ///
+    /// Intended: this event, like `DuressActivateLocal`, carries no PIN
+    /// attempt id, and a verified proof activates even if the user has since
+    /// dismissed or replaced the prompt that produced it. A coerced user
+    /// must not be able to cancel duress by closing the dialog, so a valid
+    /// duress or decoy proof always wins (Robert's decision, Dec 8).
+    DuressActivateDecoy(crate::pin_entry::VerifiedDecoyUnlock),
+    /// Vault creation's "Update your Recovery Kit" step (CDSK-34).
+    VaultKit(crate::app::vault_kit::VaultKitMessage),
     ToggleTheme,
     DismissReceivedCelebration,
     /// The received receipt's View in Activity: dismiss it, then open Activity.
@@ -402,6 +413,9 @@ pub enum SpendTxMessage {
     /// Retry a single signer whose session expired or was rejected.
     /// Carries the per-signer position in `KeychainSignModal::pending`.
     RetryKeychainSigner(usize),
+    /// From a signer row whose signature was merged but not saved: save the
+    /// merged PSBT again. No signer is asked for anything.
+    SaveSignatureAgain,
     /// From the "Keychain signing needs Connect" modal: dismiss it and
     /// route the user to the Connect sign-in flow.
     KeychainConnectSignIn,
@@ -432,7 +446,6 @@ pub enum SpendTxMessage {
     SelectCubeKey(Fingerprint),
     SelectBorderWallet(Fingerprint),
     BorderWalletRecon(BorderWalletReconMessage),
-    EditPsbt,
     PsbtEdited(String),
     Next,
 }
@@ -539,7 +552,11 @@ pub enum SettingsMessage {
     ToggleRecipientIdentityChecks(bool),
     /// Master seed backup flow (Cube/General Settings).
     BackupMasterSeed(BackupWalletMessage),
-    BackupMasterSeedUpdated,
+    /// Open or close Advanced under the Recovery Kit (Settings › Cube › Backup & protection).
+    ToggleBackupAdvanced,
+    /// Settings › Cube › Backup & protection › Advanced › Vault descriptor. Handled by the App,
+    /// which holds the Vault.
+    VaultDescriptor(VaultDescriptorMessage),
     /// Cube Recovery Kit — Connect-hosted encrypted backup of the seed
     /// and/or wallet descriptor. See `PLAN-cube-recovery-kit-desktop.md`.
     /// Coexists with `BackupMasterSeed` above (the local paper-phrase
@@ -899,9 +916,6 @@ pub enum FiatMessage {
 /// Messages for the Spark "receive from another network" bridge.
 #[derive(Debug, Clone)]
 pub enum SparkSideshiftReceiveMessage {
-    /// User picked what to deposit, by [`crate::services::sideshift::DepositOption::key`].
-    /// Changing chain clears the refund address — it belonged to the old one.
-    SelectDeposit(String),
     /// Refund address edited. Validated live against the *origin* chain.
     RefundAddressEdited(String),
     /// Create the shift. Refused unless the refund address validates.
@@ -948,6 +962,26 @@ pub enum SparkSideshiftReceiveMessage {
     Reset,
 }
 
+/// Settings › Cube › Backup & protection › Advanced › Vault descriptor: an intro, then the
+/// descriptor with Copy and Save. No variant carries the descriptor; it
+/// stays in the panel's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultDescriptorMessage {
+    /// "Show…" on the Vault descriptor row.
+    Start,
+    /// "Show descriptor" on the intro.
+    Show,
+    Copy,
+    /// Choose where to save the descriptor file, then write it.
+    Save,
+    /// Save number `.0` finished: the folder the file went to, `Ok(None)`
+    /// when the file dialog was dismissed, `Err` when the file could not be
+    /// written. Only the save on screen takes its result.
+    Saved(u64, Result<Option<String>, ()>),
+    /// Cancel or Done.
+    Close,
+}
+
 #[derive(Clone)]
 pub enum BackupWalletMessage {
     ToggleBackupIntroCheck,
@@ -976,9 +1010,12 @@ pub enum BackupWalletMessage {
         crate::app::cache::AppGeneration,
         Result<zeroize::Zeroizing<Vec<String>>, String>,
     ),
-    /// Async result of persisting `backed_up = true` to settings.json after
-    /// the user successfully completed the verification step.
-    BackupSaveResult(Result<(), String>),
+    /// Settings' three-word check: the choice picked for the word asked,
+    /// as its place in the list on screen. Never the word itself, so no
+    /// copy of a seed word rides the message queue.
+    PickWord(u8),
+    /// Settings' three-word check: go back to the words.
+    ShowWordsAgain,
 }
 
 // Manual Debug impl to redact mnemonic words and PIN data from logs.
@@ -1008,7 +1045,9 @@ impl std::fmt::Debug for BackupWalletMessage {
                 .debug_tuple("PinVerifiedAttempt")
                 .field(&Err::<(), _>(e))
                 .finish(),
-            Self::BackupSaveResult(res) => f.debug_tuple("BackupSaveResult").field(res).finish(),
+            // Which choice was picked narrows a seed word to one in four.
+            Self::PickWord(_) => f.debug_tuple("PickWord").field(&"<redacted>").finish(),
+            Self::ShowWordsAgain => write!(f, "ShowWordsAgain"),
         }
     }
 }
@@ -1081,7 +1120,11 @@ pub enum RecoveryKitMessage {
     LoadStatus,
     /// Async result of `LoadStatus`. `Ok(None)` means the backend
     /// returned 404 (no kit on this cube yet).
-    StatusLoaded(Result<Option<crate::services::coincube::RecoveryKitStatus>, String>),
+    /// The generation identifies requests started before a successful phone seal.
+    StatusLoaded(
+        Result<Option<crate::services::coincube::RecoveryKitStatus>, String>,
+        u64,
+    ),
     /// User clicked the card CTA — enter the wizard in the given
     /// mode. Kicks off PIN entry for mnemonic cubes or jumps
     /// straight to password entry for passkey cubes.
@@ -1138,7 +1181,7 @@ pub enum RecoveryKitMessage {
     /// persist the keychain drift slot (per-method drift, PR 3); the hex is
     /// redacted from `Debug` (a stable cross-session identifier). The error
     /// string is display-safe.
-    PhoneSealResult(Result<Option<String>, String>),
+    PhoneSealResult(Result<PhoneSealOutcome, String>),
     /// User toggled the "I've written this down" gate on the password
     /// screen. Submit is inert until this is true.
     AcknowledgeToggled(bool),
@@ -1215,6 +1258,28 @@ pub struct RecoveryKitUploadOutcome {
     pub descriptor_fingerprint: Option<String>,
 }
 
+/// Contents accepted by the phone upload. A missing fingerprint does not
+/// imply the envelope lacked a descriptor.
+#[derive(Clone)]
+pub struct PhoneSealOutcome {
+    pub has_seed: bool,
+    pub has_descriptor: bool,
+    pub descriptor_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for PhoneSealOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneSealOutcome")
+            .field("has_seed", &self.has_seed)
+            .field("has_descriptor", &self.has_descriptor)
+            .field(
+                "descriptor_fingerprint",
+                &self.descriptor_fingerprint.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for RecoveryKitUploadOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecoveryKitUploadOutcome")
@@ -1238,7 +1303,11 @@ impl std::fmt::Debug for RecoveryKitMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LoadStatus => write!(f, "LoadStatus"),
-            Self::StatusLoaded(r) => f.debug_tuple("StatusLoaded").field(r).finish(),
+            Self::StatusLoaded(r, generation) => f
+                .debug_tuple("StatusLoaded")
+                .field(r)
+                .field(generation)
+                .finish(),
             Self::Start(m) => f.debug_tuple("Start").field(m).finish(),
             Self::Cancel => write!(f, "Cancel"),
             Self::PinInput(_) => f.debug_tuple("PinInput").field(&"<redacted>").finish(),
@@ -1268,9 +1337,9 @@ impl std::fmt::Debug for RecoveryKitMessage {
             Self::ProvisionResult(r) => f.debug_tuple("ProvisionResult").field(r).finish(),
             // Redact the descriptor fingerprint hex (a stable cross-session
             // identifier), preserving Ok/Err and presence for diagnostics.
-            Self::PhoneSealResult(Ok(fp)) => f
+            Self::PhoneSealResult(Ok(outcome)) => f
                 .debug_tuple("PhoneSealResult")
-                .field(&Ok::<_, ()>(fp.as_ref().map(|_| "<redacted>")))
+                .field(&Ok::<_, ()>(outcome))
                 .finish(),
             Self::PhoneSealResult(Err(e)) => f
                 .debug_tuple("PhoneSealResult")
@@ -1730,8 +1799,15 @@ pub enum ConnectAccountMessage {
     /// handler can tell a transient failure (retry) from a contract mismatch
     /// (stop retrying — futile) from a rejected session (re-auth). `Ok(active)`
     /// switches to the recovery flow; `Ok(!active)` reveals the dashboard. The
-    /// `u64` is the session generation and the `u8` the attempt count.
-    DuressStateChecked(crate::services::coincube::DuressCheckOutcome, u64, u8),
+    /// `u64` is the session generation, the `u8` the attempt count, and the
+    /// revision this device's duress enrollment had before the read (`None`
+    /// with no data directory), which a reconcile acting on the answer checks.
+    DuressStateChecked(
+        crate::services::coincube::DuressCheckOutcome,
+        u64,
+        u8,
+        Option<crate::services::duress::EnrollmentRevision>,
+    ),
     /// User tapped Retry on the post-login duress verification gate after the
     /// check failed (retries exhausted).
     RetryDuressCheck,
@@ -1806,10 +1882,13 @@ pub enum DuressMessage {
     CancelEnrollment,
     EnrollBack,
     EnrollNext,
+    DecoyCubeSelected(String),
+    UseWipeOnly,
+    DecoyPinChanged(zeroize::Zeroizing<String>),
+    ScrubRealVaultsToggled(bool),
     DuressPinChanged(String),
     DuressPinConfirmChanged(String),
     AllClearChanged(String),
-    CrkPasswordChanged(String),
     DelaySelected(crate::services::duress::enroll::DuressDelay),
     MemorizedToggled(bool),
     SubmitEnrollment,
@@ -1819,6 +1898,23 @@ pub enum DuressMessage {
     /// the server enrollment; `Err` shows the message and stops.
     EnrollPreflightDone(Result<(), String>, u64),
     EnrollResult(Result<(), String>, u64),
+    // ── Local arming (re-arming new Real Cubes or arming a 2nd desktop) ──
+    StartLocalArm,
+    CancelLocalArm,
+    LocalArmDecoyCubeSelected(String),
+    // PINs are wrapped at the input boundary: iced clones queued messages,
+    // and a dropped clone of a bare `String` keeps its bytes.
+    LocalArmDecoyPinChanged(zeroize::Zeroizing<String>),
+    LocalArmPinChanged(zeroize::Zeroizing<String>),
+    LocalArmPinConfirmChanged(zeroize::Zeroizing<String>),
+    LocalArmScrubToggled(bool),
+    SubmitLocalArm,
+    /// Result of registering this desktop's per-device duress code with Connect
+    /// prior to arming local Cubes on a second desktop.
+    /// Carries `session_generation` and the submission attempt that sent it,
+    /// so a reply applies only to the submission that produced it.
+    LocalArmCodeRegistered(Result<String, String>, u64, u64),
+    LocalArmComplete(Result<(), String>, u64, u64),
     /// Mainnet cubes + per-cube recovery-kit status, loaded for the duress
     /// intro screen's "set up a Recovery Kit for each Cube" checklist.
     /// `None` when the fetch failed, so a transient error doesn't blank a
@@ -1837,8 +1933,10 @@ pub enum DuressMessage {
     ReloadCubes,
     /// Server-side duress state (enrolled / active), loaded on entering the
     /// Duress tab so the screen can show the enabled state instead of the
-    /// setup flow. `None` when the fetch failed. Carries `session_generation`.
-    StateLoaded(Option<crate::services::coincube::DuressState>, u64),
+    /// setup flow. `None` when the fetch failed. Carries `session_generation`
+    /// and the panel's `duress_state_seq` when the read began: a read begun
+    /// before this device's enrollment was turned off is dropped.
+    StateLoaded(Option<crate::services::coincube::DuressState>, u64, u64),
     /// Local persistence of the enrollment succeeded (the duress PIN was armed
     /// on every Cube and `DuressLocalState` written). Emitted by the persist
     /// step's success path so the panel reflects the enabled state only once
@@ -1879,6 +1977,12 @@ pub enum DuressMessage {
     /// enrollment a server "not enrolled" must never touch). Shared by the
     /// explicit-disable, cross-device event, and launch-reconcile paths.
     DisarmComplete(Result<bool, String>, u64),
+    /// Result of the launch check for an account the server still reports
+    /// as enrolled (`reconcile_duress_orphan`). `Ok(true)` = markers an
+    /// unfinished enrollment left on this device were removed. The account
+    /// itself is unchanged, so this is kept apart from
+    /// [`Self::DisarmComplete`], which turns the account's state off.
+    OrphanDisarmComplete(Result<bool, String>, u64),
 }
 
 /// Outcome of a server `disable_duress()` call, classified so the panel can
@@ -1897,11 +2001,14 @@ impl std::fmt::Debug for DuressMessage {
         match self {
             // Sensitive — never print the typed secret.
             RecoveryPassphraseChanged(_) => write!(f, "RecoveryPassphraseChanged(<redacted>)"),
+            DecoyPinChanged(_) => write!(f, "DecoyPinChanged(<redacted>)"),
             DuressPinChanged(_) => write!(f, "DuressPinChanged(<redacted>)"),
             DuressPinConfirmChanged(_) => write!(f, "DuressPinConfirmChanged(<redacted>)"),
             AllClearChanged(_) => write!(f, "AllClearChanged(<redacted>)"),
-            CrkPasswordChanged(_) => write!(f, "CrkPasswordChanged(<redacted>)"),
             DisablePinChanged(_) => write!(f, "DisablePinChanged(<redacted>)"),
+            LocalArmDecoyPinChanged(_) => write!(f, "LocalArmDecoyPinChanged(<redacted>)"),
+            LocalArmPinChanged(_) => write!(f, "LocalArmPinChanged(<redacted>)"),
+            LocalArmPinConfirmChanged(_) => write!(f, "LocalArmPinConfirmChanged(<redacted>)"),
             // Non-sensitive — `ClearResult`/`EnrollResult` carry only an error
             // string (no secret), so they format normally.
             SubmitClear => write!(f, "SubmitClear"),
@@ -1912,6 +2019,9 @@ impl std::fmt::Debug for DuressMessage {
             CancelEnrollment => write!(f, "CancelEnrollment"),
             EnrollBack => write!(f, "EnrollBack"),
             EnrollNext => write!(f, "EnrollNext"),
+            UseWipeOnly => write!(f, "UseWipeOnly"),
+            DecoyCubeSelected(id) => write!(f, "DecoyCubeSelected({:?})", id),
+            ScrubRealVaultsToggled(b) => write!(f, "ScrubRealVaultsToggled({})", b),
             DelaySelected(d) => write!(f, "DelaySelected({:?})", d),
             MemorizedToggled(b) => write!(f, "MemorizedToggled({})", b),
             SubmitEnrollment => write!(f, "SubmitEnrollment"),
@@ -1919,6 +2029,28 @@ impl std::fmt::Debug for DuressMessage {
                 write!(f, "EnrollPreflightDone({:?}, {})", res, gen)
             }
             EnrollResult(res, gen) => write!(f, "EnrollResult({:?}, {})", res, gen),
+            StartLocalArm => write!(f, "StartLocalArm"),
+            CancelLocalArm => write!(f, "CancelLocalArm"),
+            LocalArmDecoyCubeSelected(id) => write!(f, "LocalArmDecoyCubeSelected({:?})", id),
+            LocalArmScrubToggled(b) => write!(f, "LocalArmScrubToggled({})", b),
+            SubmitLocalArm => write!(f, "SubmitLocalArm"),
+            LocalArmCodeRegistered(Ok(_), gen, attempt) => {
+                write!(
+                    f,
+                    "LocalArmCodeRegistered(Ok(<redacted>), {}, {})",
+                    gen, attempt
+                )
+            }
+            LocalArmCodeRegistered(Err(e), gen, attempt) => {
+                write!(
+                    f,
+                    "LocalArmCodeRegistered(Err({:?}), {}, {})",
+                    e, gen, attempt
+                )
+            }
+            LocalArmComplete(res, gen, attempt) => {
+                write!(f, "LocalArmComplete({:?}, {}, {})", res, gen, attempt)
+            }
             CubesLoaded(cubes, gen, seq) => write!(
                 f,
                 "CubesLoaded({}, {}, {})",
@@ -1929,7 +2061,9 @@ impl std::fmt::Debug for DuressMessage {
                 seq
             ),
             ReloadCubes => write!(f, "ReloadCubes"),
-            StateLoaded(s, gen) => write!(f, "StateLoaded({:?}, {})", s, gen),
+            StateLoaded(s, gen, seq) => {
+                write!(f, "StateLoaded({:?}, {}, {})", s, gen, seq)
+            }
             EnrollmentPersisted => write!(f, "EnrollmentPersisted"),
             DisableStart => write!(f, "DisableStart"),
             // Only which method was chosen — never the `CubeSettings` inside
@@ -1957,6 +2091,9 @@ impl std::fmt::Debug for DuressMessage {
             DisableStepUpDone(res, gen) => write!(f, "DisableStepUpDone({:?}, {})", res, gen),
             DisableResult(res, gen) => write!(f, "DisableResult({:?}, {})", res, gen),
             DisarmComplete(res, gen) => write!(f, "DisarmComplete({:?}, {})", res, gen),
+            OrphanDisarmComplete(res, gen) => {
+                write!(f, "OrphanDisarmComplete({:?}, {})", res, gen)
+            }
         }
     }
 }
@@ -2112,10 +2249,6 @@ pub enum ConnectCubeMessage {
         generation: u64,
         error: String,
     },
-    LightningAddressLoaded {
-        generation: u64,
-        address: Option<crate::services::coincube::LightningAddress>,
-    },
     /// Flip the claimed-address card into the in-place edit form.
     BeginEditLightningAddress,
     /// Drop edit mode, clear the input, abort any pending availability check.
@@ -2266,15 +2399,6 @@ pub enum HomeMessage {
     SelectWalletInPicker(WalletKind),
     /// Choose a source or destination directly from the Transfer form.
     SelectTransferWallet(PickerSide, WalletKind),
-    /// The To list's "Another Cube…" row (Spark or Vault source).
-    SelectAnotherCube,
-    /// Wallets page → Amount, or → Other Cube for "Another Cube…".
-    ContinueFromWallets,
-    /// Other Cube page: choose a row of the local catalog by Cube id.
-    SelectOtherCube(String),
-    SelectOtherCubeWallet(WalletKind),
-    /// Other Cube page → Unlock.
-    ContinueWithCube,
     /// The To menu's row for a wallet in another local Cube: selects it and
     /// starts that Cube's in-place unlock.
     PickOtherCubeWallet(String, WalletKind),
@@ -2290,8 +2414,6 @@ pub enum HomeMessage {
     OtherCubeBackendBound(crate::app::transfer_destination_loader::BackendReply),
     OtherCubeAddress(crate::app::transfer_destination_loader::AddressReply),
     OtherCubeSparkAddress(crate::app::transfer_destination_loader::SparkAddressReply),
-    /// Unlock page → Amount, once every check passed.
-    ContinueFromUnlock,
     /// Amount page: send the source wallet's whole balance, fees included.
     TransferMax,
     /// Done page: close the dialog and open Activity.
@@ -2377,8 +2499,10 @@ pub enum HomeMessage {
     /// Calls `spark.send_payment(handle)` and transitions the pending transfer
     /// to `PendingDeposit` on success.
     ConfirmSparkSend,
-    /// Broadcast result for the preparation that the user confirmed.
-    SparkTransferFinished {
+    /// Broadcast result of the transfer the user confirmed, from Spark's send
+    /// or the Vault's broadcast. Dropped unless that transfer is still the
+    /// one on Review.
+    TransferFinished {
         generation: u64,
         direction: TransferDirection,
         amount_sat: u64,
@@ -2386,14 +2510,11 @@ pub enum HomeMessage {
     },
     /// A transfer's broadcast step has completed — advance to the Pending
     /// Deposit success screen and mark the destination wallet's pending
-    /// indicator. Fired from:
-    ///   - `spark.send_payment` success
-    ///   - Vault PSBT broadcast success routed here for VaultToSpark
+    /// indicator. Fired from a current `TransferFinished` success.
     TransferBroadcast {
         amount_sat: u64,
         destination_kind: WalletKind,
     },
-    TransferSuccessful,
     BackToHome,
     RefreshSparkBalance,
     /// Bridge has emitted `Event::Synced`. The next (or already
@@ -2746,7 +2867,11 @@ mod recovery_kit_upload_outcome_debug_tests {
     fn phone_seal_result_ok_debug_does_not_leak_fingerprint() {
         // The keychain drift fingerprint (PR 3) is the same class of stable
         // cross-session identifier as the upload outcome's — redact its hex.
-        let msg = RecoveryKitMessage::PhoneSealResult(Ok(Some(CANARY_FP.to_string())));
+        let msg = RecoveryKitMessage::PhoneSealResult(Ok(super::PhoneSealOutcome {
+            has_seed: true,
+            has_descriptor: true,
+            descriptor_fingerprint: Some(CANARY_FP.to_string()),
+        }));
         let rendered = format!("{:?}", msg);
         assert!(
             !rendered.contains(CANARY_FP),
@@ -2772,7 +2897,6 @@ mod duress_message_debug_tests {
             DuressMessage::DuressPinChanged(CANARY.to_string()),
             DuressMessage::DuressPinConfirmChanged(CANARY.to_string()),
             DuressMessage::AllClearChanged(CANARY.to_string()),
-            DuressMessage::CrkPasswordChanged(CANARY.to_string()),
             DuressMessage::DisablePinChanged(CANARY.to_string()),
         ];
         for msg in &sensitive {

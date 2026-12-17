@@ -50,16 +50,6 @@ use crate::app::{
     menu::Menu,
 };
 
-/// Wraps `content` in the shared balance card style used across wallet overview and send screens
-/// (themed card background, orange border, rounded corners).
-pub fn balance_header_card<'a, Msg: 'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
-    container(content)
-        .padding(20)
-        .width(Length::Fill)
-        .style(theme::container::balance_header)
-        .into()
-}
-
 /// The user-facing sentence for a [`SparkNotice`]. Split out so the copy
 /// is testable without rendering.
 pub fn spark_notice_text(notice: &SparkNotice) -> String {
@@ -403,12 +393,14 @@ fn dashboard_layout<'a, T: Into<Element<'a, Message>>>(
     lightning_address: Option<&'a str>,
     width: PageWidth,
 ) -> Element<'a, Message> {
+    if IN_SETTINGS_SHEET.with(std::cell::Cell::get) {
+        return content.into();
+    }
     // A Vault tool's own head whose rule holds its steps (Recovery) leaves no
     // room there for the Tools tabs, which then stay in the body.
     let own_steps = head.as_ref().is_some_and(PageHead::has_rule);
     let head = if route_chrome {
         head.map(|head| vault::tools::with_back(menu, cache, head))
-            .or_else(|| settings::frame::page_head(menu, cache))
             .or_else(|| vault::tools::page_head(menu, cache))
     } else {
         head
@@ -439,6 +431,24 @@ fn dashboard_layout<'a, T: Into<Element<'a, Message>>>(
         .into();
 
     dashboard_shell_with_info(menu, cache, content_column, cube_name, lightning_address)
+}
+
+thread_local! {
+    static IN_SETTINGS_SHEET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Renders an in-Cube settings view without the Cube dashboard shell or route
+/// head so the unified Settings sheet can draw it inside its shared frame.
+pub(crate) fn render_in_settings_sheet<T>(build: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_SETTINGS_SHEET.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = IN_SETTINGS_SHEET.with(|flag| flag.replace(true));
+    let _reset = Reset(previous);
+    build()
 }
 
 /// Iced invokes responsive builders during layout, after the root view has
@@ -556,6 +566,14 @@ pub fn dashboard_shell<'a, T: Into<Element<'a, Message>>>(
     )
 }
 
+/// Backup attention for the open Cube, including while Connect is signed out.
+pub(crate) fn backup_attention(cache: &Cache) -> Option<&'static str> {
+    crate::app::settings::backup_attention_label(
+        settings::general::device_kit_record(cache).presence(),
+        cache.current_cube_backed_up,
+    )
+}
+
 fn dashboard_shell_with_info<'a>(
     menu: &'a Menu,
     cache: &'a Cache,
@@ -563,11 +581,7 @@ fn dashboard_shell_with_info<'a>(
     cube_name: &'a str,
     lightning_address: Option<&'a str>,
 ) -> Element<'a, Message> {
-    // Passkey Cubes used to be exempt from this banner, because there was no
-    // way for one to back its seed up. There is now (**I11**), so an
-    // un-backed-up passkey Cube gets the same nudge as any other — it is the
-    // Cube that most needs it.
-    let show_backup_warning = !cache.current_cube_backed_up;
+    let show_backup_warning = backup_attention(cache);
     let nav_ctx = nav::NavContext {
         cube_name,
         lightning_address,
@@ -1552,7 +1566,7 @@ mod page_head_tests {
         Message,
     };
     use crate::app::cache::{Cache, WalletNames};
-    use crate::app::menu::{CubeSettingsOption, CubeSubMenu, Menu, VaultSubMenu};
+    use crate::app::menu::{CubeSubMenu, Menu, SparkSubMenu, VaultSubMenu};
     use coincube_ui::component::design::PageHead;
     use coincube_ui::widget::{Column, Element};
     use iced::advanced::widget::operation::{Focusable, Scrollable};
@@ -1828,7 +1842,7 @@ mod page_head_tests {
         let long = named("A very long Cube name\nthat goes on and on, line after line");
         let short = named("Everyday");
         let overview = Menu::Cube(CubeSubMenu::Overview);
-        let settings = Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::General));
+        let spark_receive = Menu::Spark(SparkSubMenu::Receive);
         let tools = Menu::Vault(VaultSubMenu::Recovery);
         let send = Menu::Vault(VaultSubMenu::Send);
         type Page = for<'a> fn(&'a Menu, &'a Cache) -> Element<'a, Message>;
@@ -1839,9 +1853,11 @@ mod page_head_tests {
                 "A very long Cube…",
             ),
             (
-                &settings,
-                |menu, cache| dashboard(menu, cache, rows()),
-                "Cube · A very long Cube…",
+                &spark_receive,
+                |menu, cache| {
+                    dashboard_headed(menu, cache, spark_page_head(cache, "Receive"), rows())
+                },
+                "Spark · A very long Cube…",
             ),
             (
                 &tools,
@@ -1968,5 +1984,78 @@ mod loading_placeholder_tests {
             let centre = |r: iced::Rectangle| r.x + r.width / 2.0;
             assert!((centre(title) - centre(cube)).abs() <= 1.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_attention_tests {
+    use super::*;
+    use crate::app::settings::ConnectKitHolds;
+    use crate::app::state::preferences::BalancePrivacy;
+    use crate::app::view::{nav::shell::capture_tests, shared::landing::capture};
+    use coincube_ui::locale::{render_in, Language};
+
+    fn cache(kit: Option<ConnectKitHolds>, backed_up: bool) -> Cache {
+        let mut cache = capture_tests::cache(false, BalancePrivacy::Shown);
+        cache.has_vault = true;
+        cache.has_imported_bitcoin = false;
+        cache.recovery_kit_file = None;
+        cache.recovery_kit_password_backed_up = false;
+        cache.created_with_recovery_kit = false;
+        cache.recovery_kit_last_backed_up_descriptor_fingerprint = None;
+        cache.recovery_kit_last_backed_up_keychain_descriptor_fingerprint = None;
+        cache.recovery_kit_connect_holds = kit;
+        cache.current_cube_backed_up = backed_up;
+        cache
+    }
+
+    fn sidebar(cache: &Cache, language: Language) -> capture::Inspection {
+        let menu = Menu::Cube(crate::app::menu::CubeSubMenu::Overview);
+        render_in(language, || {
+            capture::inspect_full_window(
+                "sidebar-backup-attention",
+                dashboard(&menu, cache, Column::new()),
+                (1440, 900),
+                "dark",
+                theme::Theme::dark(),
+            )
+        })
+    }
+
+    #[test]
+    fn registered_cube_warns_while_signed_out_until_a_kit_is_known() {
+        let mut cube = Cache {
+            connect_registered: true,
+            ..Cache::default()
+        };
+        let page = sidebar(&cube, Language::English);
+        assert!(page.contains("Kit not checked") && page.contains("Review"));
+        assert!(!page.contains("No Recovery Kit"));
+        let page = sidebar(&cube, Language::Spanish);
+        assert!(page.contains("Kit sin comprobar") && page.contains("Revisar"));
+
+        cube.recovery_kit_connect_holds = Some(ConnectKitHolds::Seed);
+        assert!(backup_attention(&cube).is_none());
+    }
+
+    /// A Full kit and a phrase never confirmed: nothing to warn about. No
+    /// kit and no confirmed phrase: "No Recovery Kit", in both languages.
+    #[test]
+    fn the_sidebar_warns_only_without_a_kit_or_a_confirmed_phrase() {
+        let full = cache(Some(ConnectKitHolds::SeedAndDescriptor), false);
+        assert!(backup_attention(&full).is_none());
+        let page = sidebar(&full, Language::English);
+        assert!(!page.contains("No Recovery Kit") && !page.contains("Backup not confirmed"));
+
+        let confirmed = cache(Some(ConnectKitHolds::Nothing), true);
+        assert!(backup_attention(&confirmed).is_none());
+
+        let none = cache(Some(ConnectKitHolds::Nothing), false);
+        assert_eq!(backup_attention(&none), Some("No Recovery Kit"));
+        let page = sidebar(&none, Language::English);
+        assert!(page.contains("No Recovery Kit") && page.contains("Review"));
+        assert!(!page.contains("Backup not confirmed"));
+        let page = sidebar(&none, Language::Spanish);
+        assert!(page.contains("Sin Kit de recuperación") && page.contains("Revisar"));
     }
 }

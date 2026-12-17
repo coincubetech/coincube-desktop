@@ -6,13 +6,13 @@
 //! queue + journal together drive both the POST and the wipe to completion on
 //! next launch.
 //!
-//! It lives at `duress-queue.json` in the data-directory root and is **never**
+//! It lives at [`DURESS_QUEUE_FILE`] in the data-directory root and is **never**
 //! touched by [`CubeWiper`](super::wipe::CubeWiper).
 //!
-//! Phase 4 adds the background drain loop (exponential backoff, online-state
-//! triggers) on top of the primitives here.
+//! Phase 4 adds the background drain loop (exponential backoff on launch and
+//! after activation) on top of the primitives here.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -85,40 +85,29 @@ impl DuressQueue {
     }
 
     fn read_locked(&self) -> io::Result<Vec<PendingActivation>> {
-        let bytes = match std::fs::read(self.path.as_path()) {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        super::migrate_legacy_root_files(dir);
+        let path =
+            super::readable_store_path(dir, super::LEGACY_DURESS_QUEUE_FILE, DURESS_QUEUE_FILE);
+        let bytes = match super::read_store_bytes(&path, self.path.as_path()) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let plain = super::cipher::open_json(dir, &bytes)?;
         serde_json::from_slice(&plain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     fn write_locked(&self, items: &[PendingActivation]) -> io::Result<()> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        super::migrate_legacy_root_files(dir);
         let json = serde_json::to_string_pretty(items)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         // A nonempty queue creates the device key. An empty queue does not,
         // so saving "nothing pending" on a fresh install does not plant
-        // `duress.key`.
+        // `DEVICE_KEY_FILE`.
         let bytes = super::cipher::seal_json(dir, &json, !items.is_empty())?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, self.path.as_path())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(self.path.as_path(), std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        super::write_bytes_atomic(self.path.as_path(), &bytes)
     }
 }
 
@@ -146,6 +135,21 @@ mod tests {
             enqueued_at: Utc::now(),
             attempts: 0,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_activation_in_a_read_only_legacy_store_is_not_lost() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let path = dir.join(super::super::LEGACY_DURESS_QUEUE_FILE);
+        std::fs::write(&path, serde_json::to_vec(&[item("legacy")]).unwrap()).unwrap();
+        let perms = std::fs::metadata(dir).unwrap().permissions();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let entries = DuressQueue::new(dir).entries();
+        std::fs::set_permissions(dir, perms).unwrap();
+        assert_eq!(entries.unwrap()[0].account_id, "legacy");
     }
 
     #[test]

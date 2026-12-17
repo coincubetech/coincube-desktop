@@ -58,3 +58,37 @@ pub fn items(ctx: &NavContext) -> Vec<SubItem> {
 
     items
 }
+
+/// Landing route for a Marketplace navigation click.
+///
+/// Only reached when Marketplace is shown, i.e. at least one child is
+/// structurally present *and* server-permitted. A child must clear the server
+/// gate (`p2p_on`/`buy_sell_on`) to be a candidate at all; among those we
+/// prefer one also available on the current network, so the click never drops
+/// the user onto a disabled panel when an enabled sibling exists. If every
+/// server-permitted child is network-disabled we still pick one — P2P routes
+/// to Settings (where the user adds a coordinator to lift the network gate),
+/// Buy/Sell to its own (greyed) panel.
+pub(super) fn marketplace_landing_menu(ctx: &NavContext<'_>) -> Menu {
+    let p2p = Menu::Marketplace(MarketplaceSubMenu::P2P(P2PSubMenu::Overview));
+    let p2p_settings = Menu::Marketplace(MarketplaceSubMenu::P2P(P2PSubMenu::Settings));
+    let buy_sell = Menu::Marketplace(MarketplaceSubMenu::BuySell);
+
+    let p2p_server = ctx.has_p2p && ctx.marketplace_flags.p2p_on();
+    let buy_sell_server = ctx.has_vault && ctx.marketplace_flags.buy_sell_on();
+    let p2p_net_ok =
+        p2p_server && features::p2p(ctx.network, ctx.p2p_test_coordinator).is_available();
+    let buy_sell_net_ok = buy_sell_server && features::buy_sell(ctx.network).is_available();
+
+    if p2p_net_ok {
+        p2p
+    } else if buy_sell_net_ok {
+        buy_sell
+    } else if p2p_server {
+        p2p_settings
+    } else if buy_sell_server {
+        buy_sell
+    } else {
+        p2p_settings
+    }
+}

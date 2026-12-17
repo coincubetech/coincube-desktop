@@ -527,6 +527,7 @@ mod tests {
                         &backup,
                         &pin,
                         None,
+                        false,
                         None,
                         None,
                         None,

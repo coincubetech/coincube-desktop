@@ -77,22 +77,67 @@
 //!
 //! # What this still does not hide
 //!
-//! `duress-state.json` is sealed under `duress.key` once enrollment is written,
-//! so `enrolled: true` is not plaintext. The presence of `duress.key` at the
-//! datadir root still says a device key was minted. What the decoy buys is a
+//! [`DURESS_STATE_FILE`](crate::services::duress::DURESS_STATE_FILE) is sealed
+//! under [`DEVICE_KEY_FILE`](crate::services::duress::cipher::DEVICE_KEY_FILE)
+//! once enrollment is written, so `enrolled: true` is not plaintext. The
+//! presence of that key file at the datadir root still says a device key was
+//! minted. What the decoy buys is a
 //! `mnemonics/` folder that is uniform on its own — the case where an attacker
 //! sees the Cube's files without the root, or is timing a running process
 //! rather than reading a disk.
 
 use std::path::{Path, PathBuf};
 
+use coincube_core::bip39;
 use coincube_core::miniscript::bitcoin::secp256k1::rand::RngCore;
+use coincube_core::seed_crypt::{self, DeviceSecret};
+use coincube_core::signer::{MasterSigner, MnemonicFileName, MASTER_SEED_LABEL};
+use zeroize::Zeroizing;
 
 use crate::chain::ChainId;
-use coincube_core::seed_crypt::{self, DeviceSecret};
-use coincube_core::signer::{MnemonicFileName, MASTER_SEED_LABEL};
 
 use super::UnlockError;
+
+/// Magic header for a Duress v2 Decoy Cube payload sealed inside the Cube's
+/// second slot (`CCDC1\0` + `id_len: u8` + `decoy_cube_id` + `entropy_len: u8`
+/// + BIP-39 entropy bytes).
+const DECOY_SLOT_MAGIC: &[u8; 6] = b"CCDC1\0";
+const HIDE_ONLY_SLOT_MAGIC: &[u8; 6] = b"CCDC2H";
+const SCRUB_SLOT_MAGIC: &[u8; 6] = b"CCDC2S";
+const COMMITTED_SCRUB_SLOT_MAGIC: &[u8; 6] = b"CCDC3S";
+
+/// Maximum UTF-8 byte length of a Decoy Cube ID stored in a dual-slot payload.
+const MAX_DECOY_CUBE_ID_LEN: usize = 128;
+
+/// Outcome of opening a Cube's second slot with a submitted PIN.
+pub enum MarkerMatch {
+    /// Legacy v1 duress marker (triggers wipe + cryptic screen).
+    LegacyMarker,
+    /// Duress v2 Decoy Cube slot carrying the Decoy Cube's ID and reconstructed
+    /// [`MasterSigner`] so the app can transition straight into Stealth Decoy
+    /// Session Mode.
+    Decoy {
+        decoy_cube_id: String,
+        scrub: Option<bool>,
+        /// Only a PIN verified against the currently committed enrollment carries this proof.
+        scrub_enrollment: Option<uuid::Uuid>,
+        signer: Box<MasterSigner>,
+    },
+}
+
+impl std::fmt::Debug for MarkerMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print key material from `MasterSigner`.
+        match self {
+            Self::LegacyMarker => f.write_str("MarkerMatch::LegacyMarker"),
+            Self::Decoy { decoy_cube_id, .. } => f
+                .debug_struct("MarkerMatch::Decoy")
+                .field("decoy_cube_id", decoy_cube_id)
+                .field("signer", &"<redacted>")
+                .finish(),
+        }
+    }
+}
 
 /// The sealed plaintext.
 ///
@@ -280,12 +325,187 @@ pub fn write<C: Into<ChainId>>(
     duress_pin: &str,
     device_secret: Option<&DeviceSecret>,
 ) -> Result<(), UnlockError> {
-    let folder = super::seed_folder(datadir_root, chain.into());
+    write_slot_payload(
+        datadir_root,
+        chain.into(),
+        cube_id,
+        file_name,
+        duress_pin,
+        device_secret,
+        MARKER_PLAINTEXT,
+    )
+}
+
+/// Arm Duress v2 Decoy Mode on this Cube by sealing a compact Decoy Cube
+/// payload (policy header, Cube ID, BIP-39 entropy, and a commit identifier
+/// for scrub-enabled slots) into the existing second slot (`duress_slot_file`).
+///
+/// Uses the exact same `seed_crypt::encrypt`, atomic write, `sync_all`,
+/// `0o400` permissions, and `match_seed_mtime` path as [`write`] so the
+/// on-disk blob is indistinguishable in size, wire version, KDF parameters,
+/// permissions, and mtime from both a regular master seed and a legacy marker.
+#[allow(clippy::too_many_arguments)]
+pub fn write_decoy_slot<C: Into<ChainId>>(
+    datadir_root: &Path,
+    chain: C,
+    cube_id: &str,
+    file_name: &str,
+    duress_pin: &str,
+    device_secret: Option<&DeviceSecret>,
+    decoy_cube_id: &str,
+    decoy_mnemonic: &str,
+    scrub_enrollment: Option<uuid::Uuid>,
+) -> Result<(), UnlockError> {
+    let payload = encode_decoy_payload(decoy_cube_id, decoy_mnemonic, scrub_enrollment)?;
+    write_slot_payload(
+        datadir_root,
+        chain.into(),
+        cube_id,
+        file_name,
+        duress_pin,
+        device_secret,
+        payload.as_slice(),
+    )
+}
+
+fn encode_decoy_payload(
+    decoy_cube_id: &str,
+    decoy_mnemonic: &str,
+    scrub_enrollment: Option<uuid::Uuid>,
+) -> Result<Zeroizing<Vec<u8>>, UnlockError> {
+    let id_bytes = decoy_cube_id.as_bytes();
+    if id_bytes.is_empty() || id_bytes.len() > MAX_DECOY_CUBE_ID_LEN {
+        return Err(UnlockError::Io(format!(
+            "invalid decoy_cube_id length: {} (must be 1..={})",
+            id_bytes.len(),
+            MAX_DECOY_CUBE_ID_LEN
+        )));
+    }
+    let mnemonic = bip39::Mnemonic::parse_in(bip39::Language::English, decoy_mnemonic.trim())
+        .map_err(|e| UnlockError::Io(format!("invalid decoy BIP-39 mnemonic: {e}")))?;
+    let entropy = Zeroizing::new(mnemonic.to_entropy());
+    if !matches!(entropy.len(), 16 | 20 | 24 | 28 | 32) {
+        return Err(UnlockError::Io(format!(
+            "unsupported decoy mnemonic entropy length: {}",
+            entropy.len()
+        )));
+    }
+    let total_len = DECOY_SLOT_MAGIC.len()
+        + 1
+        + id_bytes.len()
+        + 1
+        + entropy.len()
+        + scrub_enrollment.map_or(0, |_| 16);
+    if total_len > seed_crypt::MAX_PADDED_PAYLOAD {
+        return Err(UnlockError::Io(format!(
+            "decoy slot payload ({total_len} bytes) exceeds fixed envelope limit ({})",
+            seed_crypt::MAX_PADDED_PAYLOAD
+        )));
+    }
+    let mut payload = Zeroizing::new(Vec::with_capacity(total_len));
+    payload.extend_from_slice(if scrub_enrollment.is_some() {
+        COMMITTED_SCRUB_SLOT_MAGIC
+    } else {
+        HIDE_ONLY_SLOT_MAGIC
+    });
+    payload.push(id_bytes.len() as u8);
+    payload.extend_from_slice(id_bytes);
+    payload.push(entropy.len() as u8);
+    payload.extend_from_slice(entropy.as_slice());
+    if let Some(id) = scrub_enrollment {
+        payload.extend_from_slice(id.as_bytes());
+    }
+    Ok(payload)
+}
+
+fn decode_slot_payload(
+    plaintext: &[u8],
+    network: coincube_core::miniscript::bitcoin::Network,
+    scrub_committed: impl FnOnce(uuid::Uuid) -> bool,
+) -> Option<MarkerMatch> {
+    if plaintext == MARKER_PLAINTEXT {
+        return Some(MarkerMatch::LegacyMarker);
+    }
+    if plaintext.len() < DECOY_SLOT_MAGIC.len() + 2 {
+        return None;
+    }
+    let header = &plaintext[..DECOY_SLOT_MAGIC.len()];
+    let id_len = plaintext[DECOY_SLOT_MAGIC.len()] as usize;
+    if id_len == 0 || id_len > MAX_DECOY_CUBE_ID_LEN {
+        return None;
+    }
+    let id_start = DECOY_SLOT_MAGIC.len() + 1;
+    let id_end = id_start.checked_add(id_len)?;
+    let entropy_len_idx = id_end;
+    if plaintext.len() <= entropy_len_idx {
+        return None;
+    }
+    let decoy_cube_id = std::str::from_utf8(&plaintext[id_start..id_end])
+        .ok()?
+        .to_string();
+    let entropy_len = plaintext[entropy_len_idx] as usize;
+    if !matches!(entropy_len, 16 | 20 | 24 | 28 | 32) {
+        return None;
+    }
+    let entropy_start = entropy_len_idx + 1;
+    let entropy_end = entropy_start + entropy_len;
+    let suffix = plaintext.get(entropy_end..)?;
+    let (scrub, scrub_enrollment) = if header == COMMITTED_SCRUB_SLOT_MAGIC {
+        let id = uuid::Uuid::from_slice(suffix).ok()?;
+        let committed = scrub_committed(id);
+        (Some(committed), committed.then_some(id))
+    } else if !suffix.is_empty() {
+        return None;
+    } else if header == SCRUB_SLOT_MAGIC {
+        // Existing explicit-policy slots predate the commit record. New
+        // enrollments never stage this format.
+        (Some(true), None)
+    } else if header == HIDE_ONLY_SLOT_MAGIC {
+        (Some(false), None)
+    } else if header == DECOY_SLOT_MAGIC {
+        (None, None)
+    } else {
+        return None;
+    };
+    let entropy = Zeroizing::new(plaintext[entropy_start..entropy_end].to_vec());
+    let mnemonic = bip39::Mnemonic::from_entropy(&entropy).ok()?;
+    let words = Zeroizing::new(mnemonic.to_string());
+    let signer = MasterSigner::from_str(network, &words).ok()?;
+    Some(MarkerMatch::Decoy {
+        decoy_cube_id,
+        scrub,
+        scrub_enrollment,
+        signer: Box::new(signer),
+    })
+}
+
+fn write_slot_payload(
+    datadir_root: &Path,
+    chain: ChainId,
+    cube_id: &str,
+    file_name: &str,
+    duress_pin: &str,
+    device_secret: Option<&DeviceSecret>,
+    payload: &[u8],
+) -> Result<(), UnlockError> {
+    let folder = super::seed_folder(datadir_root, chain);
     std::fs::create_dir_all(&folder).map_err(|e| UnlockError::Io(e.to_string()))?;
 
-    let blob = seed_crypt::encrypt(MARKER_PLAINTEXT, duress_pin, cube_id, device_secret)
+    let blob = seed_crypt::encrypt(payload, duress_pin, cube_id, device_secret)
         .map_err(|e| UnlockError::Io(e.to_string()))?;
 
+    replace_slot_bytes(datadir_root, chain, file_name, &blob)
+}
+
+/// Publish a complete encrypted slot atomically. Rollback uses the same metadata
+/// handling as arming so recovering a previous ciphertext preserves its cover.
+pub(crate) fn replace_slot_bytes(
+    datadir_root: &Path,
+    chain: ChainId,
+    file_name: &str,
+    blob: &[u8],
+) -> Result<(), UnlockError> {
+    let folder = super::seed_folder(datadir_root, chain);
     let target = folder.join(file_name);
 
     // Write beside, flush to disk, rename over, then tighten permissions.
@@ -301,7 +521,7 @@ pub fn write<C: Into<ChainId>>(
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp).map_err(|e| UnlockError::Io(e.to_string()))?;
-        f.write_all(&blob)
+        f.write_all(blob)
             .map_err(|e| UnlockError::Io(e.to_string()))?;
         // Without this the rename can be durable while the contents are not, so
         // a crash could leave a Cube armed with an empty marker that no PIN
@@ -313,7 +533,8 @@ pub fn write<C: Into<ChainId>>(
     // the rename rather than on the temp file, so the rename's source is never
     // read-only either — see the matching note in `rewrite_file`.
     super::allow_overwrite(&target);
-    std::fs::rename(&tmp, &target).map_err(|e| UnlockError::Io(e.to_string()))?;
+    crate::services::duress::replace_file(&tmp, &target)
+        .map_err(|e| UnlockError::Io(e.to_string()))?;
     super::restrict_permissions(&target);
     match_seed_mtime(&folder, &target);
     Ok(())
@@ -377,7 +598,39 @@ pub fn remove<C: Into<ChainId>>(
     }
 }
 
-/// Does `pin` open this Cube's duress marker?
+/// Trial-decrypts this Cube's second slot once with `pin` and classifies a
+/// match as either [`MarkerMatch::LegacyMarker`] or [`MarkerMatch::Decoy`].
+pub fn open<C: Into<ChainId>>(
+    datadir_root: &Path,
+    chain: C,
+    cube_id: &str,
+    file_name: Option<&str>,
+    pin: &str,
+    device_secret: Option<&DeviceSecret>,
+) -> Option<MarkerMatch> {
+    let file_name = file_name?;
+    let chain = chain.into();
+    let target = path(datadir_root, chain, file_name);
+    let blob = std::fs::read(&target).ok()?;
+    open_bytes(datadir_root, chain, cube_id, pin, device_secret, &blob)
+}
+
+pub(super) fn open_bytes(
+    datadir_root: &Path,
+    chain: ChainId,
+    cube_id: &str,
+    pin: &str,
+    device_secret: Option<&DeviceSecret>,
+    blob: &[u8],
+) -> Option<MarkerMatch> {
+    let plaintext = seed_crypt::decrypt_with(blob, pin, cube_id, device_secret).ok()?;
+    decode_slot_payload(plaintext.as_slice(), chain.bitcoin_network(), |id| {
+        crate::services::duress::slot_enrollment_committed(datadir_root, id)
+    })
+}
+
+/// Does `pin` open this Cube's duress marker (either legacy v1 marker or v2
+/// decoy slot)?
 ///
 /// `false` for a Cube with no marker — never a permissive default. A duress
 /// activation is destructive, so it must only ever follow an explicit,
@@ -386,8 +639,9 @@ pub fn remove<C: Into<ChainId>>(
 /// # Timing
 ///
 /// Every Cube carries a second slot from creation — [`write_decoy`] when duress
-/// is not armed, [`write()`] when it is (unit 6b) — so this costs exactly one
-/// Argon2id derivation at the seed file's parameters either way.
+/// is not armed, [`write()`] / [`write_decoy_slot()`] when it is (unit 6b) —
+/// so this costs exactly one Argon2id derivation at the seed file's parameters
+/// either way.
 ///
 /// That is what keeps **wrong-vs-duress** indistinguishable on an armed Cube
 /// (I2), and it is also what closed the older **armed-vs-unarmed** oracle: an
@@ -409,17 +663,7 @@ pub fn verify<C: Into<ChainId>>(
     pin: &str,
     device_secret: Option<&DeviceSecret>,
 ) -> bool {
-    let Some(file_name) = file_name else {
-        return false;
-    };
-    let target = path(datadir_root, chain, file_name);
-    let Ok(blob) = std::fs::read(&target) else {
-        return false;
-    };
-    match seed_crypt::decrypt_with(&blob, pin, cube_id, device_secret) {
-        Ok(plaintext) => plaintext.as_slice() == MARKER_PLAINTEXT,
-        Err(_) => false,
-    }
+    open(datadir_root, chain, cube_id, file_name, pin, device_secret).is_some()
 }
 
 #[cfg(test)]
@@ -1116,5 +1360,188 @@ mod tests {
             );
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    fn runtime_pin(seed: u8) -> Zeroizing<String> {
+        Zeroizing::new(format!(
+            "{}{}{}{}",
+            (seed % 9) + 1,
+            ((seed.wrapping_add(2)) % 9) + 1,
+            ((seed.wrapping_add(4)) % 9) + 1,
+            ((seed.wrapping_add(6)) % 9) + 1
+        ))
+    }
+
+    #[test]
+    fn legacy_decoy_payload_leaves_scrub_policy_to_its_saved_enrollment() {
+        let mnemonic = MasterSigner::generate(NET).unwrap().mnemonic_str();
+        let mut payload = encode_decoy_payload("legacy", &mnemonic, None).unwrap();
+        payload[..DECOY_SLOT_MAGIC.len()].copy_from_slice(DECOY_SLOT_MAGIC);
+        assert!(matches!(
+            decode_slot_payload(&payload, NET, |_| false),
+            Some(MarkerMatch::Decoy { scrub: None, .. })
+        ));
+    }
+
+    #[test]
+    fn write_decoy_slot_round_trips_12_and_24_word_mnemonics_and_matches_envelope_size() {
+        let dir = tmp_dir("decoy-slot-rt");
+        let secp = Secp256k1::signing_only();
+        let duress_pin = runtime_pin(3);
+        let wrong_pin = runtime_pin(7);
+
+        let seed_file = store_seed(&dir, "cube-real", 12);
+        let seed_len = std::fs::read(path(&dir, NET, &seed_file)).unwrap().len();
+        let legacy_slot = new_file_name(TS);
+        write(&dir, NET, "cube-real", &legacy_slot, &duress_pin, None).unwrap();
+        let legacy_len = std::fs::read(path(&dir, NET, &legacy_slot)).unwrap().len();
+
+        for (entropy_len, decoy_id) in [(16usize, "decoy-12w-id"), (32usize, "decoy-24w-id")] {
+            let mut entropy = Zeroizing::new(vec![0u8; entropy_len]);
+            coincube_core::miniscript::bitcoin::secp256k1::rand::thread_rng()
+                .fill_bytes(entropy.as_mut());
+            let mnemonic = bip39::Mnemonic::from_entropy(&entropy).unwrap();
+            let mnemonic_str = Zeroizing::new(mnemonic.to_string());
+            let expected_signer = MasterSigner::from_str(NET, &mnemonic_str).unwrap();
+            let expected_fp = expected_signer.fingerprint(&secp);
+
+            let slot = new_file_name(TS);
+            let enrollment = (entropy_len == 32).then(uuid::Uuid::new_v4);
+            write_decoy_slot(
+                &dir,
+                NET,
+                "cube-real",
+                &slot,
+                &duress_pin,
+                None,
+                decoy_id,
+                &mnemonic_str,
+                enrollment,
+            )
+            .unwrap();
+
+            if let Some(id) = enrollment {
+                // An older commit, even one for the same Cube and PIN, must
+                // not enable the new scrub slot after a restart.
+                crate::services::duress::commit_slot_enrollment(&dir, uuid::Uuid::new_v4())
+                    .unwrap();
+                assert!(matches!(
+                    open(&dir, NET, "cube-real", Some(&slot), &duress_pin, None),
+                    Some(MarkerMatch::Decoy {
+                        scrub: Some(false),
+                        scrub_enrollment: None,
+                        ..
+                    })
+                ));
+                // Corrupt unrelated state does not turn a staged slot into a
+                // committed one, or disable an already committed one.
+                std::fs::write(
+                    crate::services::duress::DuressLocalState::path(&dir),
+                    b"unreadable",
+                )
+                .unwrap();
+                assert!(matches!(
+                    open(&dir, NET, "cube-real", Some(&slot), &duress_pin, None),
+                    Some(MarkerMatch::Decoy {
+                        scrub: Some(false),
+                        scrub_enrollment: None,
+                        ..
+                    })
+                ));
+                crate::services::duress::commit_slot_enrollment(&dir, id).unwrap();
+            }
+
+            let blob_len = std::fs::read(path(&dir, NET, &slot)).unwrap().len();
+            assert_eq!(
+                blob_len, seed_len,
+                "decoy slot blob must match master-seed envelope length"
+            );
+            assert_eq!(
+                blob_len, legacy_len,
+                "decoy slot blob must match legacy marker envelope length"
+            );
+
+            assert!(verify(
+                &dir,
+                NET,
+                "cube-real",
+                Some(&slot),
+                &duress_pin,
+                None
+            ));
+            assert!(!verify(
+                &dir,
+                NET,
+                "cube-real",
+                Some(&slot),
+                &wrong_pin,
+                None
+            ));
+
+            match open(&dir, NET, "cube-real", Some(&slot), &duress_pin, None) {
+                Some(MarkerMatch::Decoy {
+                    decoy_cube_id,
+                    signer,
+                    scrub,
+                    scrub_enrollment,
+                }) => {
+                    assert_eq!(scrub_enrollment, enrollment);
+                    assert_eq!(scrub, Some(entropy_len == 32));
+                    assert_eq!(decoy_cube_id, decoy_id);
+                    assert_eq!(signer.fingerprint(&secp), expected_fp);
+                    assert_eq!(signer.words(), expected_signer.words());
+                }
+                other => panic!("expected MarkerMatch::Decoy, got {:?}", other),
+            }
+            assert!(open(&dir, NET, "cube-real", Some(&slot), &wrong_pin, None).is_none());
+        }
+
+        // Validation guards: empty or oversized decoy_cube_id and invalid mnemonic fail cleanly.
+        let bad_slot = new_file_name(TS);
+        let valid_mnemonic = Zeroizing::new(
+            MasterSigner::generate(NET)
+                .unwrap()
+                .mnemonic_str()
+                .to_string(),
+        );
+        assert!(write_decoy_slot(
+            &dir,
+            NET,
+            "cube-real",
+            &bad_slot,
+            &duress_pin,
+            None,
+            "",
+            &valid_mnemonic,
+            None
+        )
+        .is_err());
+        let too_long_id = "x".repeat(MAX_DECOY_CUBE_ID_LEN + 1);
+        assert!(write_decoy_slot(
+            &dir,
+            NET,
+            "cube-real",
+            &bad_slot,
+            &duress_pin,
+            None,
+            &too_long_id,
+            &valid_mnemonic,
+            None
+        )
+        .is_err());
+        assert!(write_decoy_slot(
+            &dir,
+            NET,
+            "cube-real",
+            &bad_slot,
+            &duress_pin,
+            None,
+            "decoy-ok",
+            "not a valid mnemonic",
+            None
+        )
+        .is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

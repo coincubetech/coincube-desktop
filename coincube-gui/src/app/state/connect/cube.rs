@@ -1044,16 +1044,6 @@ impl ConnectCubePanel {
                 }
             }
 
-            ConnectCubeMessage::LightningAddressLoaded {
-                generation,
-                address,
-            } => {
-                if generation != self.session_generation {
-                    return iced::Task::none();
-                }
-                self.lightning_address = address;
-            }
-
             ConnectCubeMessage::LnUsernameChanged(input) => {
                 return self.on_ln_username_changed(input)
             }
@@ -2270,10 +2260,6 @@ mod tests {
                 addr: lightning("account-a@coincube.io"),
                 message: "old account".to_owned(),
             },
-        });
-        let _ = panel.update_message(ConnectCubeMessage::LightningAddressLoaded {
-            generation: old_generation,
-            address: Some(lightning("account-a@coincube.io")),
         });
         assert!(panel.lightning_address.is_none());
         assert!(panel.ln_reconcile_needs_reregister.is_none());

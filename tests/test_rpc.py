@@ -927,8 +927,9 @@ def test_update_spend(coincubed, bitcoind):
         # Legacy ECDSA partial_sigs must be rejected on Taproot Vault spends.
         psbt_wrong_type = PSBT.from_base64(res["psbt"])
         psbt_wrong_type.i[0].map[PSBT_IN_PARTIAL_SIG] = {dummy_pk_a: dummy_sig_a}
+        wrong_type_payload = psbt_wrong_type.to_base64()
         with pytest.raises(RpcError, match="Unsupported Vault sighash"):
-            coincubed.rpc.updatespend(psbt_wrong_type.to_base64())
+            coincubed.rpc.updatespend(wrong_type_payload)
 
         # Merge two Taproot script-path signatures (Default 64-byte and All 65-byte).
         dummy_tap_key_a = dummy_pk_a[1:] + bytes.fromhex("11" * 32)

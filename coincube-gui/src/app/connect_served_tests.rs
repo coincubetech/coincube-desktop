@@ -176,6 +176,7 @@ async fn reach_dashboard(app: &mut App) -> Vec<Message> {
             crate::services::coincube::DuressCheckOutcome::Ok(clear),
             generation,
             0,
+            crate::services::duress::active_enrollment_revision(),
         ),
     ))))
     .await

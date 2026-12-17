@@ -263,12 +263,6 @@ impl ShiftStatusKind {
         )
     }
 
-    /// Whether this state needs the user to act, as opposed to just waiting.
-    /// Drives a call-to-action rather than a progress indicator.
-    pub fn needs_user_action(&self) -> bool {
-        matches!(self, Self::Review | Self::Error)
-    }
-
     /// The sentence shown under the status. Held and failed shifts get
     /// something actionable; the rest get an expectation-setter.
     pub fn guidance(&self) -> &'static str {
@@ -470,7 +464,6 @@ mod tests {
             review.is_terminal(),
             "a held shift will not advance by itself"
         );
-        assert!(review.needs_user_action());
         assert!(review.guidance().contains("contact SideShift"));
     }
 
@@ -494,7 +487,6 @@ mod tests {
         for s in ["waiting", "pending", "processing", "settling"] {
             let kind = ShiftStatusKind::from(s);
             assert!(!kind.is_terminal(), "{} should keep polling", s);
-            assert!(!kind.needs_user_action(), "{} needs no user action", s);
         }
         // On-chain settle means a confirmation wait; the copy must say so
         // rather than implying it's instant.

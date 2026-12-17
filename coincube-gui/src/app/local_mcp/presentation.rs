@@ -579,6 +579,9 @@ fn client_controls<'a>(
             ]
             .spacing(8),
         );
+    if settings.revoke_confirmation.as_deref() == Some(client.id.as_str()) {
+        body = body.push(revoke_confirmation(&client.name, &client.id));
+    }
     body = body.push(match setup {
         #[cfg(any(target_os = "macos", windows))]
         Some(super::SetupStatus::ClaudeDesktopOpened) => column![
@@ -1330,7 +1333,7 @@ mod mcp_transaction_presentation_tests {
 }
 
 pub(super) fn revoke_confirmation<'a>(client_name: &str, id: &str) -> Ui<'a> {
-    container(column![
+    let copy = column![
         heading(localized_copy("Revoke this client's access?")),
         muted(localized_format!(
             "{client_name} will lose access immediately. This cannot be undone; pairing again creates a new private configuration.",
@@ -1351,20 +1354,9 @@ pub(super) fn revoke_confirmation<'a>(client_name: &str, id: &str) -> Ui<'a> {
                 theme::design::button::ActionKind::Destructive,
             ),
         ].spacing(8),
-    ].spacing(14))
-    .width(Length::Fixed(460.0))
-    .padding(22)
-    .style(|theme: &theme::Theme| iced::widget::container::Style {
-        text_color: Some(theme.colors.shell.ink),
-        background: Some(Background::Color(theme.colors.shell.panel)),
-        border: Border {
-            color: theme.colors.shell.line,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
+    ]
+    .spacing(8);
+    page::note(coincube_ui::component::design::Tone::Bad, copy, None)
 }
 
 /// Which kind of access the pairing form is set to grant. Each is its own
@@ -1701,26 +1693,7 @@ fn legacy_and_failure<'a>(
             ));
         }
         #[cfg(feature = "mcp-proposals")]
-        if active {
-            legacy = match settings
-                .proposals
-                .as_ref()
-                .and_then(|store| store.pending().ok())
-                .flatten()
-            {
-                Some(proposal) => legacy.push(proposal_card(
-                    iced::advanced::widget::Id::from("tenshu.ai-access.temporary.proposal"),
-                    proposal.topology.recovery.quorum.threshold,
-                    proposal.topology.recovery.quorum.key_count,
-                    proposal.topology.recovery.relative_delay_blocks,
-                    false,
-                    message(Message::ReviewProposal),
-                )),
-                None => legacy.push(muted(localized_copy(
-                    "Waiting for a proposal from your client.",
-                ))),
-            };
-        }
+        let legacy = append_legacy_proposal(settings, legacy, active);
         body = body.push(page::note(Tone::Muted, legacy, None));
     }
     if settings.failed {
@@ -1734,6 +1707,36 @@ fn legacy_and_failure<'a>(
         ));
     }
     body
+}
+
+#[cfg(all(any(unix, windows), feature = "mcp-proposals"))]
+fn append_legacy_proposal<'a>(
+    settings: &Settings,
+    legacy: Column<'a, view::Message, theme::Theme>,
+    active: bool,
+) -> Column<'a, view::Message, theme::Theme> {
+    if active {
+        match settings
+            .proposals
+            .as_ref()
+            .and_then(|store| store.pending().ok())
+            .flatten()
+        {
+            Some(proposal) => legacy.push(proposal_card(
+                iced::advanced::widget::Id::from("tenshu.ai-access.temporary.proposal"),
+                proposal.topology.recovery.quorum.threshold,
+                proposal.topology.recovery.quorum.key_count,
+                proposal.topology.recovery.relative_delay_blocks,
+                false,
+                message(Message::ReviewProposal),
+            )),
+            None => legacy.push(muted(localized_copy(
+                "Waiting for a proposal from your client.",
+            ))),
+        }
+    } else {
+        legacy
+    }
 }
 
 /// The empty-Cube page: the same rhythm as AI access, offering the two

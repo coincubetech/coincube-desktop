@@ -112,6 +112,20 @@ controlled unfunded PSBT, never a recognized UTXO or transaction acceptance.
 
 ## Repeatability, retirement and interruption
 
+When a native run stops with `native_unfunded_history_unknown` before the
+ordinary Bitcoin Testnet4 wipe, a subsequent run can reclaim its Cube slot.
+Set `native_recovery.retire_testnet4_from` to the absolute path of the retained
+run. Use the existing `qa_cleanup` workstation configuration and retain its
+funding-source exclusions. At capacity, the runner automatically checks the
+prior process result, exact Cube and account, sealed file inventory, and full
+encrypted Recovery Kit. It requires a fresh unfunded history scan and confirms
+that there are no shared members, registered Vaults, keys, or pending requests
+before deleting the remote Cube and reading back its absence.
+
+The runner retains the complete original profile, encrypted backup, macOS
+Keychain records, and evidence. It targets one configured prior run. A source,
+binding, or chain mismatch blocks cleanup.
+
 Before any native PIN, password, profile or production canary is created, a
 signed read-only process validates the real account, chain capability, all-network
 owned/shared UUID absence, pending approvals/sessions/decrypt requests and exact

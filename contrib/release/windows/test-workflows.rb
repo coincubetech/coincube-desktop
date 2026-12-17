@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
-# Structural regression checks use Ruby's standard-library YAML parser.
+# Structural regression checks use Ruby's standard-library YAML and XML parsers.
 require 'yaml'
+require 'rexml/document'
 
 root = File.expand_path('../../..', __dir__)
 checks = 0
@@ -219,4 +220,29 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
       bound['run'].include?('[ -z "$EXPECTED_DIGEST" ]'), 'checksums MSI digest source')
   end
 end
+
+# Advertised shortcuts need an MSI Icon entry with the target's extension;
+# Windows cannot discover the executable's embedded icon through the shortcut.
+begin
+  wix = REXML::Document.new(File.read(File.join(root, 'contrib/release/wix/main.wxs')))
+rescue REXML::ParseException => e
+  abort "main.wxs: invalid XML: #{e.message}"
+end
+ns = { 'wix' => 'http://schemas.microsoft.com/wix/2006/wi' }
+check.call(REXML::XPath.first(wix, '/wix:Wix/wix:Product', ns), 'main.wxs: missing WiX Product')
+shortcut = REXML::XPath.first(wix, '//wix:Shortcut[@Id="StartMenuShortcut"]', ns)
+check.call(shortcut, 'main.wxs: missing StartMenuShortcut')
+icon_id = shortcut.attributes['Icon']
+check.call(icon_id && !icon_id.empty?, 'main.wxs: StartMenuShortcut must reference an Icon')
+icons = REXML::XPath.match(wix, '/wix:Wix/wix:Product/wix:Icon', ns)
+icon = icons.find { |entry| entry.attributes['Id'] == icon_id }
+check.call(icon, 'main.wxs: StartMenuShortcut references a missing Icon')
+check.call(icon_id.end_with?('.exe'), 'main.wxs: StartMenuShortcut Icon Id must end in .exe')
+source = icon.attributes['SourceFile'].to_s
+check.call(source.start_with?('$(var.CargoTargetBinDir)'), 'main.wxs: StartMenuShortcut Icon must use CargoTargetBinDir')
+check.call(source.end_with?('\\coincube.exe'), 'main.wxs: StartMenuShortcut Icon must come from coincube.exe')
+arp_icon = REXML::XPath.first(wix, '/wix:Wix/wix:Product/wix:Property[@Id="ARPPRODUCTICON"]', ns)
+check.call(arp_icon && arp_icon.attributes['Value'] == 'AppIcon', 'main.wxs: ARPPRODUCTICON must remain AppIcon')
+check.call(icons.any? { |entry| entry.attributes['Id'] == 'AppIcon' }, 'main.wxs: missing AppIcon')
+
 puts "PASS: #{checks} Windows workflow checks"

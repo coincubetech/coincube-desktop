@@ -197,11 +197,6 @@ impl<'a, M> PaymentResult<'a, M> {
         self
     }
 
-    pub fn on_activity_maybe(mut self, message: Option<M>) -> Self {
-        self.on_activity = message;
-        self
-    }
-
     /// A link under a masked amount that shows it (the same change as the
     /// top bar's eye, which a dialog covers).
     pub fn reveal(mut self, label: &'static str, message: M) -> Self {

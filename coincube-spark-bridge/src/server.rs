@@ -298,7 +298,10 @@ async fn handle_request(request: Request, state: Arc<ServerState>) -> Response {
             handle_get_cross_chain_routes(id, params, state).await
         }
         Method::PrepareCrossChain(params) => handle_prepare_cross_chain(id, params, state).await,
-        Method::SendPayment(params) => handle_send_payment(id, params, state).await,
+        Method::SendPayment(params) => handle_send_payment(id, params, None, state).await,
+        Method::SendMatchedBolt11(params) => {
+            handle_send_payment(id, params.payment, Some(params.invoice), state).await
+        }
         Method::ReceiveBolt11(params) => handle_receive_bolt11(id, params, state).await,
         Method::ReceiveOnchain(params) => handle_receive_onchain(id, params, state).await,
         Method::ReceiveSpark => handle_receive_spark(id, state).await,
@@ -2401,19 +2404,9 @@ fn cross_chain_prepare_failed(
 async fn handle_send_payment(
     id: u64,
     params: coincube_spark_protocol::SendPaymentParams,
+    matched_invoice: Option<String>,
     state: Arc<ServerState>,
 ) -> Response {
-    let sdk = match state.sdk.read().await.clone() {
-        Some(s) => s,
-        None => {
-            return Response::err(
-                id,
-                ErrorKind::NotConnected,
-                "init must succeed before send_payment",
-            );
-        }
-    };
-
     // Phase 4e: the same `SendPayment` RPC handles both regular sends
     // and LNURL-pay sends. We look up the handle in `pending_prepares`
     // first; if it's not there, fall through to `pending_lnurl_prepares`
@@ -2432,6 +2425,32 @@ async fn handle_send_payment(
         let guard = state.pending_prepares.lock().await;
         guard.get(&handle).map(|(_, prepare)| prepare.clone())
     };
+    if let Some(invoice) = matched_invoice.as_deref() {
+        let Some(prepare) = peeked.as_ref() else {
+            return missing_send_prepare(id, &handle);
+        };
+        let binds = prepare.token_identifier.is_none()
+            && matches!(&prepare.payment_method, SendPaymentMethod::Bolt11Invoice { invoice_details, .. }
+                if invoice_details.invoice.bolt11.eq_ignore_ascii_case(invoice));
+        if !binds {
+            return Response::err(
+                id,
+                ErrorKind::BadRequest,
+                coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH,
+            );
+        }
+    }
+    let sdk = match state.sdk.read().await.clone() {
+        Some(s) => s,
+        None => {
+            return Response::err(
+                id,
+                ErrorKind::NotConnected,
+                "init must succeed before send_payment",
+            );
+        }
+    };
+
     if let Some(prepare) = peeked {
         let retain_on_failure =
             prepare.token_identifier.is_some() || prepare.conversion_estimate.is_some();
@@ -2451,13 +2470,14 @@ async fn handle_send_payment(
         return execute_lnurl_send(id, sdk, prepare, params.idempotency_key).await;
     }
 
+    missing_send_prepare(id, &handle)
+}
+
+fn missing_send_prepare(id: u64, handle: &str) -> Response {
     Response::err(
         id,
         ErrorKind::BadRequest,
-        format!(
-            "no pending prepare for handle {} (consumed, expired, or never existed)",
-            handle
-        ),
+        format!("no pending prepare for handle {handle} (consumed, expired, or never existed)"),
     )
 }
 
@@ -5045,6 +5065,78 @@ mod p0_stub_tests {
         }
     }
 
+    #[tokio::test]
+    async fn matched_bolt11_checks_the_preparation_before_sending() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(ServerState::new(tx));
+        let mut bolt11 = send_prepare();
+        bolt11.payment_method = SendPaymentMethod::Bolt11Invoice {
+            invoice_details: breez_sdk_spark::Bolt11InvoiceDetails {
+                invoice: breez_sdk_spark::Bolt11Invoice {
+                    bolt11: "lnbc1original".into(),
+                    source: breez_sdk_spark::PaymentRequestSource {
+                        bip_21_uri: None,
+                        bip_353_address: None,
+                    },
+                },
+                amount_msat: None,
+                description: None,
+                description_hash: None,
+                expiry: 0,
+                min_final_cltv_expiry_delta: 0,
+                network: breez_sdk_spark::BitcoinNetwork::Bitcoin,
+                payee_pubkey: String::new(),
+                payment_hash: String::new(),
+                payment_secret: String::new(),
+                routing_hints: Vec::new(),
+                timestamp: 0,
+            },
+            spark_transfer_fee_sats: None,
+            lightning_fee_sats: 0,
+        };
+        state.pending_prepares.lock().await.extend([
+            ("bolt11".into(), (Instant::now(), bolt11)),
+            ("spark".into(), (Instant::now(), send_prepare())),
+        ]);
+        let mismatch = coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH;
+        for (handle, invoice, expected_kind, expected_message) in [
+            (
+                "bolt11",
+                "lnbc1replacement",
+                ErrorKind::BadRequest,
+                mismatch,
+            ),
+            ("spark", "lnbc1original", ErrorKind::BadRequest, mismatch),
+            (
+                "expired",
+                "lnbc1original",
+                ErrorKind::BadRequest,
+                "no pending prepare for handle expired (consumed, expired, or never existed)",
+            ),
+            (
+                "bolt11",
+                "LNBC1ORIGINAL",
+                ErrorKind::NotConnected,
+                "init must succeed before send_payment",
+            ),
+        ] {
+            let err = answer(
+                &state,
+                Method::SendMatchedBolt11(coincube_spark_protocol::SendMatchedBolt11Params {
+                    payment: coincube_spark_protocol::SendPaymentParams {
+                        prepare_handle: handle.into(),
+                        idempotency_key: None,
+                    },
+                    invoice: invoice.into(),
+                }),
+            )
+            .await;
+            assert_eq!(err.kind, expected_kind);
+            assert_eq!(err.message, expected_message);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
     /// A handle `swap` doesn't hold is refused as `BadRequest`, the definite
     /// kind, saying nothing was sent: an unknown one, and a send's, which
     /// `swap` never executes and leaves for `send_payment`.
@@ -5091,6 +5183,13 @@ mod auto_convert_handler_tests {
             Method::SendPayment(coincube_spark_protocol::SendPaymentParams {
                 prepare_handle: "test".into(),
                 idempotency_key: None,
+            }),
+            Method::SendMatchedBolt11(coincube_spark_protocol::SendMatchedBolt11Params {
+                payment: coincube_spark_protocol::SendPaymentParams {
+                    prepare_handle: "test".into(),
+                    idempotency_key: None,
+                },
+                invoice: "lnbc1test".into(),
             }),
             Method::GetInfo(GetInfoParams {
                 ensure_synced: Some(true),

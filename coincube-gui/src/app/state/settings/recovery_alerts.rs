@@ -930,6 +930,9 @@ fn confirm_full_cube(
             .map_err(|e| format!("PIN task failed: {}", e));
             match seed_trial {
                 Ok(Ok(SeedBlobOutcome::Duress(proof))) => FullCubeTaskResult::Duress(proof),
+                Ok(Ok(SeedBlobOutcome::DecoyUnlock(proof))) => {
+                    FullCubeTaskResult::DecoyUnlock(proof)
+                }
                 Ok(Ok(SeedBlobOutcome::Ready(seed_json))) => {
                     if cancelled.load(Ordering::Acquire) {
                         FullCubeTaskResult::Expired
@@ -950,6 +953,9 @@ fn confirm_full_cube(
         move |res| match res {
             FullCubeTaskResult::Duress(proof) => {
                 Message::View(view::Message::DuressActivateLocal(proof))
+            }
+            FullCubeTaskResult::DecoyUnlock(proof) => {
+                Message::View(view::Message::DuressActivateDecoy(proof))
             }
             FullCubeTaskResult::Ready => ra_msg(RecoveryAlertsMessage::FullCubePinReady(
                 attempt,
@@ -1030,6 +1036,7 @@ fn seed_blob_cube(cache: &Cache, local_cube_id: &str) -> Result<SeedBlobCube, St
 enum SeedBlobOutcome {
     Ready(Zeroizing<Vec<u8>>),
     Duress(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    DecoyUnlock(crate::pin_entry::VerifiedDecoyUnlock),
 }
 
 impl std::fmt::Debug for SeedBlobOutcome {
@@ -1037,6 +1044,7 @@ impl std::fmt::Debug for SeedBlobOutcome {
         match self {
             Self::Ready(_) => f.write_str("Ready(<redacted>)"),
             Self::Duress(_) => f.write_str("Duress"),
+            Self::DecoyUnlock(_) => f.write_str("DecoyUnlock"),
         }
     }
 }
@@ -1046,6 +1054,7 @@ enum FullCubeTaskResult {
     Failed(String),
     Expired,
     Duress(crate::services::unlock::throttle::VerifiedSeedExportDuress),
+    DecoyUnlock(crate::pin_entry::VerifiedDecoyUnlock),
 }
 
 fn build_seed_blob_json(
@@ -1081,6 +1090,9 @@ fn build_seed_blob_json(
         crate::services::unlock::throttle::SeedExportCubeAttempt::Words(words) => words,
         crate::services::unlock::throttle::SeedExportCubeAttempt::Duress(proof) => {
             return Ok(SeedBlobOutcome::Duress(proof));
+        }
+        crate::services::unlock::throttle::SeedExportCubeAttempt::DecoyUnlock(proof) => {
+            return Ok(SeedBlobOutcome::DecoyUnlock(proof));
         }
         crate::services::unlock::throttle::SeedExportCubeAttempt::Wrong(penalty) => {
             return Err(if penalty.is_zero() {

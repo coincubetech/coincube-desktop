@@ -484,7 +484,6 @@ fn an_existing_target_is_found_by_descriptor_on_the_fork_chain_only() {
         pinned_at: None,
         keys: Vec::new(),
         hardware_wallets: Vec::new(),
-        remote_backend_auth: None,
         start_internal_bitcoind: None,
         pending_rescan: None,
         keychain_keys_recorded: false,
@@ -1396,90 +1395,6 @@ async fn an_install_interrupted_between_the_wallet_and_the_cube_stays_retryable(
     let _ = std::fs::remove_dir_all(root.path());
 }
 
-/// A source Vault on the retired Liana Connect backend has no local daemon, so
-/// returning it through the Loader would try to bring up a daemon for a Vault
-/// that lives on that backend. Cancel goes back to the Launcher and says where
-/// the wallet still lives.
-#[tokio::test]
-async fn cancelling_a_claim_from_a_legacy_liana_connect_source_returns_to_the_launcher() {
-    let _guard = crate::app::session::test_guard();
-    let server = MockServer::start_async().await;
-    let (mut source, _) = source("Connect Cube");
-    let root = temp_root("cancel-remote");
-    let source_dir = root.network_directory(ChainId::Bitcoin);
-    std::fs::create_dir_all(source_dir.path()).unwrap();
-    std::fs::write(
-        source_dir
-            .path()
-            .join(crate::app::config::DEFAULT_FILE_NAME),
-        b"",
-    )
-    .unwrap();
-
-    // A Vault on the retired Liana Connect backend, recorded the way the source Cube's
-    // own settings record it.
-    let wallet_id = WalletId::generate(&source.descriptor);
-    source.cube.vault_wallet_id = Some(wallet_id.clone());
-    let mut wallet = crate::app::settings::WalletSettings {
-        name: "Vault".to_string(),
-        alias: None,
-        descriptor_checksum: wallet_id.descriptor_checksum.clone(),
-        pinned_at: wallet_id.timestamp,
-        keys: Vec::new(),
-        hardware_wallets: Vec::new(),
-        remote_backend_auth: None,
-        start_internal_bitcoind: None,
-        pending_rescan: None,
-        keychain_keys_recorded: false,
-    };
-    wallet.remote_backend_auth = Some(crate::app::settings::AuthConfig::new(
-        "user@example.test".to_string(),
-        "remote-wallet-id".to_string(),
-    ));
-    std::fs::write(
-        source_dir
-            .path()
-            .join(crate::app::settings::SETTINGS_FILE_NAME),
-        serde_json::to_vec(&crate::app::settings::Settings {
-            wallets: vec![wallet],
-            cubes: vec![source.cube.clone()],
-            ..Default::default()
-        })
-        .unwrap(),
-    )
-    .unwrap();
-
-    let (installer, _) = Installer::try_new_for_chain(
-        root.clone(),
-        ChainId::BitcoinBlake2b,
-        UserFlow::ClaimBlake2b {
-            from_cube: Box::new(source),
-        },
-        true,
-        None,
-        None,
-        None,
-        false,
-        Some(authenticated_client(&server)),
-    )
-    .unwrap();
-
-    let mut tab =
-        crate::gui::tab::Tab::new(0, crate::gui::tab::State::Installer(Box::new(installer)));
-    let _ = tab.update(crate::gui::tab::Message::Install(Message::BackToApp(
-        Network::Bitcoin,
-    )));
-    let crate::gui::tab::State::Home(home) = &tab.state else {
-        panic!(
-            "a legacy Liana Connect source must return to the Launcher, not a local daemon startup"
-        );
-    };
-    assert!(home
-        .error()
-        .is_some_and(|e| e.contains("user@example.test")));
-    let _ = std::fs::remove_dir_all(root.path());
-}
-
 /// Cancel must restore the Vault the source Cube actually points at.
 ///
 /// `WalletId` is the descriptor checksum **and** the timestamp, so two Vaults
@@ -1516,7 +1431,6 @@ async fn cancelling_a_claim_restores_the_vault_the_source_cube_points_at() {
         pinned_at: id.timestamp,
         keys: Vec::new(),
         hardware_wallets: Vec::new(),
-        remote_backend_auth: None,
         start_internal_bitcoind: None,
         pending_rescan: None,
         keychain_keys_recorded: false,

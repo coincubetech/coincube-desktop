@@ -1873,7 +1873,29 @@ impl DaemonControl {
         }
     }
 
+    /// Wait for any other save or deletion of a stored Spend PSBT to finish,
+    /// and keep the next one out until the guard is dropped.
+    ///
+    /// The lock guards no data of its own, so one poisoned by a panic in an
+    /// earlier holder is taken all the same.
+    fn lock_spend_store(&self) -> sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        if let Some(before_spend_store_lock) = &self.before_spend_store_lock {
+            before_spend_store_lock();
+        }
+        self.spend_store_lock
+            .lock()
+            .unwrap_or_else(sync::PoisonError::into_inner)
+    }
+
+    /// Store this Spend PSBT, merging its signatures into the copy already
+    /// stored for the same transaction, if any.
+    ///
+    /// The stored copy is read, merged and written back as one step: of two
+    /// overlapping calls for one transaction, the second merges into what the
+    /// first stored, so neither's signatures are lost.
     pub fn update_spend(&self, mut psbt: Psbt) -> Result<(), CommandError> {
+        let _spend_store = self.lock_spend_store();
         if let Some(imported) = self.config.main_descriptor.as_imported() {
             return self.update_imported_spend(imported, &mut psbt);
         }
@@ -1902,6 +1924,10 @@ impl DaemonControl {
             }
             existing
         };
+        #[cfg(test)]
+        if let Some(after_spend_read) = &self.after_spend_read {
+            after_spend_read();
+        }
 
         // Backfill missing `non_witness_utxo` entries from the wallet DB on
         // ALL chains so legitimate external `witness_utxo`-only PSBTs (Sparrow,
@@ -1990,6 +2016,9 @@ impl DaemonControl {
     }
 
     pub fn delete_spend(&self, txid: &bitcoin::Txid) {
+        // Not while a save is between its read and its write: the write would
+        // bring the deleted spend back.
+        let _spend_store = self.lock_spend_store();
         let mut db_conn = self.db.connection();
         db_conn.delete_spend(txid);
     }
@@ -5624,6 +5653,204 @@ mod tests {
         assert_eq!(
             control.update_spend(psbt_a),
             Err(CommandError::UnknownOutpoint(external_op))
+        );
+
+        ms.shutdown();
+    }
+
+    /// A Spend PSBT the dummy Vault can store, with the coin it spends.
+    fn stored_unsigned_spend(control: &DaemonControl) -> Psbt {
+        let mut db_conn = control.db().lock().unwrap().connection();
+        let funding = funding_tx(control, &[(0, 100_000, 13, false)]);
+        let outpoint = bitcoin::OutPoint::new(funding.compute_txid(), 0);
+        db_conn.new_txs(&[funding]);
+        db_conn.new_unspent_coins(&[Coin {
+            outpoint,
+            is_immature: false,
+            block_info: None,
+            amount: bitcoin::Amount::from_sat(100_000),
+            derivation_index: bip32::ChildNumber::from(13),
+            is_change: false,
+            spend_txid: None,
+            spend_block: None,
+            is_from_self: false,
+        }]);
+        let destinations: HashMap<bitcoin::Address<address::NetworkUnchecked>, u64> = [(
+            bitcoin::Address::from_str("bc1qnsexk3gnuyayu92fc3tczvc7k62u22a22ua2kv").unwrap(),
+            50_000,
+        )]
+        .iter()
+        .cloned()
+        .collect();
+        let psbt = match control
+            .create_spend(&destinations, &[outpoint], 1, None)
+            .unwrap()
+        {
+            CreateSpendResult::Success { psbt, .. } => psbt,
+            _ => panic!("expect successful spend creation"),
+        };
+        control.update_spend(psbt.clone()).unwrap();
+        psbt
+    }
+
+    /// How long the held save waits for the other call to ask for the spend
+    /// store lock. Running out fails the test.
+    const PEER_START_TIMEOUT: time::Duration = time::Duration::from_secs(30);
+    /// How long the held save then gives the other call to get past the lock.
+    /// The other call has nothing to do in between but take it.
+    const PEER_GRACE: time::Duration = time::Duration::from_secs(1);
+
+    /// `psbt` carrying one signature, by `signer`, on its first input.
+    fn signed_by(psbt: &Psbt, signer: &str) -> (bitcoin::PublicKey, Psbt) {
+        let key = bitcoin::PublicKey::from_str(signer).unwrap();
+        let sig = bitcoin::ecdsa::Signature::from_str("304402204004fcdbb9c0d0cbf585f58cee34dccb012efbd8fc2b0d5e97760045ae35803802201a0bd7ec2383e0b93748abc9946c8e17a8312e314dab85982aeba650e738cbf401").unwrap();
+        let mut signed = psbt.clone();
+        signed.inputs[0].partial_sigs.insert(key, sig);
+        (key, signed)
+    }
+
+    /// Two signers save their signature on the same spend at the same time,
+    /// through two handles of one daemon, as two JSON-RPC connections do. The
+    /// first save is held right after it has read the stored PSBT, until the
+    /// second has asked for the spend store lock and then has either read the
+    /// stored PSBT too or been kept from it. Without the lock both merge into
+    /// the unsigned copy and the later write drops the earlier signature; with
+    /// it the second save cannot read until the first has written.
+    #[test]
+    fn overlapping_update_spend_calls_keep_both_signatures() {
+        let ms = DummyCoincube::new(DummyBitcoind::new(), DummyDatabase::new());
+        let psbt = stored_unsigned_spend(ms.control());
+        let txid = psbt.unsigned_tx.compute_txid();
+        let (key_a, signed_a) = signed_by(
+            &psbt,
+            "023a664c5617412f0b292665b1fd9d766456a7a3b1614c7e7c5f411200ff1958ef",
+        );
+        let (key_b, signed_b) = signed_by(
+            &psbt,
+            "03a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd",
+        );
+
+        // The second save starts once the first has read, and says when it
+        // asks for the lock and when it has read in turn.
+        let (first_read_tx, first_read_rx) = mpsc::channel::<()>();
+        let (second_at_lock_tx, second_at_lock_rx) = mpsc::channel::<()>();
+        let (second_read_tx, second_read_rx) = mpsc::channel::<()>();
+
+        let mut second = ms.control().clone();
+        second.before_spend_store_lock = Some(sync::Arc::new({
+            let second_at_lock_tx = sync::Mutex::new(second_at_lock_tx);
+            move || {
+                let _ = second_at_lock_tx.lock().unwrap().send(());
+            }
+        }));
+        second.after_spend_read = Some(sync::Arc::new({
+            let second_read_tx = sync::Mutex::new(second_read_tx);
+            move || {
+                let _ = second_read_tx.lock().unwrap().send(());
+            }
+        }));
+        let second_save = std::thread::spawn(move || {
+            first_read_rx.recv().unwrap();
+            second.update_spend(signed_b)
+        });
+
+        let mut first = ms.control().clone();
+        first.after_spend_read = Some(sync::Arc::new({
+            let first_read_tx = sync::Mutex::new(first_read_tx);
+            let second_at_lock_rx = sync::Mutex::new(second_at_lock_rx);
+            let second_read_rx = sync::Mutex::new(second_read_rx);
+            move || {
+                first_read_tx.lock().unwrap().send(()).unwrap();
+                // A second save that is slow to start fails the test here,
+                // rather than passing it by saving after this one is done.
+                second_at_lock_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(PEER_START_TIMEOUT)
+                    .expect("the second save must ask for the spend store lock");
+                // Its read is the next thing it does. If that has not come
+                // within this long, it is waiting for this save.
+                let _ = second_read_rx.lock().unwrap().recv_timeout(PEER_GRACE);
+            }
+        }));
+        first.update_spend(signed_a).unwrap();
+        second_save.join().unwrap().unwrap();
+
+        let stored = ms
+            .control()
+            .db()
+            .lock()
+            .unwrap()
+            .connection()
+            .spend_tx(&txid)
+            .unwrap();
+        let signers: Vec<_> = stored.inputs[0].partial_sigs.keys().copied().collect();
+        assert!(
+            signers.contains(&key_a) && signers.contains(&key_b),
+            "both saves reported success, so both signatures must be stored: {:?}",
+            signers
+        );
+
+        ms.shutdown();
+    }
+
+    /// A deletion waits for a save that has already read the stored PSBT, so
+    /// the save's write cannot bring the deleted spend back.
+    #[test]
+    fn delete_spend_waits_for_a_save_in_progress() {
+        let ms = DummyCoincube::new(DummyBitcoind::new(), DummyDatabase::new());
+        let psbt = stored_unsigned_spend(ms.control());
+        let txid = psbt.unsigned_tx.compute_txid();
+        let (_, signed) = signed_by(
+            &psbt,
+            "023a664c5617412f0b292665b1fd9d766456a7a3b1614c7e7c5f411200ff1958ef",
+        );
+
+        let (read_tx, read_rx) = mpsc::channel::<()>();
+        let (delete_at_lock_tx, delete_at_lock_rx) = mpsc::channel::<()>();
+        let (deleted_tx, deleted_rx) = mpsc::channel::<()>();
+
+        let mut deleter = ms.control().clone();
+        deleter.before_spend_store_lock = Some(sync::Arc::new({
+            let delete_at_lock_tx = sync::Mutex::new(delete_at_lock_tx);
+            move || {
+                let _ = delete_at_lock_tx.lock().unwrap().send(());
+            }
+        }));
+        let deletion = std::thread::spawn(move || {
+            read_rx.recv().unwrap();
+            deleter.delete_spend(&txid);
+            let _ = deleted_tx.send(());
+        });
+
+        let mut saver = ms.control().clone();
+        saver.after_spend_read = Some(sync::Arc::new({
+            let read_tx = sync::Mutex::new(read_tx);
+            let delete_at_lock_rx = sync::Mutex::new(delete_at_lock_rx);
+            let deleted_rx = sync::Mutex::new(deleted_rx);
+            move || {
+                read_tx.lock().unwrap().send(()).unwrap();
+                // As above: a deletion that is slow to start fails the test.
+                delete_at_lock_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(PEER_START_TIMEOUT)
+                    .expect("the deletion must ask for the spend store lock");
+                let _ = deleted_rx.lock().unwrap().recv_timeout(PEER_GRACE);
+            }
+        }));
+        saver.update_spend(signed).unwrap();
+        deletion.join().unwrap();
+
+        assert!(
+            ms.control()
+                .db()
+                .lock()
+                .unwrap()
+                .connection()
+                .spend_tx(&txid)
+                .is_none(),
+            "the spend was deleted after the save, so it must stay deleted"
         );
 
         ms.shutdown();

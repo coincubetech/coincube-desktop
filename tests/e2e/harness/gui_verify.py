@@ -111,11 +111,18 @@ def funding_parent(funding, transaction_type, maximum=1000000):
     return parent, raw
 
 
+def decode_export(content):
+    if content.startswith(b"psbt\xff"):
+        return content
+    try:
+        return base64.b64decode(content.strip(), validate=True)
+    except ValueError:
+        raise Failed("GUI_VERIFY_BASE64", "Export is not canonical base64 or PSBT bytes.") from None
+
+
 def verify_export(content, manifest):
     require(manifest.get("chain") in CHAINS and manifest.get("broadcast") is False, "CHAIN")
-    if not content.startswith(b"psbt\xff"):
-        try: content = base64.b64decode(content.strip(), validate=True)
-        except ValueError: raise Failed("GUI_VERIFY_BASE64", "Export is not canonical base64 or PSBT bytes.") from None
+    content = decode_export(content)
     maps = canonical_maps(content)
     Descriptor, PSBT, Tx, TxOut, parse, bip143, unified = references()
     require(__debug__, "PYTHON_OPTIMIZED")  # The existing independent reference uses assertions.
@@ -180,4 +187,7 @@ def verify_export(content, manifest):
         raise Failed("GUI_VERIFY_ARTIFACT", "The GUI export or independent public descriptor metadata is invalid.") from None
     return {"chain": manifest["chain"], "txid": psbt.tx.txid().hex(), "psbt_sha256": hashlib.sha256(content).hexdigest(),
             "signer_fingerprint": manifest["root_fingerprint"], "sighash": expected, "digest": digest.hex(),
-            "fee_sats": fee, "broadcast": False, "scope": "Public PSBT signature verification only; GUI provenance is required separately; not broadcast acceptance"}
+            "fee_sats": fee, "broadcast": False,
+            "funding_script": previous.scriptPubKey.hex(), "output_script": psbt.tx.vout[0].scriptPubKey.hex(),
+            "output_sats": psbt.tx.vout[0].nValue, "unsigned_tx": psbt.tx.serialize().hex(),
+            "scope": "Public PSBT signature verification only; GUI provenance is required separately; not broadcast acceptance"}

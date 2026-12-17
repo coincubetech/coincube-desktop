@@ -4,8 +4,20 @@ pub mod cube_members;
 pub mod delete_account;
 pub mod your_name;
 
+/// Whether teardown may clear saved Connect credentials, and how it compares
+/// them with the session being ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectSessionEndMode {
+    /// The user explicitly chose Sign out; clear the account's saved session.
+    DeliberateSignOut,
+    /// The server rejected or ended this session; clear only matching tokens.
+    SessionEnded,
+    /// This panel is being detached or replaced for another reason.
+    PreserveSavedSession,
+}
+
 #[cfg(not(test))]
-pub(crate) const CONNECT_KEYRING_SERVICE: &str = if cfg!(debug_assertions) {
+const CONNECT_KEYRING_SERVICE: &str = if cfg!(debug_assertions) {
     "dev.coincube.Connect"
 } else {
     "io.coincube.Connect"
@@ -14,9 +26,17 @@ pub(crate) const CONNECT_KEYRING_SERVICE: &str = if cfg!(debug_assertions) {
 // Direct legacy keyring consumers also stay outside development/production
 // namespaces when linked into unit tests.
 #[cfg(test)]
-pub(crate) const CONNECT_KEYRING_SERVICE: &str = "dev.coincube.Connect.unit-tests";
+const CONNECT_KEYRING_SERVICE: &str = "dev.coincube.Connect.unit-tests";
 
 pub(crate) const CONNECT_KEYRING_USER: &str = "global_session";
+
+pub(crate) fn connect_keyring_service() -> &'static str {
+    #[cfg(all(not(test), feature = "integration-tests", target_os = "macos"))]
+    if let Some(service) = crate::qa_recovery_controls::connect_service() {
+        return service;
+    }
+    CONNECT_KEYRING_SERVICE
+}
 
 // ── Process-wide Connect-secret cache ───────────────────────────────────────
 //
@@ -43,20 +63,13 @@ fn connect_secret_cache() -> &'static Mutex<HashMap<String, Vec<u8>>> {
 /// prompt for the same credential.
 #[cfg(not(test))]
 pub(crate) fn read_connect_secret(user_key: &str) -> Option<Vec<u8>> {
-    if let Some(bytes) = connect_secret_cache()
-        .lock()
-        .unwrap()
-        .get(user_key)
-        .cloned()
-    {
+    let mut cache = connect_secret_cache().lock().unwrap();
+    if let Some(bytes) = cache.get(user_key).cloned() {
         return Some(bytes);
     }
-    let entry = keyring::Entry::new(CONNECT_KEYRING_SERVICE, user_key).ok()?;
+    let entry = keyring::Entry::new(connect_keyring_service(), user_key).ok()?;
     let bytes = entry.get_secret().ok()?;
-    connect_secret_cache()
-        .lock()
-        .unwrap()
-        .insert(user_key.to_string(), bytes.clone());
+    cache.insert(user_key.to_string(), bytes.clone());
     Some(bytes)
 }
 
@@ -67,32 +80,63 @@ pub(crate) fn read_connect_secret(user_key: &str) -> Option<Vec<u8>> {
 /// prompt on each Cube open even though the token didn't rotate.
 #[cfg(not(test))]
 pub(crate) fn write_connect_secret(user_key: &str, bytes: &[u8]) -> Result<(), keyring::Error> {
-    {
-        let cache = connect_secret_cache().lock().unwrap();
-        if cache.get(user_key).map(|c| c.as_slice()) == Some(bytes) {
-            return Ok(());
-        }
+    let mut cache = connect_secret_cache().lock().unwrap();
+    if cache.get(user_key).map(|c| c.as_slice()) == Some(bytes) {
+        return Ok(());
     }
-    let entry = keyring::Entry::new(CONNECT_KEYRING_SERVICE, user_key)?;
+    let entry = keyring::Entry::new(connect_keyring_service(), user_key)?;
     // `set_secret` overwrites an existing item via the keyring crate's
     // upsert path. The previous `delete_credential` pre-step requested
     // delete ACL on an existing item, which macOS treats as a separate
     // permission from read/update and would re-prompt the user.
     entry.set_secret(bytes)?;
-    connect_secret_cache()
-        .lock()
-        .unwrap()
-        .insert(user_key.to_string(), bytes.to_vec());
+    cache.insert(user_key.to_string(), bytes.to_vec());
     Ok(())
 }
 
 /// Delete a Connect keyring secret and drop the cached copy.
 #[cfg(not(test))]
 pub(crate) fn delete_connect_secret(user_key: &str) {
-    if let Ok(entry) = keyring::Entry::new(CONNECT_KEYRING_SERVICE, user_key) {
+    let mut cache = connect_secret_cache().lock().unwrap();
+    if let Ok(entry) = keyring::Entry::new(connect_keyring_service(), user_key) {
         let _ = entry.delete_credential();
     }
-    connect_secret_cache().lock().unwrap().remove(user_key);
+    cache.remove(user_key);
+}
+
+/// Delete a saved Connect secret only if its current bytes satisfy `matches`.
+/// The process cache lock covers the comparison and delete so another panel
+/// cannot replace the credential between those operations.
+#[cfg(not(test))]
+pub(crate) fn delete_connect_secret_if(
+    user_key: &str,
+    matches: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    let mut cache = connect_secret_cache().lock().unwrap();
+    let bytes = match cache.get(user_key).cloned() {
+        Some(bytes) => bytes,
+        None => {
+            let Ok(entry) = keyring::Entry::new(connect_keyring_service(), user_key) else {
+                return false;
+            };
+            let Ok(bytes) = entry.get_secret() else {
+                return false;
+            };
+            bytes
+        }
+    };
+    if !matches(&bytes) {
+        cache.entry(user_key.to_string()).or_insert(bytes);
+        return false;
+    }
+    let Ok(entry) = keyring::Entry::new(connect_keyring_service(), user_key) else {
+        return false;
+    };
+    if entry.delete_credential().is_err() {
+        return false;
+    }
+    cache.remove(user_key);
+    true
 }
 
 #[cfg(test)]
@@ -124,6 +168,22 @@ pub(crate) fn delete_connect_secret(user_key: &str) {
 }
 
 #[cfg(test)]
+pub(crate) fn delete_connect_secret_if(
+    user_key: &str,
+    matches: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    TEST_CONNECT_SECRETS.with(|secrets| {
+        let mut secrets = secrets.borrow_mut();
+        if secrets.get(user_key).is_some_and(|bytes| matches(bytes)) {
+            secrets.remove(user_key);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
 mod secret_isolation_tests {
     use super::*;
     #[test]
@@ -143,9 +203,9 @@ pub(crate) use account::INVITE_CONNECT_OFF_ERROR;
 pub use account::{
     cube_backup_completeness, duress_gate_blocked, duress_tier1_gate_blocked, AddToCubeDialog,
     CheckoutPhase, CheckoutState, ConnectAccountPanel, ConnectFlowStep, ContactsState,
-    ContactsStep, CubeBackupCompleteness, DuressContactsState, DuressContactsStep, DuressCube,
-    DuressDisableState, DuressEnrollState, DuressEnrollStep, DuressGateStatus, InviteCubeOption,
-    PlanLifecycle,
+    ContactsStep, CubeBackupCompleteness, DecoyCandidate, DuressContactsState, DuressContactsStep,
+    DuressCube, DuressDisableState, DuressEnrollState, DuressEnrollStep, DuressGateStatus,
+    DuressLocalArmState, InviteCubeOption, PlanLifecycle,
 };
 pub use cube::ConnectCubePanel;
 pub use cube_members::ConnectCubeMembersState;
@@ -211,8 +271,8 @@ impl ConnectPanel {
         self.cube.clear_client();
     }
 
-    pub fn revoke_admitted_client(&mut self) {
-        self.account.revoke_admitted_client();
+    pub(crate) fn revoke_admitted_client(&mut self, mode: ConnectSessionEndMode) {
+        self.account.revoke_admitted_client(mode);
         self.cube.clear_client();
     }
 
@@ -418,7 +478,10 @@ impl State for ConnectPanel {
         view::dashboard_with_info(
             menu,
             cache,
-            view::connect::connect_panel(self),
+            view::connect::connect_panel(
+                self,
+                Some(cache.connect_stream_status).filter(crate::app::ConnectionStatus::is_visible),
+            ),
             &cache.cube_name,
             ln_addr,
         )

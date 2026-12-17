@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "branta"
-version = "4.0.0"
+version = "4.8.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",

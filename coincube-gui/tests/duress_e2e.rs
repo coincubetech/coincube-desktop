@@ -97,7 +97,9 @@ async fn full_local_duress_cycle() {
     assert!(!DuressLocalState::load(&dir).unwrap().active);
 
     // Survivors: duress stores at the root persisted across the whole cycle.
-    assert!(dir.join("duress-state.json").exists());
+    assert!(dir
+        .join(coincube_gui::services::duress::DURESS_STATE_FILE)
+        .exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

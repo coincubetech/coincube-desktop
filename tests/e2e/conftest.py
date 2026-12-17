@@ -23,6 +23,7 @@ def pytest_addoption(parser):
     group.addoption("--qa-recovery-binaries", help="Source-bound build receipt produced by the recovery launcher.")
     group.addoption("--qa-gui-config", help="Private desktop GUI recovery configuration; does not select the mobile flow.")
     group.addoption("--qa-gui-run-dir", help="Separate persistent private desktop GUI run directory.")
+    group.addoption("--qa-gui-pixel-target", help="USB device digest admitted by the recovered Vault runner.")
     group.addoption("--qa-config", help="Private JSON fixture configuration (mode 600).")
     group.addoption("--qa-run-dir", help="Persistent private checkpoints (mode 700).")
     group.addoption("--qa-preflight", action="store_true", help="Prepare the QA app, verify account/PIN setup/network/capacity, then stop before Cube creation or funding.")
@@ -107,7 +108,8 @@ def gui_recovery(request):
     if not directory or getattr(request.config.option, "numprocesses", None):
         pytest.fail("The desktop GUI recovery suite needs a private run directory and one serial worker.", pytrace=False)
     try:
-        runner = GuiRecovery(json.loads(private_read(path)), directory)
+        runner = GuiRecovery(json.loads(private_read(path)), directory,
+                             pixel_target=request.config.getoption("--qa-gui-pixel-target"))
     except Failed as error:
         pytest.fail(error.code + ": " + str(error), pytrace=False)
     except Blocked as error:

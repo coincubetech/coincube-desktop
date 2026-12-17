@@ -12,7 +12,7 @@ use iced::{
 };
 
 use coincube_ui::{
-    component::design::top_bar::{self, APP_PREFERENCES, SLIDERS},
+    component::design::top_bar::{self},
     font, theme,
     theme::design::{button as design_button, faded, DISABLED_ALPHA, ON_ACCENT},
     widget::{action::Action, Column, Container, Element, Row},
@@ -21,7 +21,7 @@ use coincube_ui::{
 use super::{
     launcher_activity::{self, ActivityMessage},
     launcher_catalog::{self, CatalogMessage, KeyPart, NetworkFilter, Projection},
-    launcher_coin, launcher_scene, Home, HomeSection, ViewMessage,
+    launcher_coin, launcher_scene, Home, ViewMessage,
 };
 use crate::{
     app::settings::preferences::{NetworkActivitySource, PreferenceChange},
@@ -67,7 +67,6 @@ const PASSKEY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2
 const CHEVRON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l5 5 5-5"/></svg>"##;
 const TICK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"##;
 const ATTENTION: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M12 7.5v5.5M12 16.2v.3"/></svg>"##;
-const QUESTION: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M9.6 9.6a2.4 2.4 0 1 1 3.4 2.2c-.7.3-1 .8-1 1.5v.4M12 16.3v.3"/></svg>"##;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Ink {
@@ -383,9 +382,7 @@ pub(super) fn connect_control<'a>(
     id: Id,
     enabled: bool,
 ) -> Element<'a, ViewMessage> {
-    let overview = ViewMessage::GoToSection(HomeSection::Connect(
-        crate::app::menu::ConnectSubMenu::Overview,
-    ));
+    let overview = ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::Overview);
     let (detail, light, label) = launcher_connect_state(home);
     // Inert while the session is first checked, as before.
     let pressable = enabled
@@ -476,21 +473,21 @@ fn separator<'a, M: 'a>() -> Element<'a, M> {
 }
 
 /// `.top` on the shared bar: brand and the one Network button; then Connect
-/// and App preferences. The Cube count sits at the foot of the stage, beside
+/// and Settings. The Cube count sits at the foot of the stage, beside
 /// the page dots (Robert, 2026-11-26).
 pub(super) fn top_bar<'a>(
     home: &'a Home,
     projection: &Projection<'_>,
     quiet: bool,
 ) -> Element<'a, ViewMessage> {
-    let preferences = top_bar::preferences(
+    let settings = top_bar::settings(
         launcher_catalog::settings_id(),
         focus,
-        ViewMessage::OpenAppPreferences,
+        ViewMessage::OpenSettings,
     )
     .pressed(home.app_preferences_open)
     .muted(quiet);
-    top_bar::top_bar(top_bar::brand_mark(quiet), preferences)
+    top_bar::top_bar(top_bar::brand_mark(quiet), settings)
         .lead(separator())
         .lead(network_button(home, projection.filter, quiet))
         .chip(connect_entry(home, quiet))
@@ -619,7 +616,7 @@ pub(super) fn dock<'a>(
     let import = dock_action(
         launcher_catalog::import_id(),
         IMPORT,
-        "Import or restore Bitcoin wallet",
+        "Import or restore",
         false,
         full.is_none().then_some(ViewMessage::ShowRestoreHub),
         quiet,
@@ -635,9 +632,7 @@ pub(super) fn dock<'a>(
                 small_link(
                     Id::new("tenshu.launcher.dock.upgrade"),
                     "Upgrade plan",
-                    ViewMessage::GoToSection(HomeSection::Connect(
-                        crate::app::menu::ConnectSubMenu::PlanBilling,
-                    )),
+                    ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::PlanBilling),
                 )
             }))
     });
@@ -648,7 +643,7 @@ pub(super) fn dock<'a>(
             small_link(
                 launcher_catalog::recover_vault_id(),
                 "Recover a Vault",
-                ViewMessage::GoToSection(HomeSection::RecoverVault),
+                ViewMessage::ShowRecoverVault,
             )
         });
     let key = (projection.filtered_total > 0).then(|| key_button(home.catalog.key_open()));
@@ -962,8 +957,8 @@ pub(super) fn activity_layer<'a>(home: &Home) -> Option<Element<'a, ViewMessage>
                     )
                     .push(small_link(
                         Id::new("tenshu.launcher.activity.preferences"),
-                        "Turn off in App preferences",
-                        ViewMessage::OpenAppPreferences,
+                        "Turn off in Settings",
+                        ViewMessage::OpenLauncherSettings,
                     )),
             ),
     )
@@ -1211,17 +1206,13 @@ pub(super) fn plan_layer<'a>(
         small_link(
             Id::new("tenshu.launcher.plan.billing"),
             "Plan & Billing",
-            ViewMessage::GoToSection(HomeSection::Connect(
-                crate::app::menu::ConnectSubMenu::PlanBilling,
-            )),
+            ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::PlanBilling),
         )
     } else {
         small_link(
             Id::new("tenshu.launcher.plan.sign-in"),
             "Sign in to Connect to change plans",
-            ViewMessage::GoToSection(HomeSection::Connect(
-                crate::app::menu::ConnectSubMenu::Overview,
-            )),
+            ViewMessage::OpenConnect(crate::app::menu::ConnectSubMenu::Overview),
         )
     });
     let menu = Container::new(
@@ -1577,12 +1568,7 @@ pub(super) fn key_card<'a>(home: &Home, ghosts: bool) -> Element<'a, ViewMessage
                 ))
                 .push(mark(
                     vec![glyph(ATTENTION, 16.0, Ink::Warn)],
-                    "Backup not confirmed",
-                    Ink::Body,
-                ))
-                .push(mark(
-                    vec![glyph(QUESTION, 16.0, Ink::Muted)],
-                    "Backup status unknown",
+                    "No Recovery Kit",
                     Ink::Body,
                 )),
             Column::new()
@@ -2032,14 +2018,11 @@ pub(crate) fn quiet_top_bar<'a, M: 'a>(chrome: &ChromeSnapshot) -> Element<'a, M
         ));
     }
     let resting_bar = |theme: &theme::Theme| bar_button(theme, iced_button::Status::Active, false);
-    top_bar::top_bar(
-        top_bar::brand_mark(quiet),
-        top_bar::resting_icon(SLIDERS, APP_PREFERENCES),
-    )
-    .lead(separator())
-    .lead(network)
-    .chip(resting(connect, 32.0, 10.0, resting_bar))
-    .into()
+    top_bar::top_bar(top_bar::brand_mark(quiet), top_bar::resting_settings())
+        .lead(separator())
+        .lead(network)
+        .chip(resting(connect, 32.0, 10.0, resting_bar))
+        .into()
 }
 
 /// The `.bottom.quiet` dock under a Cube that is being unlocked.
@@ -2064,7 +2047,7 @@ pub(crate) fn quiet_dock<'a, M: 'a>(chrome: &ChromeSnapshot) -> Element<'a, M> {
         .push(action(PLUS, coincube_ui::locale::copy("Create Cube")))
         .push(action(
             IMPORT,
-            coincube_ui::locale::copy("Import or restore Bitcoin wallet"),
+            coincube_ui::locale::copy("Import or restore"),
         ));
     for link in &chrome.links {
         row = row.push(
@@ -2435,7 +2418,7 @@ mod top_bar_tests {
             assert!(live
                 .text
                 .iter()
-                .any(|(value, _)| value == "Import or restore Bitcoin wallet"));
+                .any(|(value, _)| value == "Import or restore"));
             assert!(!live.text.iter().any(|(value, _)| value == "Upgrade plan"));
         }
 
@@ -2457,7 +2440,7 @@ mod top_bar_tests {
                 .find(|(text, _)| text == value)
                 .map(|(_, bounds)| *bounds)
         };
-        let import = at("Import or restore Bitcoin wallet").unwrap();
+        let import = at("Import or restore").unwrap();
         let shown = at(&caption).unwrap();
         assert!(
             shown.x > import.x + import.width,
@@ -2498,6 +2481,7 @@ mod top_bar_tests {
                 network: crate::app::settings::network_to_api_string(ChainId::Bitcoin),
                 has_recovery_kit: true,
                 has_encrypted_seed: true,
+                status_probe_failed: false,
                 phone_recoverable: false,
                 phone_full_cube: false,
                 encryption_pubkey: None,
@@ -2536,12 +2520,12 @@ mod top_bar_tests {
         assert!(count.x > name.x + name.width, "{:?} {:?}", name, count);
     }
 
-    /// App preferences is icon-only on both Launcher bars, and its accessible
-    /// label stays "App preferences". The right group reads Connect, then
-    /// App preferences, packed to the 24px gutter. The Launcher shows no
-    /// balances, so it has no hide-balances eye; that stays in open Cubes.
+    /// Settings shows a gear icon and the word "Settings" on both Launcher
+    /// bars. The right group reads Connect, then Settings, packed to the 24px
+    /// gutter. The Launcher shows no balances, so it has no hide-balances eye;
+    /// that stays in open Cubes.
     #[test]
-    fn launcher_bars_take_the_shared_layout_and_label_the_preferences_icon() {
+    fn launcher_bars_take_the_shared_layout_and_label_the_settings_button() {
         let home = home(false);
         let projection = launcher_catalog::project(&home);
         let (bar, live) = probe(super::top_bar(&home, &projection, false));
@@ -2554,22 +2538,24 @@ mod top_bar_tests {
                 .unwrap()
         };
         let settings = at(&launcher_catalog::settings_id());
-        assert_eq!((settings.width, settings.height), (32.0, 32.0));
+        assert_eq!(settings.height, 32.0);
+        assert!(settings.width > 32.0);
         // The fill space left after the tracked wordmark's fractional glyph
         // widths carries float rounding; a hundredth of a pixel is not drawn.
         let right_edge = settings.x + settings.width;
         assert!(
             (right_edge - (1024.0 - super::GUTTER)).abs() < 0.01,
-            "App preferences ends at {}, not the gutter",
+            "Settings ends at {}, not the gutter",
             right_edge
         );
         let labels: Vec<_> = live
             .text
             .iter()
-            .filter(|(value, _)| value == "App preferences")
+            .filter(|(value, _)| value == "Settings")
             .collect();
         assert_eq!(labels.len(), 1, "{:?}", live.text);
-        assert_eq!(labels[0].1, settings);
+        assert!(labels[0].1.x >= settings.x);
+        assert!(labels[0].1.x + labels[0].1.width <= settings.x + settings.width);
         // A session still being checked leaves the Connect entry inert.
         let connect = live
             .text
@@ -2598,11 +2584,12 @@ mod top_bar_tests {
         let label = quiet
             .text
             .iter()
-            .find(|(value, _)| value == "App preferences")
+            .find(|(value, _)| value == "Settings")
             .unwrap()
             .1;
-        assert_eq!((label.width, label.height), (32.0, 32.0));
-        assert!((label.x + label.width - (1024.0 - super::GUTTER)).abs() < 0.01);
+        assert!(label.height <= 32.0);
+        // The resting Settings button carries 10px trailing padding to the gutter.
+        assert!((label.x + label.width + 10.0 - (1024.0 - super::GUTTER)).abs() < 0.5);
         // The unlock face's copy of the bar: the one Network button, and no
         // count, which sits at the foot of the stage.
         let texts: Vec<_> = quiet.text.iter().map(|(value, _)| value.as_str()).collect();
@@ -2702,7 +2689,7 @@ mod top_bar_tests {
             }
             for (id, name) in [
                 (launcher_catalog::connect_id(), "connect"),
-                (launcher_catalog::settings_id(), "preferences"),
+                (launcher_catalog::settings_id(), "settings"),
             ] {
                 save(
                     &mut renderer,

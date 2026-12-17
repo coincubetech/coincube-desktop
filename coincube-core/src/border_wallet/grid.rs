@@ -101,15 +101,6 @@ impl WordGrid {
         Ok(bip39::Language::English.word_list()[idx as usize])
     }
 
-    /// Get the 4-letter display prefix at the given (row, col).
-    ///
-    /// Returns an error if out of bounds.
-    pub fn prefix_at(&self, row: usize, col: usize) -> Result<String, BorderWalletError> {
-        let word = self.word_at(row, col)?;
-        let prefix: String = word.chars().take(4).collect();
-        Ok(prefix)
-    }
-
     /// Create a `WordGrid` from a pre-computed array of word indices.
     ///
     /// Used internally by the grid generation algorithm.
@@ -161,16 +152,6 @@ mod tests {
         assert!(grid.word_at(128, 0).is_err());
         assert!(grid.word_at(0, 16).is_err());
         assert!(grid.word_at(127, 15).is_ok());
-    }
-
-    #[test]
-    fn test_prefix_length() {
-        let cells: Vec<u16> = (0..2048).collect();
-        let grid = WordGrid::from_indices(cells);
-
-        let prefix = grid.prefix_at(0, 0).unwrap();
-        assert!(prefix.len() <= 4);
-        assert!(!prefix.is_empty());
     }
 
     // --- Milestone 2 tests ---
@@ -241,19 +222,6 @@ mod tests {
                     row,
                     col
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn test_prefixes_are_four_chars_or_less() {
-        let grid = WordGrid::from_recovery_phrase(TEST_PHRASE).unwrap();
-
-        for row in 0..WordGrid::ROWS {
-            for col in 0..WordGrid::COLS {
-                let prefix = grid.prefix_at(row, col).unwrap();
-                assert!(prefix.len() <= 4);
-                assert!(!prefix.is_empty());
             }
         }
     }

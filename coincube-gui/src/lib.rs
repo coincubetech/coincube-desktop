@@ -10,7 +10,6 @@ pub mod download;
 pub mod export;
 pub mod feature_flags;
 pub mod gui;
-pub mod help;
 pub mod home;
 pub mod hw;
 pub mod hw_advisory;
@@ -28,6 +27,8 @@ pub mod passkey_unlock;
 pub mod phone_signer;
 pub mod pin_entry;
 pub mod pin_input;
+#[cfg(all(feature = "integration-tests", target_os = "macos"))]
+pub mod qa_recovery_controls;
 pub mod recover_vault;
 #[cfg(feature = "integration-tests")]
 pub mod recovery_native;

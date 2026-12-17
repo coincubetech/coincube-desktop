@@ -1,8 +1,9 @@
 //! Spark SDK configuration — read at **compile time** from env vars.
 //!
-//! The API key is baked into the binary via `env!(...)` so the packaged
-//! app doesn't need a runtime `.env` to connect. Set `BREEZ_API_KEY`
-//! before running `cargo build`.
+//! The API key is baked into the binary at compile time so the packaged
+//! app doesn't need a runtime `.env` to connect. Release builds require
+//! `BREEZ_API_KEY` to be set before `cargo build`; debug and test builds
+//! fall back to `DUMMY_BREEZ_API_KEY` when it is unset.
 
 use coincube_core::miniscript::bitcoin;
 use coincube_spark_protocol::Network as ProtocolNetwork;
@@ -45,11 +46,22 @@ impl SparkConfig {
     }
 }
 
-/// The compile-time API key value — reads `BREEZ_API_KEY`.
+/// The compile-time API key value, read from `BREEZ_API_KEY` (set via the
+/// environment or `.env`, which `build.rs` forwards to rustc).
 ///
-/// Uses `env!` so a missing key is a hard compile error.
+/// Release builds use `env!`, so a missing key is a hard compile error.
+#[cfg(not(debug_assertions))]
 fn api_key_from_env() -> String {
     env!("BREEZ_API_KEY").to_string()
+}
+
+/// Debug and test builds fall back to the placeholder key CI uses for pull
+/// requests when `BREEZ_API_KEY` is unset, so the crate compiles without it.
+#[cfg(debug_assertions)]
+fn api_key_from_env() -> String {
+    option_env!("BREEZ_API_KEY")
+        .unwrap_or("DUMMY_BREEZ_API_KEY")
+        .to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -78,14 +90,14 @@ mod tests {
         let mainnet_dir = std::path::PathBuf::from("/tmp/spark-mainnet");
         let mainnet =
             SparkConfig::for_network(bitcoin::Network::Bitcoin, mainnet_dir.clone()).unwrap();
-        assert_eq!(mainnet.api_key, env!("BREEZ_API_KEY"));
+        assert_eq!(mainnet.api_key, api_key_from_env());
         assert!(matches!(mainnet.network, ProtocolNetwork::Mainnet));
         assert_eq!(mainnet.storage_dir, mainnet_dir);
 
         let regtest_dir = std::path::PathBuf::from("/tmp/spark-regtest");
         let regtest =
             SparkConfig::for_network(bitcoin::Network::Regtest, regtest_dir.clone()).unwrap();
-        assert_eq!(regtest.api_key, env!("BREEZ_API_KEY"));
+        assert_eq!(regtest.api_key, api_key_from_env());
         assert!(matches!(regtest.network, ProtocolNetwork::Regtest));
         assert_eq!(regtest.storage_dir, regtest_dir);
     }

@@ -42,7 +42,7 @@ fn side_panel_is_spanish_with_backup_card_and_connect_open() {
     let cache = capture_tests::cache(false, BalancePrivacy::Shown);
     let ctx = nav_context(&cache);
     let state = ShellState {
-        backup_attention: true,
+        backup_attention: Some("No Recovery Kit"),
         connect_open: true,
         ..ShellState::default()
     };

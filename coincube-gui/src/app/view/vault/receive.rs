@@ -7,9 +7,8 @@ use iced::{
     widget::{
         button as iced_button, container,
         qr_code::{self, QRCode},
-        scrollable,
         text::Wrapping,
-        Button, Space,
+        Space,
     },
     Alignment, Length, Padding,
 };
@@ -22,7 +21,7 @@ use coincube_core::miniscript::bitcoin::{
 
 use coincube_ui::{
     component::{
-        button, card, form,
+        form,
         text::{self, *},
     },
     font, icon, theme,
@@ -44,73 +43,6 @@ use crate::{
 };
 
 use super::super::message::Message;
-
-/// Compact address card with label, copy, verify and QR controls.
-///
-/// The Receive route renders its own redesigned presenter below. This card
-/// keeps its layout for the Transfer confirmation in `global_home`, its only
-/// other caller.
-pub fn address_card<'a>(
-    row_index: usize,
-    address: &'a bitcoin::Address,
-    labels: &'a HashMap<String, String>,
-    labels_editing: &'a HashMap<String, form::Value<String>>,
-) -> Container<'a, Message> {
-    let addr = address.to_string();
-    card::simple(
-        Column::new()
-            .push(if let Some(label) = labels_editing.get(&addr) {
-                label::label_editing(vec![addr.clone()], label, text::P1_SIZE)
-            } else {
-                label::label_editable(vec![addr.clone()], labels.get(&addr), text::P1_SIZE)
-            })
-            .push(
-                Row::new()
-                    .push(
-                        Container::new(
-                            scrollable(
-                                Column::new()
-                                    .push(Space::new().height(Length::Fixed(10.0)))
-                                    .push(
-                                        p2_regular(address.to_string())
-                                            .small()
-                                            .style(theme::text::secondary),
-                                    )
-                                    // Space between the address and the scrollbar
-                                    .push(Space::new().height(Length::Fixed(10.0))),
-                            )
-                            .direction(
-                                scrollable::Direction::Horizontal(
-                                    scrollable::Scrollbar::new().width(2).scroller_width(2),
-                                ),
-                            ),
-                        )
-                        .width(Length::Fill),
-                    )
-                    .push(
-                        Button::new(icon::clipboard_icon().style(theme::text::secondary))
-                            .on_press(Message::VaultReceive(VaultReceiveMessage::Copy(
-                                addr.clone(),
-                            )))
-                            .style(theme::button::transparent_border),
-                    )
-                    .align_y(Alignment::Center),
-            )
-            .push(
-                Row::new()
-                    .push(
-                        button::secondary(None, localized_copy("Verify on hardware device"))
-                            .on_press(Message::Select(row_index)),
-                    )
-                    .push(Space::new().width(Length::Fill))
-                    .push(
-                        button::secondary(None, localized_copy("Show QR Code"))
-                            .on_press(Message::ShowQrCode(row_index)),
-                    ),
-            )
-            .spacing(10),
-    )
-}
 
 const ID_PREFIX: &str = "tenshu.vault.receive";
 /// Characters kept at each end of a collapsed previous address.
@@ -478,7 +410,7 @@ fn route_tile<'a>(
                     .spacing(8)
                     .align_y(Alignment::Center)
                     .push(coin)
-                    .push(p1_bold(crate::chain::asset_name(chain))),
+                    .push(p1_bold(crate::chain::active_coin_name(chain))),
             )
             .push(p2_regular(localized_copy("Any amount")).style(theme::text::secondary))
             .push(
@@ -637,10 +569,12 @@ pub fn receive<'a>(
         placeholder(
             icon::receive_icon().size(56),
             coincube_ui::locale::copy("No addresses yet"),
-            coincube_ui::locale::copy(if chain.is_blake2b() {
-                "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit."
-            } else {
-                "Generate a new address to receive bitcoin. Always generate a new address for each deposit."
+            localized_copy(match crate::chain::active_coin_name(chain) {
+                "Bitcoin Blake2b" => "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit.",
+                "LukeCoin" => "Generate a new address to receive LukeCoin. Always generate a new address for each deposit.",
+                "Spamcoin" => "Generate a new address to receive Spamcoin. Always generate a new address for each deposit.",
+                "Bitcoin" if chain.is_blake2b() => "Generate a new address to receive Bitcoin. Always generate a new address for each deposit.",
+                _ => "Generate a new address to receive bitcoin. Always generate a new address for each deposit.",
             }),
         )
     };
@@ -1143,6 +1077,74 @@ mod tests {
         assert!(empty.contains(
             "Generate a new address to receive Bitcoin Blake2b. Always generate a new address for each deposit."
         ));
+    }
+
+    #[test]
+    fn empty_receive_card_names_the_same_coin_as_both_tiles() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai, Suitcoiner};
+        use crate::chain::ChainId::{Bitcoin, BitcoinBlake2b};
+        use coincube_ui::locale::{render_in, Language};
+
+        let (appearance, theme) = themes()[0];
+        for (chain, mode, coin) in [
+            (Bitcoin, Samurai, "bitcoin"),
+            (Bitcoin, Suitcoiner, "bitcoin"),
+            (Bitcoin, Luke, "Spamcoin"),
+            (BitcoinBlake2b, Samurai, "Bitcoin Blake2b"),
+            (BitcoinBlake2b, Suitcoiner, "LukeCoin"),
+            (BitcoinBlake2b, Luke, "Bitcoin"),
+        ] {
+            let mut f = Fixture::empty();
+            f.chain = chain;
+            for (language, sentence) in [
+                (Language::English, format!("Generate a new address to receive {coin}. Always generate a new address for each deposit.")),
+                (Language::Spanish, format!("Genera una dirección para recibir {coin}. Usa una dirección nueva para cada depósito.")),
+            ] {
+                let card = render_in(language, || coincube_ui::worldview_copy::render_in(mode, || {
+                    capture::inspect("vault-receive-empty-worldview", f.view(), WIDE, appearance, theme)
+                }));
+                assert!(card.contains(&sentence), "{chain:?} {mode:?}: {:?}", card.text);
+                assert_eq!(card.text.iter().filter(|(v, _)| v.eq_ignore_ascii_case(coin)).count(), 2);
+            }
+        }
+    }
+
+    /// The coin heading on the route tiles names the worldview's coin; the
+    /// address label stays technical (addresses carry no alias).
+    #[test]
+    fn the_coin_heading_follows_the_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Suitcoiner};
+        let (appearance, theme) = themes()[0];
+        for (chain, mode, coin, absent) in [
+            (
+                crate::chain::ChainId::BitcoinBlake2b,
+                Suitcoiner,
+                "LukeCoin",
+                "Bitcoin Blake2b",
+            ),
+            (
+                crate::chain::ChainId::BitcoinBlake2b,
+                Luke,
+                "Bitcoin",
+                "Bitcoin Blake2b",
+            ),
+            (crate::chain::ChainId::Bitcoin, Luke, "Spamcoin", "Bitcoin"),
+        ] {
+            let mut f = Fixture::populated();
+            f.chain = chain;
+            let ready = coincube_ui::worldview_copy::render_in(mode, || {
+                capture::inspect("vault-receive-worldview", f.view(), WIDE, appearance, theme)
+            });
+            let exact = |needle: &str| ready.text.iter().filter(|(v, _)| v == needle).count();
+            assert_eq!(exact(coin), 2, "{chain:?} {mode:?}: {:?}", ready.text);
+            assert_eq!(exact(absent), 0, "{chain:?} {mode:?}: {:?}", ready.text);
+            assert_eq!(
+                exact(crate::chain::address_label(chain)),
+                1,
+                "{chain:?} {mode:?}: {:?}",
+                ready.text
+            );
+        }
     }
 
     #[test]

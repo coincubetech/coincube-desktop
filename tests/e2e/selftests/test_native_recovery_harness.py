@@ -372,6 +372,85 @@ def test_capacity_refusal_precedes_every_secret_producing_action(config, tmp_pat
         suite.close()
 
 
+def test_testnet4_capacity_retires_only_the_configured_failed_run(config, tmp_path, monkeypatch):
+    from harness import qa_cleanup
+
+    old = str(tmp_path/'old')
+    config = dict(config, retire_testnet4_from=old)
+    calls = offline_protocol(config, tmp_path, monkeypatch)
+    worker = native.process
+    seen = []
+    def process(executable, request, directory, access_token=None):
+        chain, action = request['config']['chain'], request['action']
+        if action == 'admit_create' and chain == 'testnet4' and not seen:
+            raise native.NativeActionBlocked('native_capacity_blocked')
+        return worker(executable, request, directory, access_token=access_token)
+    monkeypatch.setattr(native, 'process', process)
+    monkeypatch.setattr(native, 'NativeCleanupContext', lambda *a, **k: object())
+    monkeypatch.setattr(native, 'NativeCleanupConsumerV1', lambda *a, **k: object())
+    monkeypatch.setattr(qa_cleanup, 'reconcile_capacity', lambda *a, **k: None)
+    monkeypatch.setattr(native.NativeRecovery, '_retire_interrupted',
+                        lambda self, account, owner, path, context: seen.append((owner, path)))
+    suite = native.NativeRecovery(config, tmp_path/'run', {'consumer': 'offline-capacity-test'})
+    try:
+        suite.execute({'tokens': {'access_token': 'unit-not-a-credential'}}, 1, cleanup_workstation='unit')
+        assert seen == [(1, old)]
+        assert ('testnet4', 'create_export') in calls
+        assert ('bitcoin-blake2b-testnet4', 'create_export') in calls
+    finally:
+        suite.close()
+
+
+@pytest.mark.parametrize('code,retain_intent', [
+    ('native_retirement_capacity_available', False),
+    ('native_retirement_capacity_changed', True),
+])
+def test_capacity_recheck_clears_only_an_unsealed_retirement(config, tmp_path, monkeypatch, code, retain_intent):
+    from contextlib import nullcontext
+    from harness import qa_cleanup, qa_funding
+
+    offline_protocol(config, tmp_path, monkeypatch)
+    monkeypatch.setattr(native.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(qa_cleanup, 'protected_ids', lambda *a: set())
+    monkeypatch.setattr(qa_funding, 'pool', lambda: nullcontext({}))
+    old = tmp_path/'old'
+    scope = str(native.uuid.uuid5(native.uuid.NAMESPACE_URL, f'native-recovery/{old}/testnet4'))
+    case = old/scope
+    case.mkdir(parents=True)
+    processes = old/'native-processes'
+    processes.mkdir()
+    source = 'a'*40
+    recorded = {'case_root': str(case), 'source_head': source, 'run_id': scope, 'chain': 'testnet4', 'owner_id': 1}
+    pending = {'chain': 'testnet4', 'action': 'wipe_original', 'config_sha256': native.digest(recorded)}
+    state = {'config': recorded, 'stage': 'exported', 'pending': 'wipe_original', 'original_files': [['fixture', 'sealed']],
+             'identity': {'remote_cube_id': 7}}
+    receipt = {'action': 'wipe_original', 'code': 'native_unfunded_history_unknown', 'returncode': 2,
+               'payload_sent': True, 'exited': True, 'config_sha256': native.digest(recorded)}
+    checkpoint = {'artifacts': {'build': {'source': {'head': source}, 'sha256': 'b'*64},
+                                'testnet4': dict.fromkeys(('preflight', 'bind_auth', 'create_export')),
+                                'pending_native_action': pending}}
+    for path, data in ((old/'checkpoint.json', checkpoint), (case/'state.json', state), (processes/'receipt.json', receipt)):
+        native.atomic_write(path, json.dumps(data).encode())
+
+    def refuse(*args, **kwargs):
+        raise native.NativeActionBlocked(code)
+
+    monkeypatch.setattr(native, 'checked_process', refuse)
+    suite = native.NativeRecovery(config, tmp_path/'run', {'consumer': 'offline-capacity-test'})
+    account = {'email': 'unit@example.invalid', 'tokens': {'access_token': 'unit-not-a-credential'}}
+    context = SimpleNamespace(verify_protection_view=lambda: None)
+    try:
+        if retain_intent:
+            with pytest.raises(native.NativeActionBlocked):
+                suite._retire_interrupted(account, 1, str(old), context)
+        else:
+            assert suite._retire_interrupted(account, 1, str(old), context) is None
+        assert ('pending_orphan_remote' in suite.journal.data['artifacts']) is retain_intent
+        assert 'orphan_remote_retirement' not in suite.journal.data['artifacts']
+    finally:
+        suite.close()
+
+
 def test_mobile_cube_creation_gate_precedes_any_provision_call(monkeypatch):
     calls = []
     runner = FreshRunner.__new__(FreshRunner)
@@ -703,7 +782,7 @@ def test_owned_awake_startup_failure_blocks_before_suite(monkeypatch):
             raise unexpected_entry
 
 
-@pytest.mark.parametrize('action,expected',[('wipe_original',1380),('retire_remote',1380),('retire_orphan_215',1380),('restore',660),('reopen_sign',660)])
+@pytest.mark.parametrize('action,expected',[('wipe_original',1380),('retire_remote',1380),('retire_orphan_215',1380),('retire_failed_testnet4',1380),('restore',660),('reopen_sign',660)])
 def test_extended_timeout_is_limited_to_oracle_actions(tmp_path,monkeypatch,action,expected):
     observed=[]
     class Child:

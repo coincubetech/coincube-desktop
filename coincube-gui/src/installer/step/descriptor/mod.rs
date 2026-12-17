@@ -724,9 +724,112 @@ impl From<BackupDescriptor> for Box<dyn Step> {
 }
 
 #[cfg(test)]
+mod vault_round_trip_tests {
+    use super::*;
+    use coincube_core::{
+        bip39::Mnemonic,
+        descriptors::PathInfo,
+        miniscript::{bitcoin::secp256k1::Secp256k1, descriptor::DescriptorPublicKey},
+        signer::MasterSigner,
+    };
+
+    use crate::services::recovery::kit_file::vault_round_trip_fixtures::{
+        single_key_vault, two_of_three_timelocked_vault, PHRASE, TIMELOCK,
+    };
+
+    fn import_round_trip(original: &CoincubeDescriptor) -> CoincubeDescriptor {
+        let mut step = ImportDescriptor::new(Network::Signet);
+        step.imported_descriptor.value = original.to_string();
+
+        let imported = step.check_descriptor(Network::Signet).unwrap();
+        assert!(step.imported_descriptor.valid);
+        assert!(!step.wrong_network);
+        assert_eq!(&imported, original);
+        assert_eq!(imported.to_string(), original.to_string());
+        let secp = Secp256k1::verification_only();
+        assert_eq!(
+            imported
+                .receive_descriptor()
+                .derive(0.into(), &secp)
+                .address(Network::Signet),
+            original
+                .receive_descriptor()
+                .derive(0.into(), &secp)
+                .address(Network::Signet),
+        );
+        imported
+    }
+
+    fn phrase_fingerprint() -> Fingerprint {
+        let mnemonic = Mnemonic::from_str(PHRASE).unwrap();
+        let signer = MasterSigner::from_mnemonic(Network::Signet, mnemonic).unwrap();
+        let fingerprint = signer.fingerprint(&Secp256k1::new());
+        // Independently known fingerprint of the BIP39 zero-entropy test vector.
+        assert_eq!(fingerprint.to_string(), "73c5da0a");
+        fingerprint
+    }
+
+    fn has_phrase_origin(key: &DescriptorPublicKey, fingerprint: Fingerprint) -> bool {
+        matches!(key, DescriptorPublicKey::MultiXPub(xpub)
+            if xpub.origin.as_ref().map(|origin| origin.0) == Some(fingerprint))
+    }
+
+    #[test]
+    fn single_key_vault_descriptor_import_round_trips() {
+        let original = single_key_vault();
+        let imported = import_round_trip(&original);
+        match imported.policy().primary_path() {
+            PathInfo::Single(key) => assert!(has_phrase_origin(key, phrase_fingerprint())),
+            other => panic!("expected a single-key primary path, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn two_of_three_timelocked_vault_descriptor_import_round_trips() {
+        let original = two_of_three_timelocked_vault();
+        let imported = import_round_trip(&original);
+        match imported.policy().primary_path() {
+            PathInfo::Multi(threshold, keys) => {
+                assert_eq!(*threshold, 2);
+                assert_eq!(keys.len(), 3);
+                let fingerprint = phrase_fingerprint();
+                assert_eq!(
+                    keys.iter()
+                        .filter(|key| has_phrase_origin(key, fingerprint))
+                        .count(),
+                    1
+                );
+            }
+            other => panic!("expected a 2-of-3 primary path, got {:?}", other),
+        }
+        assert_eq!(imported.first_timelock_value(), TIMELOCK);
+        assert_eq!(
+            imported.policy().recovery_paths(),
+            original.policy().recovery_paths()
+        );
+    }
+}
+
+#[cfg(test)]
 mod backup_chain_tests {
     use super::*;
     use crate::{chain::ChainId, dir::CoincubeDirectory};
+
+    #[test]
+    fn restore_preserves_an_existing_bitcoin_taproot_vault() {
+        let descriptor =
+            crate::app::state::vault::test_support::unified::taproot_fixture().descriptor;
+        let mut step = ImportDescriptor::new(Network::Bitcoin);
+        step.imported_descriptor.value = descriptor.to_string();
+        let mut ctx = Context::new_for_chain(
+            ChainId::Bitcoin,
+            CoincubeDirectory::new(std::env::temp_dir()),
+            None,
+            None,
+        );
+        assert!(step.apply(&mut ctx));
+        assert_eq!(ctx.descriptor.as_ref(), Some(&descriptor));
+    }
 
     #[test]
     fn direct_backup_messages_cannot_drop_fork_identity() {

@@ -6,6 +6,7 @@ pub mod keychain_backfill;
 pub mod local_signing;
 pub mod recovery_alerts;
 pub mod recovery_kit;
+pub mod vault_descriptor;
 
 use std::sync::Arc;
 
@@ -46,6 +47,9 @@ pub struct SettingsState {
     /// for the same reason as `recovery_kit`: the App-level handler injects
     /// the authenticated client, cube id, wallet, and keyholders.
     pub recovery_alerts: recovery_alerts::RecoveryAlerts,
+    /// Backup › Advanced › Vault descriptor. Held here for the same reason
+    /// as `recovery_kit`: the App-level handler supplies the Vault.
+    pub vault_descriptor: vault_descriptor::VaultDescriptorBackup,
 }
 
 impl SettingsState {
@@ -61,8 +65,25 @@ impl SettingsState {
             self.current_unit_setting.clone(),
             datadir,
         );
-        recovery.backup_state = general::BackupSeedState::RecoveryPhrase;
+        recovery.backup_state = general::BackupSeedState::RecoveryPhrase { failed: None };
         recovery.backup_mnemonic = Some(zeroize::Zeroizing::new(vec!["synthetic".into(); 12]));
+        self.setting = Some(recovery.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_backup_state_for_tests(
+        &mut self,
+        datadir: &crate::dir::CoincubeDirectory,
+        backup_state: general::BackupSeedState,
+    ) {
+        let mut recovery = GeneralSettingsState::new(
+            self.cube_id.clone(),
+            SettingsSection::Recovery,
+            self.current_price_setting.clone(),
+            self.current_unit_setting.clone(),
+            datadir,
+        );
+        recovery.backup_state = backup_state;
         self.setting = Some(recovery.into());
     }
 
@@ -88,6 +109,7 @@ impl SettingsState {
             current_unit_setting: unit_setting,
             recovery_kit: recovery_kit::RecoveryKit::new(),
             recovery_alerts: recovery_alerts::RecoveryAlerts::new(),
+            vault_descriptor: vault_descriptor::VaultDescriptorBackup::default(),
         }
     }
 }
@@ -101,9 +123,123 @@ impl SettingsState {
             .and_then(|a| a.downcast_ref::<GeneralSettingsState>())
     }
 
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        use crate::gui::settings_sheet::OwnScreenFlow;
+        if !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None) {
+            Some(OwnScreenFlow::RecoveryKit)
+        } else if self.vault_descriptor.is_active() {
+            Some(OwnScreenFlow::VaultDescriptor)
+        } else if self
+            .general()
+            .is_some_and(|g| g.backup_state != general::BackupSeedState::None)
+        {
+            Some(OwnScreenFlow::RecoveryPhrase)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn own_screen_view<'a>(
+        &'a self,
+        cache: &'a Cache,
+    ) -> Option<Element<'a, view::Message>> {
+        if let Some(kit) = view::settings::recovery_kit::dispatch(
+            &self.recovery_kit.flow,
+            &self.recovery_kit.pin,
+            self.recovery_kit.status.as_ref(),
+        ) {
+            return Some(kit);
+        }
+        if let Some(desc) = view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+        {
+            return Some(desc);
+        }
+        self.general().and_then(|g| {
+            view::settings::advanced::phrase_step(
+                &g.backup_state,
+                &g.backup_pin,
+                g.backup_mnemonic.as_deref().map(Vec::as_slice),
+                cache.chain(),
+            )
+        })
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        use recovery_kit::RecoveryKitState;
+        match &self.recovery_kit.flow {
+            RecoveryKitState::None => {}
+            RecoveryKitState::Completed { .. } => {
+                return Some(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                    view::RecoveryKitMessage::DismissCompleted,
+                )));
+            }
+            RecoveryKitState::PinEntry { .. }
+            | RecoveryKitState::PasskeyReauth { .. }
+            | RecoveryKitState::ProtectionChoice { .. }
+            | RecoveryKitState::PasswordEntry { .. }
+            | RecoveryKitState::ConfirmRemove
+            | RecoveryKitState::Error { .. } => {
+                return Some(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                    view::RecoveryKitMessage::Cancel,
+                )));
+            }
+            RecoveryKitState::Uploading { .. }
+            | RecoveryKitState::PhoneSealing { .. }
+            | RecoveryKitState::Removing => {
+                return None;
+            }
+        }
+        if self.vault_descriptor.is_active() {
+            return Some(view::Message::Settings(
+                view::SettingsMessage::VaultDescriptor(view::VaultDescriptorMessage::Close),
+            ));
+        }
+        if let Some(g) = self.general() {
+            match g.backup_state {
+                general::BackupSeedState::None => {}
+                general::BackupSeedState::Completed => {
+                    return Some(view::Message::Settings(
+                        view::SettingsMessage::BackupMasterSeed(
+                            view::BackupWalletMessage::Complete,
+                        ),
+                    ));
+                }
+                _ => {
+                    return Some(view::Message::Settings(
+                        view::SettingsMessage::BackupMasterSeed(
+                            view::BackupWalletMessage::PreviousStep,
+                        ),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn cancel_own_screen_flow(&mut self) {
+        self.interrupt();
+        if matches!(
+            self.recovery_kit.flow,
+            recovery_kit::RecoveryKitState::PasskeyReauth { .. }
+        ) {
+            crate::services::passkey::reauth::cancel();
+        }
+        if !matches!(
+            self.recovery_kit.flow,
+            recovery_kit::RecoveryKitState::None
+                | recovery_kit::RecoveryKitState::Uploading { .. }
+                | recovery_kit::RecoveryKitState::PhoneSealing { .. }
+                | recovery_kit::RecoveryKitState::Removing
+        ) {
+            self.recovery_kit.reset_flow();
+        }
+    }
+
     /// Leaving Display & appearance for another section saves a Cube name
     /// that was typed but not yet submitted, as leaving the field does.
-    fn save_pending_name(&self, cache: &Cache) -> Task<Message> {
+    pub(crate) fn save_pending_name(&self, cache: &Cache) -> Task<Message> {
         match self
             .general()
             .and_then(|g| g.pending_cube_name(&cache.cube_name))
@@ -191,6 +327,7 @@ impl SettingsState {
             Message::View(view::Message::Settings(view::SettingsMessage::RecoverySection)) => {
                 // Same content state, Recovery face — it hosts the local backup
                 // flow plus the Recovery-Kit and Vault-Alerts cards.
+                self.vault_descriptor.close();
                 self.setting = Some(
                     GeneralSettingsState::new(
                         self.cube_id.clone(),
@@ -293,9 +430,17 @@ impl State for SettingsState {
 
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         use iced::widget::Column;
-        // Recovery-Kit wizard takes over the entire settings page
-        // when active, the same way `BackupSeedState != None` does.
-        if !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None) {
+        let on_recovery_section = matches!(
+            menu,
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(
+                crate::app::menu::CubeSettingsOption::Recovery
+            ))
+        );
+        // Recovery-Kit wizard takes over Backup & protection when active
+        // (and never hijacks unrelated Cube sections like Display & appearance).
+        if on_recovery_section
+            && !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None)
+        {
             if let Some(wizard) = crate::app::view::settings::recovery_kit::dispatch(
                 &self.recovery_kit.flow,
                 &self.recovery_kit.pin,
@@ -305,6 +450,18 @@ impl State for SettingsState {
                     menu,
                     cache,
                     Column::new().spacing(20).push(wizard),
+                );
+            }
+        }
+        // So does the Vault descriptor, opened from Advanced on Backup.
+        if on_recovery_section {
+            if let Some(step) =
+                crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+            {
+                return crate::app::view::dashboard(
+                    menu,
+                    cache,
+                    Column::new().spacing(20).push(step),
                 );
             }
         }
@@ -341,7 +498,17 @@ impl State for SettingsState {
         _wallet: Option<Arc<Wallet>>,
     ) -> Task<Message> {
         self.setting = None;
+        self.vault_descriptor.close();
         Task::none()
+    }
+
+    /// Leaving the page closes the recovery phrase and Vault descriptor
+    /// steps: neither stays in memory behind another page.
+    fn interrupt(&mut self) {
+        if let Some(setting) = &mut self.setting {
+            setting.interrupt();
+        }
+        self.vault_descriptor.close();
     }
 }
 

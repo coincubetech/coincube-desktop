@@ -531,15 +531,24 @@ class LiveMonitoring:
         invite = self.mutate("invite", "POST", "/connect/invites", {"email": alias(self.config["qa_mailbox"], "heir", self.run_id), "role": "keyholder", "cubeIds": [cube_id]}, status=201)["data"]
         self.mutate("invite_accepted", "POST", f"/connect/invites/{invite['id']}/accept", {}, role="heir")
         keychains = self.call("GET", "/keychains", role="heir")["data"]["keychains"]
-        require(len(keychains) == 1 and keychains[0]["noOfKeys"] == (1 if "heir_key" in self.artifacts else 0), "KEYCHAIN", "Fresh QA heir keychain has unexpected keys.")
-        if keychains[0]["network"] != "testnet4":
-            require(keychains[0]["noOfKeys"] == 0, "KEYCHAIN_NETWORK", "Never switch a populated heir keychain's network.")
-            self.mutate("heir_network", "POST", "/keychains/active/network", {"network": "testnet4"}, role="heir")
+        expected_keys = 1 if "heir_key" in self.artifacts else 0
+        testnet4_chains = [kc for kc in keychains if kc.get("network") == "testnet4"]
+        if testnet4_chains:
+            require(len(testnet4_chains) == 1 and testnet4_chains[0]["noOfKeys"] == expected_keys, "KEYCHAIN", "Fresh QA heir Testnet4 keychain has unexpected keys.")
+            heir_keychain = testnet4_chains[0]
+        else:
+            unlocked = [kc for kc in keychains if kc.get("network") == ""]
+            if unlocked:
+                require(len(unlocked) == 1 and unlocked[0]["noOfKeys"] == 0 and expected_keys == 0, "KEYCHAIN", "Fresh QA heir unlocked keychain has unexpected keys.")
+                heir_keychain = unlocked[0]
+            else:
+                require(expected_keys == 0, "KEYCHAIN", "Expected existing heir Testnet4 keychain on resume.")
+                heir_keychain = self.mutate("heir_keychain", "POST", "/keychains", {"name": self.label + " heir testnet4", "network": "testnet4"}, role="heir", status=201)["data"]
         if "xpub_envelope" not in self.artifacts:
             sealed = self.native({"action": "seal_xpub", "recipient_pubkey": enc_pub, "xpub": xpubs["heir"], "cube_id": cube_id})["envelope"]
             self.save("xpub_envelope", {key: sealed[key] for key in ("scheme", "ephemeralPubkey", "nonce", "ciphertext")})
         key = self.mutate("heir_key", "POST", "/keys", {"name": self.label + " heir", "fingerprint": root_fingerprint(roots["heir"]),
-            "derivationPath": ACCOUNT_PATH.replace("h", "'"), "network": "testnet4", "keychainId": keychains[0]["id"], "inviteId": invite["id"], "xpubEnvelope": self.artifacts["xpub_envelope"]}, role="heir", status=201)["data"]
+            "derivationPath": ACCOUNT_PATH.replace("h", "'"), "network": "testnet4", "keychainId": heir_keychain["id"], "inviteId": invite["id"], "xpubEnvelope": self.artifacts["xpub_envelope"]}, role="heir", status=201)["data"]
         self.mutate("monitoring", "POST", f"/connect/cubes/{cube_id}/vault/monitoring", {"gapLimit": 20})
         if "sealed_descriptor" not in self.artifacts:
             self.save("sealed_descriptor", self.native({"action": "seal_descriptor", "descriptor": wallet["descriptor"], "cube_uuid": self.run_id, "cube_id": cube_id, "key_id": key["id"], "heir_xpub": xpubs["heir"]}))

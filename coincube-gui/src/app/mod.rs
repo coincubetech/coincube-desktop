@@ -36,6 +36,7 @@ mod transfer_destination;
 // the Overview Transfer's "Another Cube…" route (Vault to Vault).
 mod transfer_destination_loader;
 mod unswept_notice;
+pub(crate) mod vault_kit;
 pub mod view;
 pub mod wallet;
 pub mod wallets;
@@ -687,6 +688,53 @@ impl Panels {
             }
         }
     }
+
+    fn settings_panel_for_menu(&self, menu: &Menu) -> Option<&dyn State> {
+        if let Some(panel) = self
+            .imported_bitcoin
+            .as_ref()
+            .filter(|panel| panel.handles_route(menu))
+        {
+            return Some(panel.as_ref());
+        }
+        match menu {
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_)) => {
+                Some(&self.global_settings as &dyn State)
+            }
+            Menu::Spark(crate::app::menu::SparkSubMenu::Settings(_)) => {
+                Some(&self.spark_settings as &dyn State)
+            }
+            Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_)) => {
+                self.vault_settings.as_ref().map(|v| v as &dyn State)
+            }
+            _ => None,
+        }
+    }
+
+    fn settings_panel_for_menu_mut(&mut self, menu: &Menu) -> Option<&mut dyn State> {
+        if self
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(menu))
+        {
+            return self
+                .imported_bitcoin
+                .as_mut()
+                .map(|panel| panel.as_mut() as &mut dyn State);
+        }
+        match menu {
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_)) => {
+                Some(&mut self.global_settings as &mut dyn State)
+            }
+            Menu::Spark(crate::app::menu::SparkSubMenu::Settings(_)) => {
+                Some(&mut self.spark_settings as &mut dyn State)
+            }
+            Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_)) => {
+                self.vault_settings.as_mut().map(|v| v as &mut dyn State)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Interval between bitcoind sync progress polls (in seconds).
@@ -741,6 +789,9 @@ pub struct App {
     /// unoptimised builds give every temporary its own stack slot, so the
     /// function's frame alone approached the 2 MiB test-thread stack.
     panels: Box<Panels>,
+    /// The Cube/Spark/Vault settings section currently shown in the unified
+    /// Settings sheet, while `panels.current` remains on the background page.
+    settings_sheet_menu: Option<Menu>,
     /// Toasts, oldest first: id, expiry deadline, tone, content. The
     /// deadline is set only while the toast is on screen (see
     /// `arm_toast_timers`). The tone is kept rather than a `log::Level`, so a
@@ -848,6 +899,9 @@ pub struct App {
     /// this Cube; cleared on accept/decline. The durable "answered" record lives
     /// in `CubeSettings::recovery_alerts_prompt_answered`.
     show_recovery_alerts_prompt: bool,
+    /// Vault creation's "Update your Recovery Kit" step, holding the window
+    /// over the new Vault until it is skipped or done (CDSK-34).
+    vault_kit: Option<Box<vault_kit::VaultKit>>,
     /// Set once the session's Stable Balance reconcile has been kicked off
     /// (on the first Spark `Synced`), so later sync ticks don't repeat it.
     /// See [`reconcile_stable_balance`] for what the reconcile decides.
@@ -890,6 +944,11 @@ pub struct App {
     /// chain folder at open; the account it was saved for is what the signer
     /// pipeline is pinned to. Stays `NotSaved` on every other Cube.
     served_session: ServedSession,
+    /// Cancels only this Cube's pending opening-session save, not other tabs'
+    /// token writes to the same chain folder.
+    served_session_save_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// A computer removal re-delivered once the stream's token lock is free.
+    deferred_device_revocation: Option<connect_stream::DeferredDeviceRevocation>,
     /// Pending Connect cache token scrub captured before teardown/sign-out clears
     /// in-memory email/issuer state, so `Tab::invalidate_fork_app` still executes
     /// the scrub even when `Tab::finish_update` discards `App::update`'s task.
@@ -1316,13 +1375,31 @@ fn is_daemon_unreachable(e: &Error) -> bool {
 fn duress_enroll_network_dirs(
     root: &std::path::Path,
 ) -> Result<Vec<crate::dir::NetworkDirectory>, String> {
+    duress_enroll_network_dirs_with(root, |p| std::fs::metadata(p))
+}
+
+fn duress_enroll_network_dirs_with(
+    root: &std::path::Path,
+    mut metadata_fn: impl FnMut(&std::path::Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Vec<crate::dir::NetworkDirectory>, String> {
     let describe =
         |e: std::io::Error| format!("Couldn't read your data directory to find your Cubes ({e}).");
     let mut dirs = Vec::new();
     for entry in std::fs::read_dir(root).map_err(describe)? {
         let p = entry.map_err(describe)?.path();
-        if p.is_dir() && p.join(crate::app::settings::SETTINGS_FILE_NAME).is_file() {
-            dirs.push(crate::dir::NetworkDirectory::new(p));
+        let entry_meta = match metadata_fn(&p) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(describe(e)),
+        };
+        if !entry_meta.is_dir() {
+            continue;
+        }
+        match metadata_fn(&p.join(crate::app::settings::SETTINGS_FILE_NAME)) {
+            Ok(meta) if meta.is_file() => dirs.push(crate::dir::NetworkDirectory::new(p)),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(describe(e)),
         }
     }
     Ok(dirs)
@@ -1352,7 +1429,7 @@ pub(crate) const DURESS_DORMANT_CHAIN_MSG: &str =
 
 /// Enumerate and validate every Cube a duress operation would touch, **before
 /// anything is written** — the whole-operation preflight for
-/// [`persist_duress_enrollment`], [`clear_duress_enrollment`] and the wizard's
+/// [`persist_duress_enrollment_in_session`], [`clear_duress_enrollment`] and the wizard's
 /// [`duress_pin_collision_check_blocking`].
 ///
 /// Duress arms and disarms *every* Cube under the datadir, and each of those
@@ -1500,7 +1577,9 @@ pub(crate) fn duress_pin_collision_check_blocking(
                 // Already this Cube's duress PIN (a re-enrolment with the same
                 // value), or simply wrong. Neither is a collision with a real
                 // unlock PIN.
-                Ok(PinAttempt::Classified(PinOutcome::Duress | PinOutcome::Wrong)) => {}
+                Ok(PinAttempt::Classified(
+                    PinOutcome::Duress | PinOutcome::DecoyUnlock { .. } | PinOutcome::Wrong,
+                )) => {}
                 Ok(PinAttempt::Locked(remaining)) => {
                     return Err(unlock::throttle::lockout_message(remaining))
                 }
@@ -1524,158 +1603,210 @@ pub(crate) fn duress_pin_collision_check_blocking(
     Ok(())
 }
 
-/// Best-effort restore of the first `count` networks' settings to their
-/// pre-enrollment snapshot, undoing the duress PIN hashes written in step 1.
-/// Used when a later step (another network, or the local-state save) fails, so
-/// the device never ends up with Cubes armed but the matching enrollment state
-/// missing.
+/// Returns `true` iff `cube` can actually hold a PIN-verified duress slot on
+/// this device: it is NOT a passkey-only Cube AND its local seed requires a
+/// PIN (`PinRequirement::Required`). Passkey-only and no-local-seed Cubes can
+/// neither serve as Decoy Cubes nor be armed as Real Cubes (writing a slot
+/// without a companion PIN-encrypted seed file would create a lone-blob leak
+/// and falsely claim `Armed`).
+pub(crate) fn is_pin_armable_cube(root: &std::path::Path, cube: &settings::CubeSettings) -> bool {
+    use crate::services::unlock::{self, PinRequirement};
+    !cube.is_passkey_cube()
+        && unlock::pin_requirement(&unlock::CubeLocation::new(root, cube))
+            == PinRequirement::Required
+}
+
+/// Validates and extracts the Decoy Cube's BIP-39 mnemonic so it can be sealed
+/// into every Real Cube's second (`duress_slot_file`) slot.
+///
+/// Runs on a blocking pool before server enrollment and again before local
+/// slot writes. Refuses:
+/// - unknown `decoy_cube_id`,
+/// - inventories without at least one PIN-armable Real Cube to protect,
+/// - a duress PIN too similar to `decoy_pin` (prevents fat-fingering the
+///   decoy's own unlock PIN vs the duress PIN),
+/// - passkey-only or no-local-seed Cubes (their seed cannot be extracted to
+///   seal into Real Cubes' decoy slots), and
+/// - wrong PIN, lockout, or duress outcomes on the Decoy Cube.
+pub(crate) fn resolve_decoy_mnemonic_blocking(
+    root: &std::path::Path,
+    decoy_cube_id: &str,
+    decoy_pin: &str,
+    duress_pin: &str,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    use crate::services::unlock::{self, throttle::PinAttempt, PinOutcome, PinRequirement};
+
+    if decoy_cube_id.is_empty() {
+        return Err("Select a Decoy Cube before continuing.".to_string());
+    }
+    if decoy_pin.is_empty() {
+        return Err("Enter the unlock PIN for your Decoy Cube.".to_string());
+    }
+    if crate::services::duress::enroll::too_similar(duress_pin, decoy_pin) {
+        return Err(
+            "That duress PIN is too close to your Decoy Cube's unlock PIN. Choose a clearly \
+             different PIN so you don't type one meaning the other."
+                .to_string(),
+        );
+    }
+
+    let inventory = duress_cube_inventory(root)?;
+    if inventory.is_empty() {
+        return Err(DURESS_NO_CUBES_MSG.to_string());
+    }
+    ensure_import_duress_compatibility(&inventory)?;
+
+    let mut decoy_cube: Option<&settings::CubeSettings> = None;
+    let mut real_cube_count = 0usize;
+    for entry in &inventory {
+        for cube in &entry.settings.cubes {
+            if cube.id == decoy_cube_id {
+                decoy_cube = Some(cube);
+            } else if is_pin_armable_cube(root, cube) {
+                real_cube_count += 1;
+            }
+        }
+    }
+
+    let Some(decoy_cube) = decoy_cube else {
+        return Err(
+            "The selected Decoy Cube could not be found on this device. Refresh and pick a \
+             local Cube."
+                .to_string(),
+        );
+    };
+    if real_cube_count == 0 {
+        return Err(
+            "You need at least one other PIN-protected Cube on this device to protect alongside \
+             your Decoy Cube."
+                .to_string(),
+        );
+    }
+    if decoy_cube.is_passkey_cube() {
+        return Err(format!(
+            "Cube '{}' is protected by a passkey and can't be used as a Decoy Cube because its \
+             seed can't be sealed locally. Pick a PIN-protected Cube instead.",
+            decoy_cube.name
+        ));
+    }
+
+    let loc = unlock::CubeLocation::new(root, decoy_cube);
+    match unlock::pin_requirement(&loc) {
+        PinRequirement::Required => {}
+        PinRequirement::NoLocalSeed => {
+            return Err(format!(
+                "Cube '{}' doesn't have a local PIN-protected seed on this device, so it can't be \
+                 used as a Decoy Cube. Pick a PIN-protected local Cube instead.",
+                decoy_cube.name
+            ));
+        }
+        PinRequirement::Unprotected => {
+            return Err(format!(
+                "Cube '{}' doesn't have a PIN-protected seed yet, so it can't be used as a Decoy \
+                 Cube. Protect it with a PIN first or pick another Cube.",
+                decoy_cube.name
+            ));
+        }
+    }
+
+    match unlock::throttle::classify_regular_pin(root, &loc, decoy_pin) {
+        Ok(PinAttempt::Classified(PinOutcome::Unlock(signer))) => {
+            let master = signer.fingerprint(&bitcoin::secp256k1::Secp256k1::signing_only());
+            crate::services::duress::decoy::validate_direct_signers(root, decoy_cube, master)?;
+            Ok(signer.mnemonic_str())
+        }
+        Ok(PinAttempt::Classified(
+            PinOutcome::Wrong | PinOutcome::Duress | PinOutcome::DecoyUnlock { .. },
+        )) => Err(format!(
+            "That unlock PIN didn't open Decoy Cube '{}'. Enter its regular unlock PIN.",
+            decoy_cube.name
+        )),
+        Ok(PinAttempt::Locked(remaining)) => Err(unlock::throttle::lockout_message(remaining)),
+        Err(e) => Err(format!(
+            "Couldn't unlock Decoy Cube '{}': {e}",
+            decoy_cube.name
+        )),
+    }
+}
+
+/// The encrypted bytes replaced by this attempt. Restoring them needs neither
+/// the previous PIN nor the device secret.
 struct ArmedMarker {
     root: std::path::PathBuf,
     cube_id: String,
     cube_name: String,
     network: crate::chain::ChainId,
-    /// The marker's file name. Random, so rollback cannot recompute it — it
-    /// has to be carried from the write that minted it.
     file_name: String,
-    /// Whether the write landed on a slot this Cube already had, rather than
-    /// minting a new one. On a device that was **already enrolled** that slot
-    /// held the previous duress PIN's marker, and overwriting it destroyed it —
-    /// a fact rollback cannot undo, since it has no way to reconstruct a marker
-    /// for a PIN it was never given. See [`prior_pin_deactivated`].
-    reused_slot: bool,
+    previous: Option<Vec<u8>>,
 }
 
-/// Remove the markers an aborted enrollment already wrote, returning the names
-/// of any Cube it could **not** disarm.
-///
-/// The return value is the point. A marker left behind is a live wipe trigger
-/// on a Cube whose owner believes enrollment failed and nothing happened —
-/// entering that PIN later destroys the device with no enrollment record to
-/// explain it. Logging that to `<datadir>/logs/` and telling the user "no
-/// changes were kept" would be a false statement about the one thing they most
-/// need to be true.
-#[must_use = "a marker that could not be removed leaves a live duress wipe trigger"]
-fn rollback_duress_markers(armed: &[ArmedMarker]) -> Vec<String> {
-    let mut still_armed = Vec::new();
-    for m in armed {
-        // Overwrite with a decoy rather than delete. Since unit 6b every Cube
-        // carries a second slot from creation, so removing the file would take
-        // this Cube from two blobs to one — undoing the arming *and* marking
-        // the Cube as the one where something went wrong, which is precisely
-        // the shape the decoy exists to prevent. A decoy opens for no PIN, so
-        // it disarms just as completely as a delete.
-        //
-        // A keystore that can't be reached is not "this Cube has no secret". A
-        // v3 Cube's decoy written without its secret lands at the wrong wire
-        // version, which singles the Cube out — and doing it while reporting
-        // the Cube as disarmed would be the false statement this function
-        // exists to avoid. Leave the marker and say so instead.
-        let secret = match crate::services::unlock::device_secret::load_optional(&m.cube_id) {
-            Ok(s) => s,
+impl ArmedMarker {
+    fn snapshot(root: &std::path::Path, cube: &settings::CubeSettings) -> Result<Self, String> {
+        use crate::services::unlock::marker;
+        let file_name = cube.duress_slot_file.clone().unwrap_or_else(|| {
+            marker::new_file_name(marker::seed_timestamp(
+                root,
+                cube.network,
+                cube.master_signer_fingerprint,
+                cube.created_at,
+            ))
+        });
+        let previous = match std::fs::read(marker::path(root, cube.network, &file_name)) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                log::error!(
-                    "duress: rollback of marker for cube {} ({}) skipped, keystore unreachable: {e}",
-                    m.cube_name,
-                    m.cube_id
-                );
-                still_armed.push(m.cube_name.clone());
-                continue;
+                return Err(format!(
+                    "Couldn't read the prior duress slot on Cube '{}': {e}",
+                    cube.name
+                ))
             }
         };
-        if let Err(e) = crate::services::unlock::marker::write_decoy(
-            &m.root,
-            m.network,
-            &m.cube_id,
-            &m.file_name,
-            secret.as_ref(),
-        ) {
-            log::error!(
-                "duress: rollback of marker for cube {} ({}) failed: {e}",
-                m.cube_name,
-                m.cube_id
-            );
-            still_armed.push(m.cube_name.clone());
-        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            network: cube.network,
+            cube_id: cube.id.clone(),
+            cube_name: cube.name.clone(),
+            file_name,
+            previous,
+        })
     }
-    // The markers are back to decoys, so the orphan breadcrumb has nothing
-    // left to point at. Best-effort: a stale `arming` flag only costs a
-    // redundant disarm on the next launch, whereas failing here would replace
-    // an accurate rollback message with a state-write error.
-    if still_armed.is_empty() {
-        if let Some(m) = armed.first() {
-            if let Ok(mut st) = crate::services::duress::DuressLocalState::load(&m.root) {
-                st.arming = false;
-                let _ = st.save(&m.root);
-            }
+
+    fn restore(
+        &self,
+        sync_parent: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+    ) -> Result<(), crate::services::unlock::UnlockError> {
+        use crate::services::unlock::{device_secret, marker};
+        if let Some(previous) = &self.previous {
+            marker::replace_slot_bytes(&self.root, self.network, &self.file_name, previous)?;
+        } else {
+            // A slot newly recorded in settings must remain present and inert.
+            let secret = device_secret::load_optional(&self.cube_id)?;
+            marker::write_decoy(
+                &self.root,
+                self.network,
+                &self.cube_id,
+                &self.file_name,
+                secret.as_ref(),
+            )?;
         }
+        sync_parent(&marker::path(&self.root, self.network, &self.file_name))
+            .map_err(|e| crate::services::unlock::UnlockError::Io(e.to_string()))
     }
-    still_armed
 }
 
-/// The Cubes whose *previous* duress PIN this attempt already destroyed.
-///
-/// Re-enrolment writes the new marker over the slot the Cube already had, so by
-/// the time a later step fails the old marker is gone. Rollback restores a
-/// decoy, not the old marker — it never saw the old PIN — so on those Cubes the
-/// previously enrolled duress PIN is now inert. "No changes were kept" would be
-/// a false statement about exactly the property the user relies on.
-///
-/// Gated on `was_enrolled`: since unit 6b every Cube carries a slot from
-/// creation, so a reused slot on a device that was never enrolled held a decoy
-/// and overwriting it cost nothing. Without that gate this would warn about a
-/// lost duress PIN that never existed.
-///
-/// Within an enrolled device it can still over-report — a Cube created *after*
-/// the last enrolment also has a decoy in its slot, and telling those two apart
-/// would take the old PIN, which we don't have. Over-reporting is the safe
-/// direction: the remedy (re-enroll) is the same and costs nothing.
-fn prior_pin_deactivated(was_enrolled: bool, armed: &[ArmedMarker]) -> Vec<String> {
-    if !was_enrolled {
-        return Vec::new();
-    }
-    armed
-        .iter()
-        .filter(|m| m.reused_slot)
-        .map(|m| m.cube_name.clone())
-        .collect()
-}
-
-/// Finish an enrollment-failure message, telling the truth about what was left
-/// behind.
-pub(crate) fn describe_rollback(
-    base: String,
-    still_armed: Vec<String>,
-    prior_pin_lost: Vec<String>,
-) -> String {
-    let mut msg = if still_armed.is_empty() {
-        // Only honest when the previous enrolment also survived.
-        if prior_pin_lost.is_empty() {
-            return format!("{base} No changes were kept.");
-        }
-        base
+pub(crate) fn describe_rollback(base: String, failed: &[String]) -> String {
+    if failed.is_empty() {
+        format!("{base} No changes were kept.")
     } else {
-        format!(
-            "{base} WARNING: the duress PIN could not be removed from {}. \
-             Entering that PIN on {} will still erase this device. Turn duress mode \
-             off and on again, or contact support before using that PIN.",
-            still_armed.join(", "),
-            if still_armed.len() == 1 { "it" } else { "them" },
-        )
-    };
-    if !prior_pin_lost.is_empty() {
-        msg.push_str(&format!(
-            " Your previous duress PIN no longer works on {} and must be set up \
-             again — turn duress mode on to re-enroll.",
-            prior_pin_lost.join(", "),
-        ));
+        format!("{base} The duress PIN status of {} is unknown. Turn Duress Mode off using your regular unlock credentials, then enroll again.", failed.join(", "))
     }
-    msg
 }
 
-fn arm_duress_marker(
+fn arm_duress_slot(
     root: &std::path::Path,
     cube: &settings::CubeSettings,
     duress_pin: &str,
+    decoy: Option<(&str, &str, Option<uuid::Uuid>)>,
 ) -> Result<ArmedMarker, String> {
     let secret = crate::services::unlock::device_secret::load_optional(&cube.id).map_err(|e| {
         format!(
@@ -1683,53 +1814,78 @@ fn arm_duress_marker(
             cube.name
         )
     })?;
-    // Reuse the name already recorded for this Cube when re-enrolling,
-    // so a second enrolment replaces the marker in place instead of
-    // leaving the first one orphaned and unfindable. Otherwise mint a
-    // fresh unpredictable name stamped with this Cube's *seed file's*
-    // timestamp, so the two files agree (X7).
-    let reused_slot = cube.duress_slot_file.is_some();
-    let file_name = cube.duress_slot_file.clone().unwrap_or_else(|| {
-        crate::services::unlock::marker::new_file_name(
-            crate::services::unlock::marker::seed_timestamp(
+    let marker = ArmedMarker::snapshot(root, cube)?;
+    let write_res = match decoy {
+        Some((decoy_cube_id, decoy_mnemonic, scrub)) => {
+            crate::services::unlock::marker::write_decoy_slot(
                 root,
                 cube.network,
-                cube.master_signer_fingerprint,
-                cube.created_at,
-            ),
+                &cube.id,
+                &marker.file_name,
+                duress_pin,
+                secret.as_ref(),
+                decoy_cube_id,
+                decoy_mnemonic,
+                scrub,
+            )
+        }
+        None => crate::services::unlock::marker::write(
+            root,
+            cube.network,
+            &cube.id,
+            &marker.file_name,
+            duress_pin,
+            secret.as_ref(),
+        ),
+    };
+    write_res.map_err(|e| format!("Couldn't arm the duress PIN on Cube '{}' ({e}).", cube.name))?;
+    Ok(marker)
+}
+
+/// Preserve the prior encrypted contents even when a former Real Cube becomes
+/// the new Decoy. A failed configuration change must restore its old slot too.
+fn disarm_decoy_cube_slot(
+    root: &std::path::Path,
+    cube: &settings::CubeSettings,
+) -> Result<Option<ArmedMarker>, String> {
+    if cube.duress_slot_file.is_none() && !is_pin_armable_cube(root, cube) {
+        return Ok(None);
+    }
+    let marker = ArmedMarker::snapshot(root, cube)?;
+    let secret = crate::services::unlock::device_secret::load_optional(&cube.id).map_err(|e| {
+        format!(
+            "Couldn't reach your system keychain to disarm Decoy Cube '{}': {e}",
+            cube.name
         )
-    });
-    // The marker must use the *same* wire version and key material as
-    // this Cube's seed file, or the pair stops being indistinguishable.
-    crate::services::unlock::marker::write(
+    })?;
+    crate::services::unlock::marker::write_decoy(
         root,
         cube.network,
         &cube.id,
-        &file_name,
-        duress_pin,
+        &marker.file_name,
         secret.as_ref(),
     )
-    .map_err(|e| format!("Couldn't arm the duress PIN on Cube '{}' ({e}).", cube.name))?;
-    Ok(ArmedMarker {
-        root: root.to_path_buf(),
-        cube_id: cube.id.clone(),
-        cube_name: cube.name.clone(),
-        network: cube.network,
-        file_name,
-        reused_slot,
-    })
+    .map_err(|e| {
+        format!(
+            "Couldn't clear the prior duress slot on Decoy Cube '{}': {e}",
+            cube.name
+        )
+    })?;
+    Ok(Some(marker))
 }
 
 async fn persist_duress_marker_names(
     network_dirs: &[crate::dir::NetworkDirectory],
     prior_settings: &[settings::Settings],
     armed_cubes: &[ArmedMarker],
+    decoy_marker: Option<&ArmedMarker>,
 ) -> Result<(), String> {
     for (i, network_dir) in network_dirs.iter().enumerate() {
         let names: Vec<(String, String)> = armed_cubes
             .iter()
-            .filter(|m| prior_settings[i].cubes.iter().any(|c| c.id == m.cube_id))
+            .chain(decoy_marker)
             .map(|m| (m.cube_id.clone(), m.file_name.clone()))
+            .filter(|(id, _)| prior_settings[i].cubes.iter().any(|c| c.id == *id))
             .collect();
         if names.is_empty() {
             continue;
@@ -1748,17 +1904,70 @@ async fn persist_duress_marker_names(
     Ok(())
 }
 
+enum DuressStateCodeUpdate<'a> {
+    Replace {
+        duress_code: &'a str,
+        account_id: Option<String>,
+    },
+    LocalArm {
+        account_id: String,
+        registered_code: String,
+    },
+}
+
+impl DuressStateCodeUpdate<'_> {
+    fn registration_matches(&self, st: &crate::services::duress::DuressLocalState) -> bool {
+        match self {
+            Self::Replace { .. } => true,
+            Self::LocalArm {
+                account_id,
+                registered_code,
+            } => {
+                st.has_registered_code(account_id)
+                    && st.duress_code.as_deref() == Some(registered_code.as_str())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SlotEnrollment {
+    id: uuid::Uuid,
+    scrub: bool,
+}
+
 fn persist_duress_local_state(
     root: &std::path::Path,
-    duress_code: &str,
-    account_id: Option<String>,
+    code_update: &DuressStateCodeUpdate<'_>,
+    armed_cube_ids: Vec<String>,
+    decoy_cube_id: Option<String>,
+    enrollment: SlotEnrollment,
 ) -> Result<(), String> {
     // load() already maps a missing file to Ok(default); a real parse/IO
     // error must NOT be papered over with a default that save() then writes
     // back, clobbering valid state. Propagate it (rolling back step 1).
+    let _file = crate::services::duress::lock_state_file();
     let mut st = crate::services::duress::DuressLocalState::load(root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
+    // A Decoy Session can start while an arm runs: activation sets its flag
+    // under the state-file lock alone. Re-checked here, under that lock, at
+    // commit time: the commit is refused rather than overwriting the
+    // session's flag or its Decoy Cube ID (the caller rolls the arm back).
+    if (st.active && st.decoy_session_active)
+        || crate::services::duress::admitted_decoy_cube_id(root).is_some()
+    {
+        return Err("Duress Mode can't be set up right now. Try again later.".to_string());
+    }
+    if !code_update.registration_matches(&st) {
+        return Err("Device registration changed during arming. Try again.".to_string());
+    }
     st.enrolled = true;
+    st.locally_armed = Some(true);
+    st.armed_cube_ids = armed_cube_ids;
+    st.decoy_cube_id = decoy_cube_id;
+    st.scrub_real_vaults_on_decoy = enrollment.scrub;
+    st.slot_enrollment = Some(enrollment.id);
+    st.decoy_session_active = false;
     // Enrollment is now fully recorded, so the orphan breadcrumb has done
     // its job. Cleared in the same write that sets `enrolled`, so the two
     // can never disagree.
@@ -1766,148 +1975,649 @@ fn persist_duress_local_state(
     // A pending "migration turned duress off" notice is false from here
     // on: the user has just turned it back on.
     st.migration_disarm_notice = false;
-    st.account_id = account_id;
-    if !duress_code.is_empty() {
-        let key = crate::services::duress::cipher::DeviceKey::load_or_create(root)
-            .map_err(|e| e.to_string())?;
-        st.duress_code = Some(key.encrypt(duress_code)?);
+    match code_update {
+        DuressStateCodeUpdate::Replace {
+            duress_code,
+            account_id,
+        } => {
+            st.account_id = account_id.clone();
+            st.device_code_registered = st.account_id.is_some() && !duress_code.is_empty();
+            if !duress_code.is_empty() {
+                let key = crate::services::duress::cipher::DeviceKey::load_or_create(root)
+                    .map_err(|e| e.to_string())?;
+                st.duress_code = Some(key.encrypt(duress_code)?);
+            }
+        }
+        DuressStateCodeUpdate::LocalArm { .. } => {}
     }
     st.save(root).map_err(|e| e.to_string())
 }
 
-pub(crate) async fn persist_duress_enrollment(
+/// Summary of this device's active local Duress Mode configuration for UI copy
+/// (distinguishing Duress v2 Decoy Mode from legacy wipe-only enrollments).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalDuressModeSummary {
+    pub decoy_cube_id: Option<String>,
+    pub decoy_cube_name: Option<String>,
+    pub scrub_real_vaults_on_decoy: bool,
+}
+
+/// Reads the local Duress Mode summary for this data directory when this device
+/// is locally armed. Resolves `decoy_cube_name` from local Cube settings when
+/// `decoy_cube_id` is configured.
+pub(crate) fn local_duress_mode_summary(root: &std::path::Path) -> Option<LocalDuressModeSummary> {
+    let st = crate::services::duress::DuressLocalState::load(root).ok()?;
+    if !st.is_locally_armed() {
+        return None;
+    }
+    let decoy_cube_name = st.decoy_cube_id.as_deref().and_then(|decoy_id| {
+        let dirs = duress_enroll_network_dirs(root).ok()?;
+        for dir in &dirs {
+            let Ok(settings) = crate::app::settings::Settings::from_file(dir) else {
+                continue;
+            };
+            if let Some(cube) = settings.cubes.iter().find(|c| c.id == decoy_id) {
+                return Some(cube.name.clone());
+            }
+        }
+        None
+    });
+    Some(LocalDuressModeSummary {
+        decoy_cube_id: st.decoy_cube_id,
+        decoy_cube_name,
+        scrub_real_vaults_on_decoy: st.scrub_real_vaults_on_decoy,
+    })
+}
+
+/// Local duress PIN arming state on this device, distinct from account-level
+/// Connect enrollment (`DuressState::enrolled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalDuressArmStatus {
+    /// Local duress PIN slots are confirmed armed on at least one existing
+    /// Cube on this device. `has_unarmed_cubes` is `true` when at least one
+    /// local Cube was created after enrollment (its slot is still a decoy).
+    Armed { has_unarmed_cubes: bool },
+    /// Confirmed not armed on this device (never enrolled locally, only
+    /// registered as a second desktop, or all armed Cubes have been removed).
+    #[default]
+    Unarmed,
+    /// Local duress state or Cube settings could not be read (or an
+    /// interrupted enrollment left `arming = true` without finishing); the UI
+    /// must surface uncertainty rather than claiming the duress PIN is
+    /// unarmed.
+    Unknown,
+}
+
+impl LocalDuressArmStatus {
+    pub fn is_armed(self) -> bool {
+        matches!(self, Self::Armed { .. })
+    }
+}
+
+/// Computes the local duress PIN arming status for this data directory.
+///
+/// - [`LocalDuressArmStatus::Armed`] is returned only when this device
+///   actually wrote local Cube duress PIN slots (never on a second desktop
+///   that merely registered a Connect device code) AND, when `armed_cube_ids`
+///   is tracked, at least one of those armed Cubes still exists locally.
+///   `has_unarmed_cubes` is `true` when at least one local Cube was created
+///   after enrollment (its slot is a decoy, not armed with the duress PIN).
+///   The configured Decoy Cube (if any) is skipped because it is intentionally
+///   not armed to trigger duress against itself.
+/// - [`LocalDuressArmStatus::Unknown`] is returned whenever local duress state
+///   or Cube settings cannot be read, or when an interrupted enrollment left
+///   `arming = true`, so callers never falsely tell the user that entering the
+///   duress PIN will not trigger a wipe.
+pub(crate) fn local_duress_arm_status(root: &std::path::Path) -> LocalDuressArmStatus {
+    let Ok(st) = crate::services::duress::DuressLocalState::load(root) else {
+        return LocalDuressArmStatus::Unknown;
+    };
+    // Any in-flight or interrupted arming/disarming transition leaves marker
+    // state indeterminate — never claim confirmed Armed or Unarmed.
+    if st.arming {
+        return LocalDuressArmStatus::Unknown;
+    }
+    if !st.is_locally_armed() {
+        return LocalDuressArmStatus::Unarmed;
+    }
+    if st
+        .slot_enrollment
+        .is_some_and(|id| !crate::services::duress::slot_enrollment_committed(root, id))
+    {
+        return LocalDuressArmStatus::Unknown;
+    }
+    if st.armed_cube_ids.is_empty() {
+        // Legacy state file written before `armed_cube_ids` existed: we cannot
+        // verify which local Cubes are actually armed without Cube IDs, so
+        // report `Unknown` rather than claiming full coverage on every Cube.
+        return LocalDuressArmStatus::Unknown;
+    }
+    let Ok(network_dirs) = duress_enroll_network_dirs(root) else {
+        return LocalDuressArmStatus::Unknown;
+    };
+    let mut armed_present = false;
+    let mut unarmed_present = false;
+    for network_dir in &network_dirs {
+        let Some((armed, unarmed)) = network_duress_arm_coverage(root, network_dir, &st) else {
+            return LocalDuressArmStatus::Unknown;
+        };
+        armed_present |= armed;
+        unarmed_present |= unarmed;
+    }
+    if !armed_present {
+        return LocalDuressArmStatus::Unarmed;
+    }
+    LocalDuressArmStatus::Armed {
+        has_unarmed_cubes: unarmed_present,
+    }
+}
+
+/// Reports whether the network has armed and unarmed PIN-protected Cubes.
+/// A discovery failure leaves coverage unknown.
+fn network_duress_arm_coverage(
+    root: &std::path::Path,
+    network_dir: &crate::dir::NetworkDirectory,
+    st: &crate::services::duress::DuressLocalState,
+) -> Option<(bool, bool)> {
+    let settings = crate::app::settings::Settings::from_file(network_dir).ok()?;
+    let mut armed_present = false;
+    let mut unarmed_present = false;
+    for cube in &settings.cubes {
+        if st.decoy_cube_id.as_deref() == Some(cube.id.as_str()) {
+            continue;
+        }
+        if !is_pin_armable_cube(root, cube) {
+            // An unreadable seed folder is a discovery failure, not an
+            // absent seed: the Cube may still hold a live duress slot.
+            if crate::services::unlock::seed_folder_discovery_failed(
+                &crate::services::unlock::CubeLocation::new(root, cube),
+            ) {
+                return None;
+            }
+            continue;
+        }
+        if st.armed_cube_ids.iter().any(|id| id == &cube.id) {
+            armed_present = true;
+        } else {
+            unarmed_present = true;
+        }
+    }
+    Some((armed_present, unarmed_present))
+}
+
+/// Persists a legacy (wipe-only) duress enrollment on this device. Delegates to
+/// [`persist_duress_enrollment_with_decoy_in_session`] with `decoy = None`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn persist_duress_enrollment_in_session(
     datadir: CoincubeDirectory,
     duress_pin: zeroize::Zeroizing<String>,
     duress_code: zeroize::Zeroizing<String>,
     account_id: Option<String>,
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    persist_duress_enrollment_with_decoy_in_session(
+        datadir,
+        duress_pin,
+        duress_code,
+        account_id,
+        None,
+        session,
+    )
+    .await
+}
+
+/// Persists a duress enrollment on this device (either Duress v2 Decoy Mode
+/// when `decoy` is `Some` or legacy wipe-only when `decoy` is `None`).
+/// `session` watches the Connect session it was completed under; returns
+/// `Ok(false)` when that session ended before the first write, in which case
+/// nothing was written.
+pub(crate) async fn persist_duress_enrollment_with_decoy_in_session(
+    datadir: CoincubeDirectory,
+    duress_pin: zeroize::Zeroizing<String>,
+    duress_code: zeroize::Zeroizing<String>,
+    account_id: Option<String>,
+    decoy: Option<message::DecoyEnrollmentConfig>,
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    arm_and_persist_duress_in_session(
+        datadir,
+        duress_pin,
+        decoy,
+        DuressStateCodeUpdate::Replace {
+            duress_code: &duress_code,
+            account_id,
+        },
+        session,
+    )
+    .await
+}
+
+/// Arms local Cubes on this device for an already-enrolled Connect account
+/// (re-arming newly created Real Cubes on an armed desktop OR arming a second
+/// desktop) without re-enrolling on the server.
+///
+/// Enforces two safety invariants before mutating any slot on disk:
+/// 1. This device holds the exact code Connect acknowledged for the current account.
+/// 2. When this device is already locally armed (`was_enrolled == true`) and
+///    at least one armed PIN-armable Real Cube exists on disk, the entered
+///    `duress_pin` MUST open an existing armed Real Cube's slot — preventing
+///    local re-arming from silently rotating the duress PIN.
+pub(crate) async fn arm_local_cubes_for_duress_in_session(
+    datadir: CoincubeDirectory,
+    duress_pin: zeroize::Zeroizing<String>,
+    decoy: Option<message::DecoyEnrollmentConfig>,
+    account_id: String,
+    registered_code: String,
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    arm_and_persist_duress_in_session(
+        datadir,
+        duress_pin,
+        decoy,
+        DuressStateCodeUpdate::LocalArm {
+            account_id,
+            registered_code,
+        },
+        session,
+    )
+    .await
+}
+
+fn check_local_duress_arming(
+    root: &std::path::Path,
+    inventory: &[DuressCubeDir],
+    duress_pin: &str,
+    code_update: &DuressStateCodeUpdate<'_>,
 ) -> Result<(), String> {
-    // A duress wipe takes every Cube on EVERY network under the datadir, so the
-    // duress PIN must trip from any of them — set it (and verify against it) on
-    // all per-network settings, not just the active one.
+    let DuressStateCodeUpdate::LocalArm { .. } = code_update else {
+        return Ok(());
+    };
+    let existing_st = {
+        let _file = crate::services::duress::lock_state_file();
+        crate::services::duress::DuressLocalState::load(root)
+            .map_err(|e| format!("Couldn't read existing duress state: {e}"))?
+    };
+    if !code_update.registration_matches(&existing_st) {
+        return Err(
+            "This device isn't registered with COINCUBE Connect for Duress Mode yet. \
+             Sign in to Connect and try again so your account can lock down remotely \
+             when duress is triggered."
+                .to_string(),
+        );
+    }
+    if existing_st.is_locally_armed() && !existing_st.armed_cube_ids.is_empty() {
+        verify_existing_duress_pin(root, inventory, &existing_st.armed_cube_ids, duress_pin)?;
+    }
+    Ok(())
+}
+
+fn verify_existing_duress_pin(
+    root: &std::path::Path,
+    inventory: &[DuressCubeDir],
+    armed_cube_ids: &[String],
+    duress_pin: &str,
+) -> Result<(), String> {
+    let mut checked_any = false;
+    for cube in inventory.iter().flat_map(|entry| &entry.settings.cubes) {
+        if !armed_cube_ids.contains(&cube.id) || !is_pin_armable_cube(root, cube) {
+            continue;
+        }
+        let Some(slot) = cube.duress_slot_file.as_deref() else {
+            continue;
+        };
+        if !crate::services::unlock::marker::exists(root, cube.network, Some(slot)) {
+            continue;
+        }
+        checked_any = true;
+        let secret = crate::services::unlock::device_secret::load_optional(&cube.id).map_err(|e| {
+            format!(
+                "Couldn't reach your system keychain to verify your existing duress PIN on Cube '{}': {e}",
+                cube.name
+            )
+        })?;
+        if crate::services::unlock::marker::open(
+            root,
+            cube.network,
+            &cube.id,
+            Some(slot),
+            duress_pin,
+            secret.as_ref(),
+        )
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
+    if checked_any {
+        return Err(
+            "That PIN doesn't match the duress PIN already armed on this device. \
+             Enter your existing duress PIN to arm new Cubes, or disable and \
+             re-enable Duress Mode to set a new PIN."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn begin_duress_arming(
+    root: &std::path::Path,
+    session_ended: impl FnOnce() -> bool,
+) -> Result<Option<bool>, String> {
+    let _file = crate::services::duress::lock_state_file();
+    // The preflight above took its time. Nothing is written yet, so a
+    // session that ended during it still costs nothing to drop.
+    if session_ended() {
+        return Ok(None);
+    }
+    let mut st = crate::services::duress::DuressLocalState::load(root)
+        .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
+    let previously_arming = st.arming;
+    st.arming = true;
+    st.save(root).map_err(|e| e.to_string())?;
+    Ok(Some(previously_arming))
+}
+
+fn set_duress_arming_best_effort(root: &std::path::Path, arming: bool) {
+    let _file = crate::services::duress::lock_state_file();
+    if let Ok(mut st) = crate::services::duress::DuressLocalState::load(root) {
+        st.arming = arming;
+        let _ = st.save(root);
+    }
+}
+
+fn rollback_duress_arming_error(
+    root: &std::path::Path,
+    message: String,
+    previously_arming: bool,
+    armed_cubes: &[ArmedMarker],
+    decoy_marker: Option<&ArmedMarker>,
+) -> String {
+    let mut failed = Vec::new();
+    for marker in armed_cubes.iter().chain(decoy_marker) {
+        if let Err(error) = marker.restore(crate::services::duress::sync_parent_dir) {
+            log::error!(
+                "duress: couldn't restore slot on Cube {}: {error}",
+                marker.cube_name
+            );
+            failed.push(marker.cube_name.clone());
+        }
+    }
+    set_duress_arming_best_effort(root, previously_arming || !failed.is_empty());
+    describe_rollback(message, &failed)
+}
+
+fn arm_duress_cubes(
+    root: &std::path::Path,
+    prior_settings: &[settings::Settings],
+    duress_pin: &str,
+    decoy_slot_arg: Option<(&str, &str, Option<uuid::Uuid>)>,
+    previously_arming: bool,
+) -> Result<ArmedCubes, String> {
+    let mut armed_cubes = Vec::new();
+    let mut decoy_cube_to_disarm = None;
+    let decoy_cube_id = decoy_slot_arg.map(|(id, _, _)| id);
+    for cube in prior_settings.iter().flat_map(|settings| &settings.cubes) {
+        if decoy_cube_id == Some(cube.id.as_str()) {
+            // Never arm the Decoy Cube to trigger duress against itself.
+            decoy_cube_to_disarm = Some(cube);
+            continue;
+        }
+        if !is_pin_armable_cube(root, cube) {
+            // A passkey-only or no-local-seed Cube must never get a duress
+            // slot, which would leak a lone blob or falsely claim Armed.
+            continue;
+        }
+        match arm_duress_slot(root, cube, duress_pin, decoy_slot_arg) {
+            Ok(marker) => armed_cubes.push(marker),
+            Err(message) => {
+                return Err(rollback_duress_arming_error(
+                    root,
+                    message,
+                    previously_arming,
+                    &armed_cubes,
+                    None,
+                ));
+            }
+        }
+    }
+
+    // Settings files were present but held no Real Cubes — no marker was
+    // written anywhere. Clear the breadcrumb instead of claiming armed.
+    if armed_cubes.is_empty() {
+        set_duress_arming_best_effort(root, previously_arming);
+        return Err(DURESS_NO_CUBES_MSG.to_string());
+    }
+
+    let decoy_marker = if let Some(cube) = decoy_cube_to_disarm {
+        disarm_decoy_cube_slot(root, cube).map_err(|error| {
+            rollback_duress_arming_error(root, error, previously_arming, &armed_cubes, None)
+        })?
+    } else {
+        None
+    };
+    Ok(ArmedCubes {
+        armed_cubes,
+        decoy_marker,
+    })
+}
+
+struct ArmedCubes {
+    armed_cubes: Vec<ArmedMarker>,
+    decoy_marker: Option<ArmedMarker>,
+}
+
+/// Check whether a state write that reported failure actually published the
+/// requested enrollment. Rolling back published state would leave the UI
+/// claiming armed Cubes while every slot holds an inert decoy.
+fn confirm_published_duress_state(
+    root: &std::path::Path,
+    code_update: &DuressStateCodeUpdate<'_>,
+    armed_cube_ids: &[String],
+    expected_decoy_cube_id: Option<&str>,
+    enrollment: SlotEnrollment,
+    error: &str,
+) -> Result<bool, String> {
+    let already_published = {
+        let _file = crate::services::duress::lock_state_file();
+        matches!(
+            crate::services::duress::DuressLocalState::load(root),
+            Ok(st)
+                if st.enrolled
+                    && code_update.registration_matches(&st)
+                    && !st.arming
+                    && st.locally_armed == Some(true)
+                    && st.armed_cube_ids == armed_cube_ids
+                    && st.decoy_cube_id.as_deref() == expected_decoy_cube_id
+                    && st.scrub_real_vaults_on_decoy == enrollment.scrub
+                    && st.slot_enrollment == Some(enrollment.id)
+        )
+    };
+    if !already_published {
+        return Ok(false);
+    }
+    if crate::services::duress::sync_path_and_parent(
+        &crate::services::duress::DuressLocalState::path(root),
+    )
+    .is_ok()
+    {
+        return Ok(true);
+    }
+    // State was published on disk but syncing failed: leave markers intact
+    // and mark arming so status reports Unknown.
+    set_duress_arming_best_effort(root, true);
+    Err(format!(
+        "Duress PIN was written, but confirming state durability on disk failed ({error})."
+    ))
+}
+
+async fn arm_and_persist_duress_in_session(
+    datadir: CoincubeDirectory,
+    duress_pin: zeroize::Zeroizing<String>,
+    decoy: Option<message::DecoyEnrollmentConfig>,
+    code_update: DuressStateCodeUpdate<'_>,
+    session: Option<crate::app::state::connect::account::SessionWatch>,
+) -> Result<bool, String> {
+    let _operation = crate::services::duress::lock_operation().await;
+    let session_ended = || {
+        session
+            .as_ref()
+            .is_some_and(|session| !session.is_current())
+    };
+    if session_ended() {
+        return Ok(false);
+    }
+
+    // Preflight every network and Cube before writing anything. The duress
+    // PIN must work on any PIN-armable Real Cube, wherever it is stored.
     let root = datadir.path().to_path_buf();
-    // Whole-operation preflight: every directory's identity and every Cube's
-    // chain are validated before a single byte is written (see
-    // `duress_cube_inventory`). No per-network settings.json found — there are
-    // no Cubes to arm (or the data directory couldn't be read). Fail loud
-    // instead of marking duress "enabled" with no duress PIN written anywhere.
     let inventory = duress_cube_inventory(&root)?;
     ensure_import_duress_compatibility(&inventory)?;
     if inventory.is_empty() {
         return Err(DURESS_NO_CUBES_MSG.to_string());
     }
+    // Local re-arming requires a registered device code and may not silently
+    // rotate an existing duress PIN on this device.
+    check_local_duress_arming(&root, &inventory, &duress_pin, &code_update)?;
 
-    // 0. Guard against a duress PIN that collides with a real unlock PIN, and
-    //    against having no Cubes to arm, BEFORE writing anything. This mirrors
-    //    the wizard's pre-flight check (which runs before any server enroll);
-    //    re-running it here is the authoritative guard against an on-disk Cube
-    //    set that changed since the pre-flight.
+    // Unlock the Decoy Cube before setting the arming breadcrumb or touching
+    // any slots. Hold its mnemonic in zeroizing storage through arming.
+    let resolved_decoy: Option<(String, zeroize::Zeroizing<String>, bool)> = match decoy {
+        Some(cfg) => {
+            let mnemonic = resolve_decoy_mnemonic_blocking(
+                &root,
+                &cfg.decoy_cube_id,
+                &cfg.decoy_pin,
+                &duress_pin,
+            )?;
+            Some((cfg.decoy_cube_id, mnemonic, cfg.scrub_real_vaults_on_decoy))
+        }
+        None => None,
+    };
     duress_pin_collision_check_blocking(&root, &duress_pin)?;
 
-    // The pre-write state of every network, so a later step can roll back —
-    // read once by the preflight, which also validated the set.
+    // The pre-write state of every network, captured by the inventory.
     let network_dirs: Vec<crate::dir::NetworkDirectory> =
         inventory.iter().map(|e| e.dir.clone()).collect();
-    let prior_settings: Vec<crate::app::settings::Settings> =
+    let prior_settings: Vec<settings::Settings> =
         inventory.into_iter().map(|e| e.settings).collect();
 
-    // 1. A duress marker → every Cube on every network.
-    //
-    //    The marker replaces the old per-Cube `duress_pin_hash`. That hash was
-    //    Argon2id at m=19 MiB (27 ms a guess) sitting next to a seed file at
-    //    m=256 MiB (831 ms a guess), so an attacker with the datadir cracked
-    //    the duress PIN in seconds and learned that duress was armed at all.
-    //    The marker is sealed by the same codec at the same parameters, so
-    //    there is no cheap oracle and no tell (invariant I2). See
-    //    `services::unlock::marker`.
-    //
-    //    Sequential writes have no cross-file transaction, so a later failure
-    //    rolls back the markers already written — the device must never end up
-    //    with some Cubes armed and others not.
-    //
-    //    Before the first write, drop an `arming` breadcrumb in
-    //    `DuressLocalState`. A crash between here and the state write in step 2
-    //    leaves live markers with no enrollment to explain them, and since
-    //    unit 6b no scan of the datadir can detect that — every Cube carries a
-    //    second slot, and a marker is indistinguishable from a decoy on
-    //    purpose. The breadcrumb is what `reconcile_duress_*` reads instead.
-    //
-    //    The pre-existing `enrolled` flag comes back from that same read: it is
-    //    what turns "this Cube's slot was overwritten" into "a live duress PIN
-    //    was overwritten", which a rollback message has to admit to.
-    let was_enrolled = match (|| -> Result<bool, String> {
-        let mut st = crate::services::duress::DuressLocalState::load(&root)
-            .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
-        let was_enrolled = st.enrolled;
-        st.arming = true;
-        st.save(&root).map_err(|e| e.to_string())?;
-        Ok(was_enrolled)
-    })() {
-        Ok(v) => v,
-        Err(e) => return Err(format!("{e} No changes were kept.")),
+    #[cfg(test)]
+    persist_seam::pause(&root, persist_seam::At::Preflighted).await;
+
+    let Some(previously_arming) = begin_duress_arming(&root, session_ended)
+        .map_err(|e| format!("{e} No changes were kept."))?
+    else {
+        return Ok(false);
     };
 
-    let mut armed_cubes: Vec<ArmedMarker> = Vec::new();
-    let mut arm_failure: Option<String> = None;
+    let expected_decoy_cube_id = resolved_decoy.as_ref().map(|(id, _, _)| id.clone());
+    let enrollment = SlotEnrollment {
+        id: uuid::Uuid::new_v4(),
+        scrub: resolved_decoy.as_ref().is_some_and(|(_, _, scrub)| *scrub),
+    };
+    let decoy_slot_arg = resolved_decoy.as_ref().map(|(id, mnemonic, _)| {
+        (
+            id.as_str(),
+            mnemonic.as_str(),
+            enrollment.scrub.then_some(enrollment.id),
+        )
+    });
+    let ArmedCubes {
+        armed_cubes,
+        decoy_marker,
+    } = arm_duress_cubes(
+        &root,
+        &prior_settings,
+        &duress_pin,
+        decoy_slot_arg,
+        previously_arming,
+    )?;
 
-    'arming: for settings in &prior_settings {
-        for cube in &settings.cubes {
-            match arm_duress_marker(&root, cube, &duress_pin) {
-                Ok(marker) => armed_cubes.push(marker),
-                Err(err) => {
-                    arm_failure = Some(err);
-                    break 'arming;
-                }
-            }
+    #[cfg(test)]
+    persist_seam::pause(&root, persist_seam::At::Armed).await;
+
+    // The slot bytes were fsynced before each rename. Their directory
+    // entries must also be durable before publishing the enrollment.
+    for marker in armed_cubes.iter().chain(decoy_marker.as_ref()) {
+        let path = crate::services::unlock::marker::path(&root, marker.network, &marker.file_name);
+        if let Err(error) = crate::services::duress::sync_parent_dir(&path) {
+            return Err(rollback_duress_arming_error(
+                &root,
+                error.to_string(),
+                previously_arming,
+                &armed_cubes,
+                decoy_marker.as_ref(),
+            ));
         }
     }
-
-    if let Some(msg) = arm_failure {
-        let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
-        let still_armed = rollback_duress_markers(&armed_cubes);
-        return Err(describe_rollback(msg, still_armed, lost));
-    }
-
-    // Settings files were present but held no Cubes — no marker was written
-    // anywhere. Abort rather than mark duress enabled with nothing that can
-    // trip a wipe.
-    if armed_cubes.is_empty() {
-        return Err(
-            "Couldn't find any Cubes on this device to protect with duress mode.".to_string(),
-        );
-    }
-
-    // 1b. Record each marker's file name.
-    //
-    //     The name is random, so this is the **only** way to find the file
-    //     again — a marker whose name was never written down is an
-    //     unreferenced blob that no PIN can reach, and the Cube would report
-    //     duress as unarmed while the file sat there. Persist before declaring
-    //     success, and roll the markers back if it fails, exactly as step 2
-    //     does.
-    if let Err(error) =
-        persist_duress_marker_names(&network_dirs, &prior_settings, &armed_cubes).await
+    if let Err(error) = persist_duress_marker_names(
+        &network_dirs,
+        &prior_settings,
+        &armed_cubes,
+        decoy_marker.as_ref(),
+    )
+    .await
     {
-        let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
-        let still_armed = rollback_duress_markers(&armed_cubes);
-        return Err(describe_rollback(error, still_armed, lost));
+        return Err(rollback_duress_arming_error(
+            &root,
+            error,
+            previously_arming,
+            &armed_cubes,
+            decoy_marker.as_ref(),
+        ));
     }
 
-    // 2. Encrypted device code + account id → DuressLocalState. The encrypted
-    //    code is skipped when empty (the server-enroll path re-enters with an
-    //    empty code once it's already stored). The account id is set
-    //    unconditionally — including to `None` for a sovereign enrollment — so
-    //    re-enrolling sovereign clears any previously stored Connect account id
-    //    and local activation can't trigger-with-code against a stale account.
-    //    `load` is resilient (missing → default); only `save` and the
-    //    encryption are fail-loud. If this fails AFTER step 1 armed the PIN
-    //    hashes, roll those back too — otherwise Cubes stay armed (and would
-    //    wipe on the duress PIN) while the matching enrollment state is missing.
-    if let Err(e) = persist_duress_local_state(&root, &duress_code, account_id) {
-        let lost = prior_pin_deactivated(was_enrolled, &armed_cubes);
-        let still_armed = rollback_duress_markers(&armed_cubes);
-        return Err(describe_rollback(e, still_armed, lost));
+    let armed_cube_ids: Vec<String> = armed_cubes.iter().map(|m| m.cube_id.clone()).collect();
+    if let Err(error) = persist_duress_local_state(
+        &root,
+        &code_update,
+        armed_cube_ids.clone(),
+        expected_decoy_cube_id.clone(),
+        enrollment,
+    ) {
+        let published = confirm_published_duress_state(
+            &root,
+            &code_update,
+            &armed_cube_ids,
+            expected_decoy_cube_id.as_deref(),
+            enrollment,
+            &error,
+        )?;
+        if !published {
+            return Err(rollback_duress_arming_error(
+                &root,
+                error,
+                previously_arming,
+                &armed_cubes,
+                decoy_marker.as_ref(),
+            ));
+        }
     }
-    Ok(())
+    // Until this independent commit, even a correctly decrypted slot has
+    // only hide-only authority. Re-read under the state lock: a Decoy
+    // Session can start while finishing the enrollment.
+    {
+        let _file = crate::services::duress::lock_state_file();
+        let commit = crate::services::duress::DuressLocalState::load(&root).and_then(|state| {
+            if state.slot_enrollment != Some(enrollment.id)
+                || state.arming
+                || state.decoy_session_active
+                || crate::services::duress::admitted_decoy_cube_id(&root).is_some()
+            {
+                return Err(std::io::Error::other("enrollment changed before commit"));
+            }
+            crate::services::duress::commit_slot_enrollment(&root, enrollment.id)
+        });
+        if let Err(error) = commit {
+            // A crash in this window has the same outcome: the state and
+            // commit record disagree, and local_duress_arm_status is Unknown.
+            return Err(format!("Couldn't finish confirming duress enrollment: {error}. Retry setup with the same PIN."));
+        }
+    }
+    // A server answer read before this successfully recorded enrollment is
+    // older than it. Failures above do not advance the enrollment revision.
+    crate::services::duress::enrollment_changed(&root);
+    Ok(true)
 }
 
 /// User-facing message when the step-up PIN doesn't match any Cube's real unlock
@@ -2057,7 +2767,9 @@ pub(crate) fn verify_regular_cube_pin_blocking(
                 Ok(PinAttempt::Classified(PinOutcome::Unlock(_))) => return Ok(()),
                 // The duress PIN must not satisfy a step-up, and must not
                 // reveal that it was recognised either.
-                Ok(PinAttempt::Classified(PinOutcome::Duress | PinOutcome::Wrong)) => {}
+                Ok(PinAttempt::Classified(
+                    PinOutcome::Duress | PinOutcome::DecoyUnlock { .. } | PinOutcome::Wrong,
+                )) => {}
                 Ok(PinAttempt::Locked(remaining)) => {
                     shortest_lockout =
                         Some(shortest_lockout.map_or(remaining, |current| current.min(remaining)));
@@ -2084,7 +2796,7 @@ pub(crate) fn verify_regular_cube_pin_blocking(
     Err(DURESS_STEP_UP_BAD_PIN_MSG.to_string())
 }
 
-/// Local disarm — the inverse of [`persist_duress_enrollment`]. Turns duress
+/// Local disarm — the inverse of [`persist_duress_enrollment_in_session`]. Turns duress
 /// off ON THIS DEVICE without wiping anything: clears the per-Cube duress PIN
 /// hash on every Cube across every network, resets `DuressLocalState` to the
 /// un-enrolled baseline (zeroizing the encrypted device code), and empties the
@@ -2102,15 +2814,32 @@ pub(crate) fn verify_regular_cube_pin_blocking(
 /// midway leaves a consistent "still enrolled" view that a retry completes —
 /// every step is idempotent.
 pub(crate) async fn clear_duress_enrollment(datadir: CoincubeDirectory) -> Result<(), String> {
-    let root = datadir.path().to_path_buf();
+    let _operation = crate::services::duress::lock_operation().await;
+    clear_duress_enrollment_locked(&datadir)
+}
 
+/// Overwrites the duress PIN slot on every local Cube with a decoy while the
+/// caller holds the duress operation lock. Runs the whole-operation
+/// [`duress_cube_inventory`] preflight first so a dormant-chain Cube or
+/// unreadable settings file refuses cleanly before any Cube is modified.
+///
+/// Leaves `DuressLocalState` untouched so callers can either disarm the whole
+/// device ([`clear_duress_enrollment_locked`]) or transition a previously
+/// armed device onto another enrolled Connect account without leaving the
+/// replaced account's armed markers live on disk.
+pub(crate) fn clear_local_cube_duress_markers_locked(root: &std::path::Path) -> Result<(), String> {
     // 0. Whole-operation preflight (`duress_cube_inventory`): every directory
     //    must be a chain this build knows, every record must name the chain of
     //    the folder it sits in, and every chain must be one this build can
     //    run. Refused *before* step 1 so a device with a dormant-chain Cube is
     //    left exactly as it was — no decoy written into that Cube's folder, no
     //    local state reset — rather than half-disarmed.
-    let inventory = duress_cube_inventory(&root)?;
+    let inventory = duress_cube_inventory(root)?;
+    {
+        let _file = crate::services::duress::lock_state_file();
+        crate::services::duress::revoke_slot_enrollment(root)
+            .map_err(|e| format!("Couldn’t revoke this device’s duress enrollment: {e}"))?;
+    }
 
     // 1. Clear the duress PIN hash on every Cube on every network — ALWAYS,
     //    whatever DuressLocalState records. Setting it to None is idempotent;
@@ -2140,7 +2869,7 @@ pub(crate) async fn clear_duress_enrollment(datadir: CoincubeDirectory) -> Resul
             // equal to the record's own — so the decoy lands in the folder the
             // Cube was actually found in.
             crate::services::unlock::marker::write_decoy(
-                &root,
+                root,
                 entry.chain,
                 &cube.id,
                 slot,
@@ -2163,15 +2892,32 @@ pub(crate) async fn clear_duress_enrollment(datadir: CoincubeDirectory) -> Resul
         let _ = network_dir;
     }
 
+    Ok(())
+}
+
+/// [`clear_duress_enrollment`] for a caller already holding the duress
+/// operation lock.
+fn clear_duress_enrollment_locked(datadir: &CoincubeDirectory) -> Result<(), String> {
+    let root = datadir.path().to_path_buf();
+
+    clear_local_cube_duress_markers_locked(&root)?;
+
     // 2. Reset DuressLocalState to the un-enrolled baseline (zeroizes the
     //    encrypted device code). `load` maps a missing file to default, so a
     //    never-enrolled device just rewrites a default; a real parse/IO error is
     //    surfaced rather than papered over. Only now is the device truly disarmed.
-    let mut st = crate::services::duress::DuressLocalState::load(&root)
-        .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
-    st.disarm();
-    st.save(&root)
-        .map_err(|e| format!("Couldn't update local duress state: {e}"))?;
+    {
+        let _file = crate::services::duress::lock_state_file();
+        let mut st = crate::services::duress::DuressLocalState::load(&root)
+            .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
+        st.disarm();
+        st.save(&root)
+            .map_err(|e| format!("Couldn't update local duress state: {e}"))?;
+    }
+    // The enrollment is gone as of that save. A disarm that failed before it
+    // returns above with the revision unmoved, so a reconcile still holding
+    // the revision it read retries the Cubes this one did not reach.
+    crate::services::duress::enrollment_changed(&root);
 
     // 3. Empty the durable activation queue — no pending activation should
     //    survive an un-enroll. Best-effort: a stale entry would only retry an
@@ -2226,16 +2972,35 @@ fn any_cube_duress_armed(root: &std::path::Path) -> Result<bool, String> {
 /// The only sovereign state this can touch is an *orphaned* (crashed, unfinished)
 /// one, which never reached the "enabled" confirmation; clearing its stale wipe
 /// trigger is the safe, recoverable (re-enrollable) outcome.
+///
+/// `seen` is the [`EnrollmentRevision`](crate::services::duress::EnrollmentRevision)
+/// taken before the server was read. If this device's enrollment changed
+/// since — a sibling tab enrolling this same account while the read and then
+/// this reconcile waited, say — the server's "not enrolled" predates it, and
+/// the matching enrollment is left alone. The orphan branch rests on local
+/// state alone and still runs.
 pub(crate) async fn reconcile_duress_disarm(
     datadir: CoincubeDirectory,
     account_id: String,
+    seen: crate::services::duress::EnrollmentRevision,
 ) -> Result<bool, String> {
+    let _operation = crate::services::duress::lock_operation().await;
     let root = datadir.path().to_path_buf();
     let st = crate::services::duress::DuressLocalState::load(&root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
 
-    let connect_enrollment_matches =
+    let mut connect_enrollment_matches =
         st.enrolled && st.account_id.as_deref() == Some(account_id.as_str());
+    if connect_enrollment_matches && crate::services::duress::enrollment_revision(&root) != seen {
+        // No account id: identifiers stay out of the log, which support
+        // bundles carry.
+        log::info!(
+            "duress: keeping this device's enrollment: it changed after the server \
+             reported the account not enrolled"
+        );
+        connect_enrollment_matches = false;
+    }
+
     // Only pay for the settings scan when the cheap flag check didn't already
     // decide it, and only when the local state claims "not enrolled" (a properly
     // enrolled device is handled by the flag check above).
@@ -2245,7 +3010,7 @@ pub(crate) async fn reconcile_duress_disarm(
     if !(connect_enrollment_matches || orphaned_armed) {
         return Ok(false);
     }
-    clear_duress_enrollment(datadir).await?;
+    clear_duress_enrollment_locked(&datadir)?;
     Ok(true)
 }
 
@@ -2261,7 +3026,14 @@ pub(crate) async fn reconcile_duress_disarm(
 /// A healthy device (local state present → `enrolled == true`) or one with no
 /// armed Cubes is a no-op, so a normally-enrolled device is NEVER disarmed here.
 /// Returns whether a disarm ran.
+///
+/// Unlike [`reconcile_duress_disarm`] this needs no revision: the server's
+/// answer only chose this reconcile, and the decision rests on the local
+/// state read under the operation lock. Only a crash or a failed enrollment
+/// leaves `arming && !enrolled` there, and disarming that is right whatever
+/// ran since the server was read.
 pub(crate) async fn reconcile_duress_orphan(datadir: CoincubeDirectory) -> Result<bool, String> {
+    let _operation = crate::services::duress::lock_operation().await;
     let root = datadir.path().to_path_buf();
     let st = crate::services::duress::DuressLocalState::load(&root)
         .map_err(|e| format!("Couldn't read existing duress state: {e}"))?;
@@ -2273,7 +3045,7 @@ pub(crate) async fn reconcile_duress_orphan(datadir: CoincubeDirectory) -> Resul
     if !any_cube_duress_armed(&root)? {
         return Ok(false);
     }
-    clear_duress_enrollment(datadir).await?;
+    clear_duress_enrollment_locked(&datadir)?;
     Ok(true)
 }
 
@@ -3289,6 +4061,32 @@ fn copy_exists(
 }
 
 impl App {
+    #[cfg(all(feature = "integration-tests", target_os = "macos"))]
+    pub(crate) fn qa_self_transfer_export(
+        &self,
+    ) -> Option<(&'static str, crate::qa_recovery_controls::SpendExport)> {
+        use crate::chain::ChainId;
+        let chain = match self.cube_settings.network {
+            ChainId::Testnet4 => "testnet4",
+            ChainId::BitcoinBlake2bTestnet4 => "bitcoin_blake2b_testnet4",
+            _ => return None,
+        };
+        if !matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::PSBTs(_))
+        ) || self.panels.imported_holds_route()
+        {
+            return None;
+        }
+        let spend = self.panels.psbts.as_ref()?.qa_self_transfer_export()?;
+        let export = crate::qa_recovery_controls::SpendExport::new(
+            &self.cube_settings.id,
+            spend.tx.psbt.unsigned_tx.compute_txid().to_string(),
+            view::vault::psbt::action_id(spend.action_scope(), "overview.export"),
+        )?;
+        Some((chain, export))
+    }
+
     #[cfg(test)]
     pub(crate) fn current_menu_for_test(&self) -> &Menu {
         &self.panels.current
@@ -3307,12 +4105,48 @@ impl App {
     /// Identifies a harmless shell dismissal for the GUI's sole Escape
     /// dispatcher. This does not handle the key or mutate the App.
     pub fn shell_escape_intent(&self) -> Option<view::Message> {
-        view::nav::shell::escape_intent(view::nav::shell::ShellState {
+        if let Some(intent) = view::nav::shell::escape_intent(view::nav::shell::ShellState {
             switcher_open: self.cache.cube_switcher_open,
             connect_open: self.cache.connect_panel_open,
             lock_confirmation: self.cache.cube_lock_confirmation,
-            backup_attention: false,
-        })
+            backup_attention: None,
+        }) {
+            return Some(intent);
+        }
+        self.current_page_settings_escape_intent()
+    }
+
+    /// Cancels an open inline confirmation when one of the legacy full-page
+    /// settings routes is mounted directly in `App::view` (with the Settings
+    /// sheet closed).
+    fn current_page_settings_escape_intent(&self) -> Option<view::Message> {
+        let imported_handles = self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(&self.panels.current));
+        match &self.panels.current {
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(menu::SettingsOption::Node)))
+                if !imported_handles =>
+            {
+                self.panels
+                    .vault_settings
+                    .as_ref()
+                    .and_then(|v| v.node_escape_confirm_intent())
+            }
+            Menu::Spark(menu::SparkSubMenu::Settings(
+                Some(menu::SparkSettingsOption::General) | None,
+            )) => self.panels.spark_settings.is_confirming_off().then_some(
+                view::Message::SparkSettings(view::SparkSettingsMessage::AutoConvertOffCancelled),
+            ),
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::AiAccess)) => {
+                (self.cache.ai_access_enabled() && self.local_mcp.pending_revoke().is_some())
+                    .then_some(view::Message::LocalMcp(
+                        local_mcp::Message::CancelRevokePair,
+                    ))
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3841,6 +4675,7 @@ impl App {
         let mut app = Self {
             transfer_destination: None,
             panels: Box::new(panels),
+            settings_sheet_menu: None,
             cache: cache_with_vault,
             daemon: Some(daemon),
             wallet: Some(wallet),
@@ -3887,6 +4722,7 @@ impl App {
             vault_arrivals_armed: false,
             vault_coins_seen: HashSet::new(),
             show_recovery_alerts_prompt: false,
+            vault_kit: None,
             spark_stable_balance_reconciled: false,
             spark_nickname_in_flight: None,
             spark_nickname_queued: None,
@@ -3896,6 +4732,8 @@ impl App {
             connect_stream_config: None,
             connect_renewal: Renewal::default(),
             served_session: ServedSession::default(),
+            served_session_save_cancel: None,
+            deferred_device_revocation: None,
             pending_connect_token_scrub: None,
             connect_stream_restart: 0,
             in_app_otp_cache_snapshot: None,
@@ -4065,6 +4903,14 @@ impl App {
                 .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                 .clone(),
             recovery_kit_password_backed_up: cube_settings.recovery_kit_password_backed_up,
+            recovery_kit_file: cube_settings.recovery_kit_file.clone(),
+            recovery_kit_connect_holds: cube_settings.recovery_kit_connect_holds,
+            passkey_cube: cube_settings.is_passkey_cube(),
+            connect_registered: cube_settings.is_connect_registered(),
+            created_with_recovery_kit: cube_settings
+                .creation_recovery_kit
+                .as_ref()
+                .is_some_and(|kit| kit.has_seed),
             ..Default::default()
         };
 
@@ -4143,6 +4989,7 @@ impl App {
             Self {
                 transfer_destination: None,
                 panels: Box::new(panels),
+                settings_sheet_menu: None,
                 cache,
                 daemon: None,
                 wallet: None,
@@ -4189,6 +5036,7 @@ impl App {
                 vault_arrivals_armed: false,
                 vault_coins_seen: HashSet::new(),
                 show_recovery_alerts_prompt: false,
+                vault_kit: None,
                 spark_stable_balance_reconciled: false,
                 spark_nickname_in_flight: None,
                 spark_nickname_queued: None,
@@ -4198,6 +5046,8 @@ impl App {
                 connect_stream_config: None,
                 connect_renewal: Renewal::default(),
                 served_session: ServedSession::default(),
+                served_session_save_cancel: None,
+                deferred_device_revocation: None,
                 pending_connect_token_scrub: None,
                 connect_stream_restart: 0,
                 in_app_otp_cache_snapshot: None,
@@ -4748,9 +5598,7 @@ impl App {
         ) else {
             return Task::none();
         };
-        let roles = crate::services::coincube::vault_reconcile::key_roles(descriptor, |fg| {
-            wallet.provider_keys.contains_key(fg)
-        });
+        let roles = crate::services::coincube::vault_reconcile::key_roles(descriptor);
         let network = wallet.chain.api_str().to_owned();
         self.panels.connect.cube.key_roles_seal_started = true;
         Task::perform(
@@ -5378,7 +6226,7 @@ impl App {
     ) -> Task<Message> {
         use crate::gui::tab::AuthChange;
         match change {
-            AuthChange::LogOut => self.invalidate_claim_session(),
+            AuthChange::LogOut | AuthChange::SessionEnded => self.invalidate_claim_session(),
             AuthChange::SignIn { .. } if originated => {}
             AuthChange::SignIn { .. } if self.claim_session_invalidated => {}
             AuthChange::SignIn { user_id, .. } => {
@@ -5821,6 +6669,14 @@ impl App {
             {
                 // Leaving a panel for the imported wallet's route interrupts
                 // it like any other route change (Transfer locks another Cube).
+                if matches!(
+                    self.panels.current,
+                    Menu::Cube(menu::CubeSubMenu::Settings(
+                        menu::CubeSettingsOption::AiAccess
+                    ))
+                ) {
+                    self.local_mcp.cancel_pending_revoke();
+                }
                 if let Some(panel) = self.panels.current_mut() {
                     panel.interrupt();
                 }
@@ -5857,6 +6713,15 @@ impl App {
         if self.cache.chain().is_blake2b() && matches!(menu, Menu::Spark(_) | Menu::Marketplace(_))
         {
             return Task::none();
+        }
+        if matches!(
+            self.panels.current,
+            Menu::Cube(menu::CubeSubMenu::Settings(
+                menu::CubeSettingsOption::AiAccess
+            ))
+        ) && self.panels.current != menu
+        {
+            self.local_mcp.cancel_pending_revoke();
         }
         if let Some(panel) = self.panels.current_mut() {
             panel.interrupt();
@@ -5996,6 +6861,31 @@ impl App {
             .unwrap_or(&self.panels.global_home)
             .subscription();
         subscriptions.push(current_subscription);
+        if let Some(sheet_menu) = &self.settings_sheet_menu {
+            let handled_by_imported = self
+                .panels
+                .imported_bitcoin
+                .as_ref()
+                .is_some_and(|panel| panel.handles_route(sheet_menu));
+            let same_panel_as_current = matches!(
+                (&self.panels.current, sheet_menu),
+                (
+                    Menu::Cube(menu::CubeSubMenu::Settings(_)),
+                    Menu::Cube(menu::CubeSubMenu::Settings(_)),
+                ) | (
+                    Menu::Spark(menu::SparkSubMenu::Settings(_)),
+                    Menu::Spark(menu::SparkSubMenu::Settings(_)),
+                ) | (
+                    Menu::Vault(menu::VaultSubMenu::Settings(_)),
+                    Menu::Vault(menu::VaultSubMenu::Settings(_)),
+                )
+            );
+            if !handled_by_imported && !same_panel_as_current {
+                if let Some(panel) = self.panels.settings_panel_for_menu(sheet_menu) {
+                    subscriptions.push(panel.subscription());
+                }
+            }
+        }
         subscriptions.extend(self.panels.global_home.spark_load_poll());
 
         if let Some(imported) = self.panels.imported_bitcoin.as_ref() {
@@ -6083,6 +6973,7 @@ impl App {
 
     fn stop_with(&mut self, in_background: bool) {
         info!("Close requested");
+        self.cancel_own_screen_flow();
         if let Some(mut destination) = self.transfer_destination.take() {
             destination.revoke();
         }
@@ -6300,11 +7191,27 @@ impl App {
 
         let tick = std::time::Instant::now();
         let mut tasks = if let Some(daemon) = &self.daemon {
-            if let Some(panel) = self.panels.current_mut() {
+            let mut panel_tasks = if let Some(panel) = self.panels.current_mut() {
                 vec![panel.update(Some(daemon.clone()), &self.cache, Message::Tick)]
             } else {
                 vec![]
+            };
+            if matches!(
+                self.settings_sheet_menu,
+                Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+            ) && !matches!(
+                self.panels.current,
+                Menu::Vault(menu::VaultSubMenu::Settings(_))
+            ) {
+                if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                    panel_tasks.push(vault_settings.update(
+                        Some(daemon.clone()),
+                        &self.cache,
+                        Message::Tick,
+                    ));
+                }
             }
+            panel_tasks
         } else {
             vec![]
         };
@@ -6495,11 +7402,11 @@ impl App {
         Ok(())
     }
 
-    fn route_local_mcp(&mut self, message: local_mcp::Message) -> Task<Message> {
-        if !self.cache.ai_access_enabled() {
-            return Task::none();
-        }
-        let focus_after = match &message {
+    fn mcp_revocation_focus(
+        &self,
+        message: &local_mcp::Message,
+    ) -> Option<iced::advanced::widget::Id> {
+        match message {
             local_mcp::Message::RequestRevokePair(_) => Some(iced::advanced::widget::Id::from(
                 "tenshu.ai-access.revoke.keep",
             )),
@@ -6526,7 +7433,14 @@ impl App {
                 ))
             }
             _ => None,
-        };
+        }
+    }
+
+    fn route_local_mcp(&mut self, message: local_mcp::Message) -> Task<Message> {
+        if !self.cache.ai_access_enabled() {
+            return Task::none();
+        }
+        let focus_after = self.mcp_revocation_focus(&message);
         let requested_revoke = matches!(&message, local_mcp::Message::RequestRevokePair(_));
         // Controls that remove themselves hand focus to what replaces them.
         let focus_later = match &message {
@@ -6927,14 +7841,18 @@ impl App {
         // panel's, so the Node section was never installed. Install it as
         // the route passes back, once: a normal poll must not reset an
         // edit in progress.
-        if !was_ready
-            && matches!(
-                self.panels.current,
-                Menu::Vault(menu::VaultSubMenu::Settings(Some(
-                    menu::SettingsOption::Node
-                )))
-            )
-        {
+        let on_node_route = matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Node
+            )))
+        ) || matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Node
+            ))))
+        );
+        if !was_ready && on_node_route {
             if let Some(settings) = self.panels.vault_settings.as_mut() {
                 tasks.push(settings.update(
                     Some(daemon.clone()),
@@ -7046,6 +7964,9 @@ impl App {
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint = cube
                     .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
                     .clone();
+                self.cache.recovery_kit_file = cube.recovery_kit_file.clone();
+                self.cache.recovery_kit_connect_holds = cube.recovery_kit_connect_holds;
+                self.cache.connect_registered = cube.is_connect_registered();
                 self.cube_settings = cube.clone();
                 self.panels.global_home.imported_installed = self
                     .cube_settings
@@ -7253,21 +8174,37 @@ impl App {
         );
         // Forward to the current panel; batch the nudge and the
         // has_vault re-report in when present.
+        let mut all_tasks = Vec::new();
         if let (Some(daemon), Some(panel)) = (self.daemon.clone(), self.panels.current_mut()) {
-            let panel_task = panel.update(
+            all_tasks.push(panel.update(
                 Some(daemon),
                 &self.cache,
-                Message::WalletUpdated(Ok(wallet)),
-            );
-            return match nudge_task {
-                Some(nudge) => Task::batch([panel_task, nudge, report_task, vault_fp_task]),
-                None => Task::batch([panel_task, report_task, vault_fp_task]),
-            };
+                Message::WalletUpdated(Ok(wallet.clone())),
+            ));
         }
-        match nudge_task {
-            Some(nudge) => Task::batch([nudge, report_task, vault_fp_task]),
-            None => Task::batch([report_task, vault_fp_task]),
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+        ) && !matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(_))
+        ) {
+            if let (Some(daemon), Some(vault_settings)) =
+                (self.daemon.clone(), self.panels.vault_settings.as_mut())
+            {
+                all_tasks.push(vault_settings.update(
+                    Some(daemon),
+                    &self.cache,
+                    Message::WalletUpdated(Ok(wallet)),
+                ));
+            }
         }
+        if let Some(nudge) = nudge_task {
+            all_tasks.push(nudge);
+        }
+        all_tasks.push(report_task);
+        all_tasks.push(vault_fp_task);
+        Task::batch(all_tasks)
     }
 
     fn route_wallet_updated(&mut self, wallet: Arc<Wallet>) -> Task<Message> {
@@ -7300,15 +8237,31 @@ impl App {
         // Forward the message to the current panel, with or without
         // a daemon: a Register dialog waiting on this result must
         // finish even while the daemon is restarting.
+        let mut tasks = Vec::new();
         if let Some(panel) = self.panels.current_mut() {
-            let panel_task = panel.update(
+            tasks.push(panel.update(
                 self.daemon.clone(),
                 &self.cache,
-                Message::WalletUpdated(Ok(wallet)),
-            );
-            return Task::batch([panel_task, vault_fp_task]);
+                Message::WalletUpdated(Ok(wallet.clone())),
+            ));
         }
-        vault_fp_task
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+        ) && !matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(_))
+        ) {
+            if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                tasks.push(vault_settings.update(
+                    self.daemon.clone(),
+                    &self.cache,
+                    Message::WalletUpdated(Ok(wallet)),
+                ));
+            }
+        }
+        tasks.push(vault_fp_task);
+        Task::batch(tasks)
     }
 
     fn capture_connect_auth_snapshots(&mut self, msg: &Message) {
@@ -7383,19 +8336,25 @@ impl App {
         }
     }
 
-    fn reconcile_bound_connect_client(&mut self, explicit_logout: bool) {
+    fn reconcile_bound_connect_client(
+        &mut self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
         if let Some(bound) = &self.fork_connect_client {
             let current = self.panels.connect.account.authenticated_client();
             let changed = current.as_ref().is_some_and(|current| {
                 current.base_url != bound.base_url || current.token() != bound.token()
             });
-            if explicit_logout || changed || current.is_none() {
+            if mode != crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
+                || changed
+                || current.is_none()
+            {
                 if self.requires_connect() {
-                    self.invalidate_fork_session();
+                    self.invalidate_fork_session(mode);
                 } else if self.cache.connect_served {
                     // Opened Connect-served, since promoted: Connect services
                     // go and the reopen notice stays.
-                    self.revoke_local_connect_services();
+                    self.revoke_local_connect_services(mode);
                 } else {
                     // A local Cube follows its account as a Bitcoin Cube does
                     // (Desktop plan PR 5): the session it was opened with has
@@ -7506,12 +8465,10 @@ impl App {
     }
 
     fn clear_connect_session_state(&mut self) {
-        crate::services::connect::client::cache::bump_token_scrub_epoch(
-            &self
-                .cache
-                .datadir_path
-                .network_directory(self.cache.chain()),
-        );
+        if let Some(cancelled) = self.served_session_save_cancel.take() {
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.deferred_device_revocation = None;
         self.connect_renewal = Renewal::default();
         self.connect_stream_config = None;
         self.connect_email = None;
@@ -7620,36 +8577,72 @@ impl App {
         }
     }
 
-    fn route_connect_panel_message(&mut self, msg: Message) -> Task<Message> {
-        let mut committed_login = None;
-        if let Message::View(view::Message::ConnectAccount(
+    fn scrub_connect_cache_after_auth(
+        &mut self,
+        scrub_target: Option<connect_stream::ConnectCacheScrubTarget>,
+        was_authenticated: bool,
+        explicit_logout: bool,
+        panel_session_cleared: bool,
+        invalidation_mode: state::connect::ConnectSessionEndMode,
+    ) -> Task<Message> {
+        if !self.cache.connect_authenticated
+            && (was_authenticated || explicit_logout || panel_session_cleared)
+            && invalidation_mode != state::connect::ConnectSessionEndMode::PreserveSavedSession
+        {
+            self.record_connect_token_scrub(scrub_target.clone());
+            if explicit_logout || panel_session_cleared {
+                self.clear_connect_session_state();
+            }
+            scrub_target
+                .map(connect_stream::ConnectCacheScrubTarget::into_task)
+                .unwrap_or_else(Task::none)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn current_connect_login_commit(
+        &self,
+        msg: &Message,
+    ) -> Result<Option<(crate::services::coincube::LoginResponse, bool)>, u64> {
+        let Message::View(view::Message::ConnectAccount(
             view::ConnectAccountMessage::AuthCommitAccepted {
                 login,
                 epoch,
                 refreshed,
             },
-        )) = &msg
-        {
-            let network_dir = self
-                .cache
-                .datadir_path
-                .network_directory(self.cache.chain());
-            let still_current =
-                crate::services::connect::client::cache::ConnectCache::from_file(&network_dir)
-                    .ok()
-                    .and_then(|cache| cache.active_account().cloned())
-                    .is_some_and(|account| {
+        )) = msg
+        else {
+            return Ok(None);
+        };
+        let network_dir = self
+            .cache
+            .datadir_path
+            .network_directory(self.cache.chain());
+        let still_current =
+            crate::services::connect::client::cache::ConnectCache::from_file(&network_dir)
+                .is_ok_and(|cache| {
+                    cache.active_account().is_some_and(|account| {
                         account.email == login.user.email
                             && account.tokens.access_token == login.token
                             && account.tokens.refresh_token == login.refresh_token
-                    });
-            if !still_current {
+                    })
+                });
+        if !still_current {
+            return Err(*epoch);
+        }
+        Ok(Some((login.clone(), *refreshed)))
+    }
+
+    fn route_connect_panel_message(&mut self, msg: Message) -> Task<Message> {
+        let committed_login = match self.current_connect_login_commit(&msg) {
+            Ok(login) => login,
+            Err(epoch) => {
                 return Task::done(Message::View(view::Message::ConnectAccount(
-                    view::ConnectAccountMessage::AuthCommitRejected { epoch: *epoch },
+                    view::ConnectAccountMessage::AuthCommitRejected { epoch },
                 )));
             }
-            committed_login = Some((login.clone(), *refreshed));
-        }
+        };
         // A local fork Cube's account panel is an ordinary one, except
         // while it still holds the session the Cube was opened with
         // (`fork_connect_client`). Resetting that here, before the
@@ -7661,7 +8654,7 @@ impl App {
         // so `clear_session` treats the saved sign-in as this Cube's and
         // deletes it. Left in opening-session mode it would keep the keyring
         // entry, and the next `Init` or launch would sign the user back in.
-        let signing_out = matches!(
+        let explicit_logout = matches!(
             &msg,
             Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut
@@ -7674,19 +8667,12 @@ impl App {
         // `update_dispatch` then blocks.
         if self.cache.chain().is_blake2b()
             && !self.cache.connect_served
-            && (self.fork_connect_client.is_none() || signing_out)
+            && (self.fork_connect_client.is_none() || explicit_logout)
         {
             self.panels.connect.account.use_local_backend();
         }
         let was_authenticated = self.cache.connect_authenticated;
         let previous_server_cube_id = self.panels.connect.cube.server_cube_id;
-        let explicit_logout = matches!(
-            &msg,
-            Message::View(view::Message::ConnectAccount(
-                view::ConnectAccountMessage::LogOut
-                    | view::ConnectAccountMessage::SessionRevokedLogOut
-            ))
-        );
         // The two completions that establish a session in this tab —
         // a login or refresh result, and the user it loads — carry the
         // authentication epoch of the operation that produced them.
@@ -7716,7 +8702,17 @@ impl App {
         );
         // Capture the Connect cache scrub target before panel/bound teardown
         // clears in-memory email/issuer state.
-        let scrub_target = self.connect_cache_scrub_target();
+        let scrub_mode = if matches!(
+            &msg,
+            Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::LogOut
+            ))
+        ) {
+            crate::app::state::connect::ConnectSessionEndMode::DeliberateSignOut
+        } else {
+            crate::app::state::connect::ConnectSessionEndMode::SessionEnded
+        };
+        let scrub_target = self.connect_cache_scrub_target(scrub_mode);
         let gen_before = self.panels.connect.account.session_generation();
         self.capture_connect_auth_snapshots(&msg);
         let auth_revision_before = self.panels.connect.account.accepted_auth_revision();
@@ -7728,11 +8724,23 @@ impl App {
             self.apply_committed_connect_login(committed_login, auth_revision_before);
         self.cache.connect_authenticated = self.panels.connect.account.is_authenticated();
         self.cache.restorable_connect_session = self.panels.connect.account.has_stored_session();
+        let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
+            && self.panels.connect.account.session_email().is_none()
+            && self.panels.connect.account.client.token().is_none();
+        let panel_session_end_mode = self.panels.connect.account.take_session_end_mode();
+        let invalidation_mode = if explicit_logout {
+            scrub_mode
+        } else if panel_session_cleared {
+            panel_session_end_mode
+                .unwrap_or(crate::app::state::connect::ConnectSessionEndMode::SessionEnded)
+        } else {
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession
+        };
         let refresh_recovery_kit = self.refresh_recovery_kit_after_connect_auth(
             was_authenticated,
             previous_server_cube_id.is_some(),
         );
-        self.reconcile_bound_connect_client(explicit_logout);
+        self.reconcile_bound_connect_client(invalidation_mode);
         // Mirror the server-controlled Marketplace flags so the nav
         // rails and route guard reflect the latest `/connect/features`
         // stance. Recomputed after every ConnectAccount/ConnectCube
@@ -7744,28 +8752,21 @@ impl App {
         // the Connect panel from the view layer.
         self.cache.btcb2_server_enabled = self.panels.connect.account.bitcoin_blake2b_enabled();
         if self.requires_connect() && current_features_denied {
-            self.invalidate_fork_session();
+            self.invalidate_fork_session(
+                crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession,
+            );
             return Task::none();
         }
         self.sync_connect_claim_session(session_epoch, explicit_logout);
         self.sync_connect_sidebar();
         self.sync_connect_stream_after_auth(was_authenticated);
-        let panel_session_cleared = self.panels.connect.account.session_generation() != gen_before
-            && self.panels.connect.account.session_email().is_none()
-            && self.panels.connect.account.client.token().is_none();
-        let scrub_cache = if !self.cache.connect_authenticated
-            && (was_authenticated || explicit_logout || panel_session_cleared)
-        {
-            self.record_connect_token_scrub(scrub_target.clone());
-            if explicit_logout || panel_session_cleared {
-                self.clear_connect_session_state();
-            }
-            scrub_target
-                .map(connect_stream::ConnectCacheScrubTarget::into_task)
-                .unwrap_or_else(Task::none)
-        } else {
-            Task::none()
-        };
+        let scrub_cache = self.scrub_connect_cache_after_auth(
+            scrub_target,
+            was_authenticated,
+            explicit_logout,
+            panel_session_cleared,
+            invalidation_mode,
+        );
         let save_session = self.save_served_session();
         // Auto-return for the "Switch to Connect" flow. When the user
         // clicked it without an active session, we routed them to the
@@ -8068,6 +9069,9 @@ impl App {
         let is_global_settings_current = matches!(
             &self.panels.current,
             Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_))
+        ) || matches!(
+            &self.settings_sheet_menu,
+            Some(Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_)))
         );
         let mut commands = vec![self.panels.global_settings.update(
             self.daemon.clone(),
@@ -8087,6 +9091,9 @@ impl App {
             let is_vault_settings_current = matches!(
                 current,
                 Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_))
+            ) || matches!(
+                &self.settings_sheet_menu,
+                Some(Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_)))
             );
             let is_spend_current =
                 matches!(current, Menu::Vault(crate::app::menu::VaultSubMenu::Send));
@@ -8388,15 +9395,30 @@ impl App {
             duress_pin,
             duress_code,
             account_id,
+            decoy,
             ..
         } = payload;
         let datadir = self.datadir.clone();
+        // The persist waits for the duress operation lock: it asks this
+        // again before it writes.
+        let session = self.panels.connect.account.session_watch();
         Task::perform(
-            persist_duress_enrollment(datadir, duress_pin, duress_code, account_id),
+            persist_duress_enrollment_with_decoy_in_session(
+                datadir,
+                duress_pin,
+                duress_code,
+                account_id,
+                decoy,
+                Some(session),
+            ),
             |res| res,
         )
         .then(|res| match res {
-            Ok(()) => Task::batch([
+            Ok(false) => {
+                log::warn!("duress: enrollment not persisted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
                 // Reflect the enabled state only now that the duress PIN
                 // is actually armed on every Cube.
                 Task::done(Message::View(view::Message::ConnectAccount(
@@ -8415,6 +9437,57 @@ impl App {
                     e,
                 )
                 .toast(),
+            ))),
+        })
+    }
+
+    fn route_duress_local_arm(&mut self, payload: message::DuressLocalArmPayload) -> Task<Message> {
+        if payload.gen != self.panels.connect.account.session_generation() {
+            log::warn!("duress: ignoring local arming request from a stale session");
+            return Task::none();
+        }
+        let crate::app::message::DuressLocalArmPayload {
+            duress_pin,
+            decoy,
+            account_id,
+            registered_code,
+            gen,
+            attempt,
+        } = payload;
+        let datadir = self.datadir.clone();
+        let session = self.panels.connect.account.session_watch();
+        Task::perform(
+            arm_local_cubes_for_duress_in_session(
+                datadir,
+                duress_pin,
+                decoy,
+                account_id,
+                registered_code,
+                Some(session),
+            ),
+            |res| res,
+        )
+        .then(move |res| match res {
+            Ok(false) => {
+                log::warn!("duress: local arming aborted: its session ended first");
+                Task::none()
+            }
+            Ok(true) => Task::batch([
+                Task::done(Message::View(view::Message::ConnectAccount(
+                    view::ConnectAccountMessage::Duress(view::DuressMessage::LocalArmComplete(
+                        Ok(()),
+                        gen,
+                        attempt,
+                    )),
+                ))),
+                Task::done(Message::CacheUpdated),
+            ]),
+            Err(e) => Task::done(Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::Duress(view::DuressMessage::LocalArmComplete(
+                    Err(e),
+                    gen,
+                    attempt,
+                )),
             ))),
         })
     }
@@ -9060,7 +10133,18 @@ impl App {
                     view::NodeSettingsMessage::SwitchToConnectFastPath(view::ConnectJwt::new(jwt)),
                 ),
             ));
-            if let (Some(daemon), Some(panel)) = (self.daemon.clone(), self.panels.current_mut()) {
+            if matches!(
+                self.settings_sheet_menu,
+                Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+            ) {
+                if let (Some(daemon), Some(panel)) =
+                    (self.daemon.clone(), self.panels.vault_settings.as_mut())
+                {
+                    return panel.update(Some(daemon), &self.cache, routed);
+                }
+            } else if let (Some(daemon), Some(panel)) =
+                (self.daemon.clone(), self.panels.current_mut())
+            {
                 return panel.update(Some(daemon), &self.cache, routed);
             }
         } else {
@@ -9466,6 +10550,16 @@ impl App {
             | Message::DeviceRegistered { .. })
                 if self.panels.imported_holds_route() =>
             {
+                if matches!(msg, Message::DeviceRegistered { .. })
+                    && matches!(
+                        self.settings_sheet_menu,
+                        Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+                    )
+                {
+                    if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                        return vault_settings.update(self.daemon.clone(), &self.cache, msg);
+                    }
+                }
                 let daemon = self.daemon.clone();
                 let delivers = daemon.is_some() || matches!(msg, Message::DeviceRegistered { .. });
                 if let (true, Some(panel)) = (delivers, self.panels.route_panel_mut()) {
@@ -9483,6 +10577,12 @@ impl App {
                         });
                 }
             }
+            msg @ Message::TransferSignerResult { .. } => {
+                return self
+                    .panels
+                    .global_home
+                    .update(self.daemon.clone(), &self.cache, msg);
+            }
             Message::RoutePanelResult(msg) => {
                 if let (Some(daemon), Some(panel)) =
                     (self.daemon.clone(), self.panels.route_panel_mut())
@@ -9492,6 +10592,40 @@ impl App {
             }
 
             msg => {
+                if let Some(sheet_menu) = self.settings_sheet_menu.clone() {
+                    let for_settings_sheet = match &sheet_menu {
+                        Menu::Cube(menu::CubeSubMenu::Settings(_)) => matches!(
+                            &msg,
+                            Message::View(view::Message::Settings(_))
+                                | Message::SettingsSaveFailed(_)
+                                | Message::Fiat(_)
+                        ),
+                        Menu::Spark(menu::SparkSubMenu::Settings(_)) => {
+                            matches!(&msg, Message::View(view::Message::SparkSettings(_)))
+                        }
+                        Menu::Vault(menu::VaultSubMenu::Settings(_)) => matches!(
+                            &msg,
+                            Message::View(
+                                view::Message::Settings(_)
+                                    | view::Message::ImportExport(_)
+                                    | view::Message::Close
+                                    | view::Message::SelectHardwareWallet(_)
+                                    | view::Message::Reload
+                            ) | Message::HardwareWallets(_)
+                                | Message::DeviceRegistered { .. }
+                                | Message::WalletUpdated(_)
+                                | Message::DaemonConfigLoaded(_)
+                                | Message::StartRescan(_)
+                                | Message::Info(_)
+                        ),
+                        _ => false,
+                    };
+                    if for_settings_sheet {
+                        if let Some(panel) = self.panels.settings_panel_for_menu_mut(&sheet_menu) {
+                            return panel.update(self.daemon.clone(), &self.cache, msg);
+                        }
+                    }
+                }
                 if let (Some(daemon), Some(panel)) =
                     (self.daemon.clone(), self.panels.current_mut())
                 {
@@ -9564,6 +10698,9 @@ impl App {
             }
             Message::ConnectStream(event) => {
                 return self.handle_connect_stream(event);
+            }
+            Message::ConnectDeviceRevocationRead(id) => {
+                return self.handle_device_revocation_read(id);
             }
             Message::InAppConnectAuthReady {
                 login,
@@ -9725,6 +10862,9 @@ impl App {
             Message::CompleteDuressEnrollment(payload) => {
                 return self.route_duress_enrollment(payload);
             }
+            Message::ArmLocalDuressCubes(payload) => {
+                return self.route_duress_local_arm(payload);
+            }
             Message::RecoveryHeartbeatSent(res) => {
                 // Fire-and-forget: the heartbeat must never affect app state
                 // or sync. Log a transient failure at debug and move on (a
@@ -9811,6 +10951,9 @@ impl App {
                 // to switch tabs (and possibly poke around this one)
                 // while it's in flight — the flag is consumed on the
                 // auth-success edge a few branches below, or on logout.
+                if self.active_own_screen_flow().is_some() {
+                    self.cancel_own_screen_flow();
+                }
                 let close_task = self
                     .panels
                     .current_mut()
@@ -9822,7 +10965,10 @@ impl App {
                 let nickname_task = self.save_pending_spark_nickname(&menu);
                 return Task::batch([close_task, nickname_task, self.set_current_panel(menu)]);
             }
-            Message::View(view::Message::Close) if self.activity_detail_back_applies() => {
+            Message::View(view::Message::Close)
+                if self.activity_detail_back_applies()
+                    && self.active_own_screen_flow().is_none() =>
+            {
                 return self.route_activity_detail_back();
             }
             // Activity's own results and intents reach it from any route: the
@@ -9971,24 +11117,6 @@ impl App {
                 }
             }
 
-            // Intercept the mnemonic backup completion so the "not backed up"
-            // warning banners on the Vault home screens disappear
-            // immediately. Route the message directly to the global settings
-            // panel (rather than `current_mut()`) so the backup flow still
-            // transitions to Completed and scrubs `backup_mnemonic` even if
-            // the user navigated away from Settings before the async write
-            // resolved.
-            msg @ Message::View(view::Message::Settings(
-                view::SettingsMessage::BackupMasterSeedUpdated,
-            )) => {
-                self.cache.current_cube_backed_up = true;
-                self.cube_settings.backed_up = true;
-                return self
-                    .panels
-                    .global_settings
-                    .update(self.daemon.clone(), &self.cache, msg);
-            }
-
             // Cube Recovery Kit dispatch. Handled at App level because
             // the handler needs the authenticated CoincubeClient, the
             // Connect numeric cube id, and the live Wallet — none of
@@ -9997,6 +11125,17 @@ impl App {
             // pattern at `state/connect/cube_members.rs:79`.
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(msg))) => {
                 return self.route_recovery_kit(msg);
+            }
+
+            // Vault creation's "Update your Recovery Kit" (CDSK-34).
+            Message::View(view::Message::VaultKit(msg)) => {
+                return self.route_vault_kit(msg);
+            }
+
+            // Backup › Advanced › Vault descriptor: the App holds the Vault
+            // whose descriptor is shown.
+            Message::View(view::Message::Settings(view::SettingsMessage::VaultDescriptor(msg))) => {
+                return self.route_vault_descriptor(msg);
             }
 
             // Inline Cube rename on Settings → Display & appearance. Mirrors
@@ -10123,8 +11262,12 @@ impl App {
             })
     }
 
-    pub(crate) fn on_local_auth_change(&mut self, originated: bool) {
-        self.revoke_local_connect_services();
+    pub(crate) fn on_local_auth_change(
+        &mut self,
+        originated: bool,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
+        self.revoke_local_connect_services(mode);
         // A Cube opened Connect-served keeps its reopen notice; detaching
         // would hand it a sign-in form.
         if !originated && !self.cache.connect_served {
@@ -10153,16 +11296,19 @@ impl App {
         self.cache.chain().is_blake2b() && !self.cache.connect_served && !self.requires_connect()
     }
 
-    pub(crate) fn revoke_local_connect_services(&mut self) {
+    pub(crate) fn revoke_local_connect_services(
+        &mut self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
         self.revoke_claim();
         self.fork_connect_client = None;
         self.panels.global_home.set_fork_connect_client(None);
         if self.cache.connect_served {
             // Opened Connect-served and since promoted to its managed node:
             // no in-Cube sign-in until it is reopened (I3). The admitted
-            // panel drops its session from memory (the saved sign-in is not
-            // its own, so the keyring is left) and shows the reopen notice.
-            self.panels.connect.revoke_admitted_client();
+            // panel drops its session from memory and applies the caller's
+            // saved-session clearing policy before showing the reopen notice.
+            self.panels.connect.revoke_admitted_client(mode);
         } else {
             self.panels.connect.account.use_local_backend();
         }
@@ -10174,16 +11320,11 @@ impl App {
         self.cache.clear_btcb2_fiat();
     }
 
-    pub fn invalidate_fork_session(&mut self) {
+    pub(crate) fn invalidate_fork_session(
+        &mut self,
+        mode: crate::app::state::connect::ConnectSessionEndMode,
+    ) {
         if self.cache.chain().is_blake2b() {
-            // Bump only this chain's scrub epoch so any in-flight
-            // `save_served_session` for this torn-down Cube aborts without
-            // scrubbing persisted tokens on non-sign-out invalidations (such as
-            // feature revocation or sibling sign-in). Genuine sign-out and
-            // session-ended paths record `pending_connect_token_scrub` directly.
-            crate::services::connect::client::cache::bump_token_scrub_epoch(
-                &self.datadir.network_directory(self.cache.chain()),
-            );
             self.revoke_claim();
             if let Some(daemon) = &self.daemon {
                 daemon.invalidate_connect_session();
@@ -10193,7 +11334,7 @@ impl App {
             }
             self.fork_connect_client = None;
             self.panels.global_home.set_fork_connect_client(None);
-            self.panels.connect.revoke_admitted_client();
+            self.panels.connect.revoke_admitted_client(mode);
             self.clear_connect_session_state();
             self.cache.restorable_connect_session = false;
             self.cache.connect_authenticated = false;
@@ -10376,12 +11517,16 @@ impl App {
     /// it, so the field's "saved when you leave" holds without delaying the
     /// lock.
     pub fn spark_nickname_flush(&self) -> Option<SparkNicknameWrite> {
-        let on_balances = matches!(
-            self.panels.current,
-            Menu::Spark(menu::SparkSubMenu::Settings(
-                None | Some(menu::SparkSettingsOption::General)
-            ))
-        );
+        let is_balances = |route: &Menu| {
+            matches!(
+                route,
+                Menu::Spark(menu::SparkSubMenu::Settings(
+                    None | Some(menu::SparkSettingsOption::General)
+                ))
+            )
+        };
+        let on_balances = is_balances(&self.panels.current)
+            || self.settings_sheet_menu.as_ref().is_some_and(is_balances);
         let typed = on_balances
             .then(|| {
                 self.panels
@@ -10407,9 +11552,13 @@ impl App {
     /// feature UI; the user signs in, then the page re-renders with the
     /// real form.
     fn connect_settings_content(&self) -> Option<Element<'_, view::Message>> {
+        self.connect_settings_content_for(&self.panels.current)
+    }
+
+    fn connect_settings_content_for(&self, menu: &Menu) -> Option<Element<'_, view::Message>> {
         use crate::app::view::connect::sign_in_prompt;
         let authenticated = self.panels.connect.account.is_authenticated();
-        match &self.panels.current {
+        match menu {
             Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::AiAccess))
                 if self.cache.ai_access_enabled() =>
             {
@@ -10583,6 +11732,9 @@ impl App {
     }
 
     fn active_panel_view(&self) -> Element<'_, view::Message> {
+        if let Some(view) = self.vault_kit_view() {
+            return view;
+        }
         let journey = self
             .panels
             .imported_bitcoin
@@ -10591,8 +11743,55 @@ impl App {
         if let Some(panel) = journey {
             // Import or restore holds the window from the imported wallet's
             // Source step until the user leaves Done.
-            panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some())
-        } else if self.cache.ai_access_enabled()
+            return panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some());
+        }
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Cube(menu::CubeSubMenu::Settings(
+                menu::CubeSettingsOption::Recovery
+            )))
+        ) {
+            if let Some(flow_view) = self.panels.global_settings.own_screen_view(&self.cache) {
+                return view::replacement_page(
+                    &self.panels.current,
+                    &self.cache,
+                    coincube_ui::widget::Column::new()
+                        .spacing(20)
+                        .push(flow_view),
+                );
+            }
+        }
+        let base = self.active_panel_base_view();
+        let base_is_vault_settings = matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(opt))
+                if opt != Some(menu::SettingsOption::Connections)
+        ) && !self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(&self.panels.current));
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport
+            ))))
+        ) && !base_is_vault_settings
+        {
+            if let Some(vault_settings) = self
+                .panels
+                .vault_settings
+                .as_ref()
+                .filter(|v| v.active_own_screen_flow().is_some())
+            {
+                return vault_settings.wrap_own_screen_overlay(base);
+            }
+        }
+        base
+    }
+
+    fn active_panel_base_view(&self) -> Element<'_, view::Message> {
+        if self.cache.ai_access_enabled()
             && matches!(
                 self.panels.current,
                 Menu::Cube(menu::CubeSubMenu::Settings(
@@ -10739,27 +11938,497 @@ impl App {
         }
     }
 
+    pub(crate) fn settings_capabilities(&self) -> crate::gui::settings_sheet::CubeCapabilities {
+        let has_vault = self.cache.has_vault || self.cache.has_imported_bitcoin;
+        crate::gui::settings_sheet::CubeCapabilities {
+            spark_available: features::spark(self.cache.chain()).is_available(),
+            has_vault,
+            has_mobile_key: has_vault
+                && !self.cache.has_imported_bitcoin
+                && !self.cache.vault_lacks_keychain_key,
+            ai_access_enabled: self.cache.ai_access_enabled(),
+            members_enabled: crate::feature_flags::CUBE_MEMBERS_UI_ENABLED,
+        }
+    }
+
+    pub(crate) fn settings_sheet_target_for_menu(
+        menu: &Menu,
+    ) -> Option<(
+        crate::gui::settings_sheet::Area,
+        crate::gui::settings_sheet::Section,
+    )> {
+        use crate::gui::settings_sheet::{Area, Section};
+        match menu {
+            Menu::Cube(menu::CubeSubMenu::Settings(option)) => match option {
+                menu::CubeSettingsOption::General => Some((Area::Cube, Section::DisplayAppearance)),
+                menu::CubeSettingsOption::Recovery => Some((Area::Cube, Section::BackupProtection)),
+                menu::CubeSettingsOption::PaymentChecks => {
+                    Some((Area::Cube, Section::PaymentChecks))
+                }
+                menu::CubeSettingsOption::AiAccess => Some((Area::Cube, Section::AiAccess)),
+                menu::CubeSettingsOption::DataExports => Some((Area::Cube, Section::DataExports)),
+                menu::CubeSettingsOption::Members => Some((Area::Cube, Section::Members)),
+                menu::CubeSettingsOption::Connections => Some((Area::Connect, Section::Account)),
+                menu::CubeSettingsOption::About => Some((Area::ThisDevice, Section::About)),
+                menu::CubeSettingsOption::Stats => None,
+            },
+            Menu::Spark(menu::SparkSubMenu::Settings(option)) => Some((
+                Area::Spark,
+                match option {
+                    None | Some(menu::SparkSettingsOption::General) => Section::BalancesConversion,
+                    Some(menu::SparkSettingsOption::LightningAddress) => Section::LightningAddress,
+                    Some(menu::SparkSettingsOption::Connections) => Section::SparkConnections,
+                },
+            )),
+            Menu::Vault(menu::VaultSubMenu::Settings(option)) => Some((
+                Area::Vault,
+                match option {
+                    None | Some(menu::SettingsOption::Wallet) => Section::WalletSigners,
+                    Some(menu::SettingsOption::Node) => Section::Node,
+                    Some(menu::SettingsOption::LocalSigning) => Section::Mobile,
+                    Some(menu::SettingsOption::Connections) => Section::VaultConnections,
+                    Some(menu::SettingsOption::ImportExport) => Section::VaultDataExports,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    fn settings_sheet_menu_ref(
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Option<&'static Menu> {
+        use crate::gui::settings_sheet::{Area, Section};
+        const CUBE_DISPLAY: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::General,
+        ));
+        const CUBE_BACKUP: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::Recovery,
+        ));
+        const CUBE_CHECKS: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::PaymentChecks,
+        ));
+        const CUBE_AI: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::AiAccess,
+        ));
+        const CUBE_DATA: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::DataExports,
+        ));
+        const CUBE_MEMBERS: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::Members,
+        ));
+        const SPARK_BALANCES: Menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
+            menu::SparkSettingsOption::General,
+        )));
+        const SPARK_LIGHTNING: Menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
+            menu::SparkSettingsOption::LightningAddress,
+        )));
+        const SPARK_CONNECTIONS: Menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
+            menu::SparkSettingsOption::Connections,
+        )));
+        const VAULT_WALLET: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::Wallet,
+        )));
+        const VAULT_NODE: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::Node,
+        )));
+        const VAULT_MOBILE: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::LocalSigning,
+        )));
+        const VAULT_CONNECTIONS: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::Connections,
+        )));
+        const VAULT_DATA: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::ImportExport,
+        )));
+        match (area, section) {
+            (Area::Cube, Section::DisplayAppearance) => Some(&CUBE_DISPLAY),
+            (Area::Cube, Section::BackupProtection) => Some(&CUBE_BACKUP),
+            (Area::Cube, Section::PaymentChecks) => Some(&CUBE_CHECKS),
+            (Area::Cube, Section::AiAccess) => Some(&CUBE_AI),
+            (Area::Cube, Section::DataExports) => Some(&CUBE_DATA),
+            (Area::Cube, Section::Members) => Some(&CUBE_MEMBERS),
+            (Area::Spark, Section::BalancesConversion) => Some(&SPARK_BALANCES),
+            (Area::Spark, Section::LightningAddress) => Some(&SPARK_LIGHTNING),
+            (Area::Spark, Section::SparkConnections) => Some(&SPARK_CONNECTIONS),
+            (Area::Vault, Section::WalletSigners) => Some(&VAULT_WALLET),
+            (Area::Vault, Section::Node) => Some(&VAULT_NODE),
+            (Area::Vault, Section::Mobile) => Some(&VAULT_MOBILE),
+            (Area::Vault, Section::VaultConnections) => Some(&VAULT_CONNECTIONS),
+            (Area::Vault, Section::VaultDataExports) => Some(&VAULT_DATA),
+            _ => None,
+        }
+    }
+
+    fn flush_settings_sheet_pending(&self, next: Option<&Menu>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let on_spark_balances = |route: &Menu| {
+            matches!(
+                route,
+                Menu::Spark(menu::SparkSubMenu::Settings(
+                    None | Some(menu::SparkSettingsOption::General)
+                ))
+            )
+        };
+        let on_cube_display = |route: &Menu| {
+            matches!(
+                route,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::General
+                ))
+            )
+        };
+        if let Some(prev) = &self.settings_sheet_menu {
+            if on_spark_balances(prev) && !next.is_some_and(on_spark_balances) {
+                if let Some(input) = self
+                    .panels
+                    .spark_settings
+                    .pending_nickname(self.latest_spark_nickname().as_deref())
+                {
+                    tasks.push(Task::done(Message::View(view::Message::SparkSettings(
+                        view::SparkSettingsMessage::NicknameSubmitted(input),
+                    ))));
+                }
+            }
+            if on_cube_display(prev) && !next.is_some_and(on_cube_display) {
+                // `SettingsState::update` already calls `save_pending_name` when
+                // switching between sections it owns (Recovery, PaymentChecks,
+                // DataExports); only flush here when leaving to another area,
+                // closing the sheet, or switching to AI access / Members.
+                let handled_by_settings_state = matches!(
+                    next,
+                    Some(Menu::Cube(menu::CubeSubMenu::Settings(
+                        menu::CubeSettingsOption::Recovery
+                            | menu::CubeSettingsOption::PaymentChecks
+                            | menu::CubeSettingsOption::DataExports
+                    )))
+                );
+                if !handled_by_settings_state {
+                    tasks.push(self.panels.global_settings.save_pending_name(&self.cache));
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub(crate) fn enter_settings_sheet_section(
+        &mut self,
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Task<Message> {
+        let Some(menu) = Self::settings_sheet_menu_ref(area, section) else {
+            return self.leave_settings_sheet();
+        };
+        let flush = self.flush_settings_sheet_pending(Some(menu));
+        if let Some(prev) = self.settings_sheet_menu.clone().filter(|prev| prev != menu) {
+            if matches!(
+                prev,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::AiAccess
+                ))
+            ) {
+                self.local_mcp.cancel_pending_revoke();
+            }
+            if let Some(panel) = self.panels.settings_panel_for_menu_mut(&prev) {
+                panel.interrupt();
+            }
+        }
+        self.settings_sheet_menu = Some(menu.clone());
+        let enter = match menu {
+            Menu::Cube(menu::CubeSubMenu::Settings(option)) => {
+                if *option == menu::CubeSettingsOption::AiAccess && !self.cache.ai_access_enabled()
+                {
+                    Task::none()
+                } else {
+                    let section_msg = match option {
+                        menu::CubeSettingsOption::General => {
+                            Some(view::SettingsMessage::GeneralSection)
+                        }
+                        menu::CubeSettingsOption::Recovery => {
+                            Some(view::SettingsMessage::RecoverySection)
+                        }
+                        menu::CubeSettingsOption::PaymentChecks => {
+                            Some(view::SettingsMessage::PaymentChecksSection)
+                        }
+                        menu::CubeSettingsOption::DataExports => {
+                            Some(view::SettingsMessage::DataExportsSection)
+                        }
+                        menu::CubeSettingsOption::AiAccess | menu::CubeSettingsOption::Members => {
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(section_msg) = section_msg {
+                        self.panels.global_settings.update(
+                            self.daemon.clone(),
+                            &self.cache,
+                            Message::View(view::Message::Settings(section_msg)),
+                        )
+                    } else if *option == menu::CubeSettingsOption::Members
+                        && self.panels.connect.account.is_authenticated()
+                    {
+                        Task::done(Message::View(view::Message::ConnectCube(
+                            view::ConnectCubeMessage::Members(
+                                view::ConnectCubeMembersMessage::Enter,
+                            ),
+                        )))
+                    } else {
+                        Task::none()
+                    }
+                }
+            }
+            Menu::Spark(menu::SparkSubMenu::Settings(_)) => {
+                if !features::spark(self.cache.chain()).is_available() {
+                    Task::none()
+                } else {
+                    self.panels
+                        .spark_settings
+                        .reload(self.daemon.clone(), self.wallet.clone())
+                }
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(setting))) => {
+                if self.cache.has_imported_bitcoin {
+                    if *setting == menu::SettingsOption::LocalSigning {
+                        Task::none()
+                    } else if let Some(imported) = self
+                        .panels
+                        .imported_bitcoin
+                        .as_mut()
+                        .filter(|panel| panel.handles_route(menu))
+                    {
+                        imported.enter_route(menu)
+                    } else if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                        match (setting, self.daemon.clone()) {
+                            (menu::SettingsOption::Connections, _) => Task::none(),
+                            (_, Some(daemon)) => vault_settings.update(
+                                Some(daemon),
+                                &self.cache,
+                                Message::View(view::Message::Settings(match setting {
+                                    menu::SettingsOption::Node => {
+                                        view::SettingsMessage::EditBitcoindSettings
+                                    }
+                                    menu::SettingsOption::Wallet => {
+                                        view::SettingsMessage::EditWalletSettings
+                                    }
+                                    menu::SettingsOption::ImportExport => {
+                                        view::SettingsMessage::ImportExportSection
+                                    }
+                                    menu::SettingsOption::LocalSigning
+                                    | menu::SettingsOption::Connections => {
+                                        view::SettingsMessage::LocalSigningSection
+                                    }
+                                })),
+                            ),
+                            (_, None) => Task::none(),
+                        }
+                    } else {
+                        Task::none()
+                    }
+                } else if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                    match (setting, self.daemon.clone()) {
+                        (menu::SettingsOption::Connections, _) => Task::none(),
+                        (_, Some(daemon)) => vault_settings.update(
+                            Some(daemon),
+                            &self.cache,
+                            Message::View(view::Message::Settings(match setting {
+                                menu::SettingsOption::Node => {
+                                    view::SettingsMessage::EditBitcoindSettings
+                                }
+                                menu::SettingsOption::Wallet => {
+                                    view::SettingsMessage::EditWalletSettings
+                                }
+                                menu::SettingsOption::ImportExport => {
+                                    view::SettingsMessage::ImportExportSection
+                                }
+                                menu::SettingsOption::LocalSigning
+                                | menu::SettingsOption::Connections => {
+                                    view::SettingsMessage::LocalSigningSection
+                                }
+                            })),
+                        ),
+                        (_, None) => Task::none(),
+                    }
+                } else {
+                    Task::none()
+                }
+            }
+            _ => Task::none(),
+        };
+        Task::batch([flush, enter])
+    }
+
+    pub(crate) fn leave_settings_sheet(&mut self) -> Task<Message> {
+        let flush = self.flush_settings_sheet_pending(None);
+        if let Some(prev) = self.settings_sheet_menu.take() {
+            if matches!(
+                prev,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::AiAccess
+                ))
+            ) {
+                self.local_mcp.cancel_pending_revoke();
+            }
+            if let Some(panel) = self.panels.settings_panel_for_menu_mut(&prev) {
+                panel.interrupt();
+            }
+        }
+        flush
+    }
+
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.active_own_screen_flow()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.active_own_screen_flow()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.own_screen_escape_intent()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.own_screen_escape_intent()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel_own_screen_flow(&mut self) {
+        self.panels.global_settings.cancel_own_screen_flow();
+        if let Some(vault_settings) = &mut self.panels.vault_settings {
+            vault_settings.interrupt();
+        }
+        self.settings_sheet_menu = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_sheet_menu_for_tests(&self) -> Option<&Menu> {
+        self.settings_sheet_menu.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vault_settings_mut_for_tests(
+        &mut self,
+    ) -> Option<&mut state::vault::settings::SettingsState> {
+        self.panels.vault_settings.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn global_settings_mut_for_tests(&mut self) -> &mut state::settings::SettingsState {
+        &mut self.panels.global_settings
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_mcp_mut_for_tests(&mut self) -> &mut local_mcp::Settings {
+        &mut self.local_mcp
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spark_settings_for_tests(&self) -> &state::SparkSettings {
+        &self.panels.spark_settings
+    }
+
+    pub(crate) fn settings_sheet_escape_intent(
+        &self,
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Option<view::Message> {
+        use crate::gui::settings_sheet::{Area, Section};
+        let expected = Self::settings_sheet_menu_ref(area, section)?;
+        if self.settings_sheet_menu.as_ref() != Some(expected) {
+            return None;
+        }
+        let imported_handles = self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(expected));
+        match (area, section) {
+            (Area::Vault, Section::Node) if !imported_handles => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.node_escape_confirm_intent()),
+            (Area::Vault, Section::Mobile) if !imported_handles => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.mobile_escape_confirm_intent()),
+            (Area::Spark, Section::BalancesConversion) => {
+                self.panels.spark_settings.is_confirming_off().then_some(
+                    view::Message::SparkSettings(
+                        view::SparkSettingsMessage::AutoConvertOffCancelled,
+                    ),
+                )
+            }
+            (Area::Cube, Section::AiAccess) => (self.cache.ai_access_enabled()
+                && self.local_mcp.pending_revoke().is_some())
+            .then_some(view::Message::LocalMcp(
+                local_mcp::Message::CancelRevokePair,
+            )),
+            (Area::Cube, Section::PaymentChecks) => self
+                .panels
+                .global_settings
+                .general()
+                .is_some_and(|g| g.is_confirming_checks_off())
+                .then_some(view::Message::Settings(
+                    view::SettingsMessage::CancelRecipientChecksOff,
+                )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn settings_sheet_view(
+        &self,
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Option<Element<'_, view::Message>> {
+        use crate::gui::settings_sheet::Area;
+        let menu = Self::settings_sheet_menu_ref(area, section)?;
+        if area == Area::Vault && !self.cache.has_vault && !self.cache.has_imported_bitcoin {
+            return None;
+        }
+        if area == Area::Spark && !features::spark(self.cache.chain()).is_available() {
+            return None;
+        }
+        view::render_in_settings_sheet(|| {
+            if let Some(imported) = self
+                .panels
+                .imported_bitcoin
+                .as_ref()
+                .filter(|panel| panel.handles_route(menu))
+            {
+                return Some(imported.view(menu, &self.cache));
+            }
+            if let Some(content) = self.connect_settings_content_for(menu) {
+                return Some(content);
+            }
+            self.panels
+                .settings_panel_for_menu(menu)
+                .map(|panel| panel.view(menu, &self.cache))
+        })
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         // A test network is named by the tag in the top bar, or in the
         // brand bar of a full-window journey (S1), not by a strip here.
         let view = self.active_panel_view();
-        let view = if matches!(
-            self.panels.current,
-            Menu::Cube(menu::CubeSubMenu::Settings(
-                menu::CubeSettingsOption::AiAccess
-            ))
-        ) {
-            // `optional` keeps the page at the same tree position whether or
-            // not the revoke dialog is open, so opening and closing it doesn't
-            // reset the page's scroll offset or other widget state.
-            coincube_ui::widget::modal::Modal::optional(view, self.local_mcp.revoke_dialog())
-                .on_blur(Some(view::Message::LocalMcp(
-                    local_mcp::Message::CancelRevokePair,
-                )))
-                .into()
-        } else {
-            view
-        };
         // A payment that arrives is a dialog over this Cube's pane, whatever
         // screen is open; the page beneath keeps its state and takes no input
         // until the dialog closes. `optional` keeps the page at the same tree
@@ -11629,7 +13298,6 @@ pub(crate) mod tests {
             Menu::Spark(SparkSubMenu::Send),
             Menu::Spark(SparkSubMenu::Receive),
             Menu::Spark(SparkSubMenu::Transactions(None)),
-            Menu::Spark(SparkSubMenu::Settings(None)),
             Menu::Vault(VaultSubMenu::Overview),
             Menu::Vault(VaultSubMenu::Send),
             Menu::Vault(VaultSubMenu::Receive),
@@ -11637,7 +13305,6 @@ pub(crate) mod tests {
             Menu::Vault(VaultSubMenu::Transactions(None)),
             Menu::Vault(VaultSubMenu::PSBTs(None)),
             Menu::Vault(VaultSubMenu::Recovery),
-            Menu::Vault(VaultSubMenu::Settings(None)),
             Menu::Marketplace(MarketplaceSubMenu::BuySell),
         ]
     }
@@ -13212,6 +14879,7 @@ pub(crate) mod tests {
                 crate::services::coincube::DuressCheckOutcome::Ok(clear),
                 generation,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             ),
         ))));
         let saved = routed
@@ -13612,6 +15280,187 @@ pub(crate) mod tests {
         assert!(app.connect_auth.is_some());
     }
 
+    #[test]
+    fn refused_admitted_login_preserves_matching_saved_tokens_and_pending_refresh() {
+        use crate::gui::tab::{Message as TabMessage, State, Tab};
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{self as connect_cache, Account, ConnectCache},
+        };
+        use iced::futures::StreamExt;
+
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+        for submit in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let app = granted_fork_app(root.path(), Some(true));
+            let dir = app.datadir.network_directory(app.cache.chain());
+            std::fs::create_dir_all(dir.path()).unwrap();
+            let saved = AccessTokenResponse {
+                access_token: "synthetic-test-token".into(),
+                refresh_token: "saved-refresh".into(),
+                expires_at: 2000,
+            };
+            runtime
+                .block_on(connect_cache::persist_served_tokens(
+                    &dir,
+                    "synthetic@example.invalid",
+                    &saved,
+                    &ConnectCache::default(),
+                    Some("https://connect.example"),
+                ))
+                .unwrap();
+            let epoch = connect_cache::current_token_scrub_epoch(&dir);
+            let replacement = if submit {
+                view::ConnectAccountMessage::SubmitLogin
+            } else {
+                view::ConnectAccountMessage::SetSession(
+                    crate::services::coincube::LoginResponse {
+                        requires_2fa: false,
+                        token: "replacement-access".into(),
+                        refresh_token: "replacement-refresh".into(),
+                        user: crate::services::coincube::User {
+                            id: 7,
+                            email: "synthetic@example.invalid".into(),
+                            email_verified: Some(true),
+                            display_name: None,
+                        },
+                    },
+                    app.panels.connect.account.auth_epoch(),
+                )
+            };
+            let mut tab = Tab::new(1, State::App(app));
+            let task = tab.update(TabMessage::Run(Message::View(
+                view::Message::ConnectAccount(replacement),
+            )));
+            assert!(
+                matches!(tab.state, State::Home(_)),
+                "replacement requires reopening"
+            );
+            runtime.block_on(async {
+                if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                    while stream.next().await.is_some() {}
+                }
+            });
+            let after = Account::from_cache(&dir, "synthetic@example.invalid")
+                .unwrap()
+                .unwrap()
+                .tokens;
+            assert_eq!(
+                after.access_token, saved.access_token,
+                "refused login must preserve saved bearer"
+            );
+            assert_eq!(after.refresh_token, saved.refresh_token);
+            runtime
+                .block_on(connect_cache::persist_refreshed_tokens_with_scrub_epoch(
+                    &dir,
+                    "synthetic@example.invalid",
+                    &saved.refresh_token,
+                    &AccessTokenResponse {
+                        access_token: "rotated-access".into(),
+                        refresh_token: "rotated-refresh".into(),
+                        expires_at: 3000,
+                    },
+                    epoch,
+                ))
+                .expect("refusing replacement login must not invalidate the saved refresh");
+        }
+    }
+
+    #[test]
+    fn fork_teardown_cancels_its_save_without_aborting_a_newer_refresh() {
+        use crate::services::connect::client::{
+            auth::AccessTokenResponse,
+            cache::{self as connect_cache, Account, CacheAccountAction},
+        };
+
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+        for session_ended in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = granted_fork_app(root.path(), Some(true));
+            let dir = app.datadir.network_directory(app.cache.chain());
+            std::fs::create_dir_all(dir.path()).unwrap();
+            let newer = AccessTokenResponse {
+                access_token: "newer-access".into(),
+                refresh_token: "newer-refresh".into(),
+                expires_at: 2000,
+            };
+            runtime
+                .block_on(connect_cache::update_connect_cache(
+                    &dir,
+                    &newer,
+                    "synthetic@example.invalid",
+                    CacheAccountAction::NewLogin,
+                ))
+                .unwrap();
+            let epoch = connect_cache::current_token_scrub_epoch(&dir);
+            let generation = app.panels.connect.account.session_generation();
+            let granted = app.panels.connect.account.features.clone();
+            let pending_save = app.update(Message::View(view::Message::ConnectAccount(
+                view::ConnectAccountMessage::FeaturesLoaded(granted, generation),
+            )));
+            let teardown = if session_ended {
+                Message::ConnectStream(
+                    crate::services::connect::grpc::ConnectStreamMessage::SessionEnded(
+                        "ended".into(),
+                    ),
+                )
+            } else {
+                Message::View(view::Message::ConnectAccount(
+                    view::ConnectAccountMessage::FeaturesLoaded(
+                        Some(
+                            serde_json::from_value(serde_json::json!({
+                                "plans": [], "bitcoin_blake2b_enabled": false,
+                            }))
+                            .unwrap(),
+                        ),
+                        generation,
+                    ),
+                ))
+            };
+            fork_task_outputs(app.update(teardown));
+            let outputs = fork_task_outputs(pending_save);
+            assert!(
+                outputs.iter().any(|message| matches!(
+                    message,
+                    Message::ConnectServedSessionSaved { saved: false, .. }
+                )),
+                "the ending Cube's pending save must be cancelled"
+            );
+            assert_eq!(
+                Account::from_cache(&dir, "synthetic@example.invalid")
+                    .unwrap()
+                    .unwrap()
+                    .tokens
+                    .access_token,
+                "newer-access",
+            );
+            let refreshed = AccessTokenResponse {
+                access_token: "rotated-access".into(),
+                refresh_token: "rotated-refresh".into(),
+                expires_at: 3000,
+            };
+            runtime
+                .block_on(connect_cache::persist_refreshed_tokens_with_scrub_epoch(
+                    &dir,
+                    "synthetic@example.invalid",
+                    "newer-refresh",
+                    &refreshed,
+                    epoch,
+                ))
+                .expect("fork teardown must not abort the newer saved session's refresh");
+        }
+    }
+
     /// Both Bitcoin Blake2b teardowns drop the same state a Bitcoin sign-out
     /// does, including the gRPC address, endpoint, device id, stream status
     /// and renewal state they used to leave set, and their own token.
@@ -13632,7 +15481,9 @@ pub(crate) mod tests {
         let mut app = fork_app(&root, true);
         app.cache.datadir_path = CoincubeDirectory::new(root.clone());
         seed_connect_session_state(&mut app);
-        app.revoke_local_connect_services();
+        app.revoke_local_connect_services(
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession,
+        );
         assert_connect_session_state_cleared(&app);
         assert!(app.connect_auth.is_none());
         assert!(app.fork_connect_client.is_none());
@@ -13640,7 +15491,9 @@ pub(crate) mod tests {
         let mut app = fork_app(&root, true);
         app.cache.datadir_path = CoincubeDirectory::new(root.clone());
         seed_connect_session_state(&mut app);
-        app.invalidate_fork_session();
+        app.invalidate_fork_session(
+            crate::app::state::connect::ConnectSessionEndMode::PreserveSavedSession,
+        );
         assert_connect_session_state_cleared(&app);
         assert!(app.connect_auth.is_none());
         assert!(app.fork_connect_client.is_none());
@@ -13887,6 +15740,7 @@ pub(crate) mod tests {
                 ),
                 generation,
                 0,
+                crate::services::duress::active_enrollment_revision(),
             );
             let messages = if features_first {
                 [features, checked]
@@ -14583,7 +16437,6 @@ pub(crate) mod tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: None,
             pending_rescan: pending,
             keychain_keys_recorded: false,
@@ -15440,117 +17293,61 @@ pub(crate) mod tests {
         ));
     }
 
-    /// A failed enrollment must not claim "no changes were kept" when a marker
-    /// survived the rollback. That marker is a live wipe trigger on a Cube whose
-    /// owner has been told nothing happened.
     #[test]
-    fn a_failed_rollback_is_reported_not_swallowed() {
-        let root = TempRoot::new("rollback-report");
+    fn rollback_restores_the_previous_encrypted_slot_and_pin() {
+        let root = TempRoot::new("rollback-ciphertext");
         let mut cube = cube("cube-a", "Primary", Network::Bitcoin);
         arm_duress(root.path(), &mut cube, "8765");
-        let marker_name = cube.duress_slot_file.clone().expect("recorded name");
-
-        let armed = vec![ArmedMarker {
-            root: root.path().to_path_buf(),
-            cube_id: cube.id.clone(),
-            cube_name: cube.name.clone(),
-            network: crate::chain::ChainId::Bitcoin,
-            file_name: marker_name.clone(),
-            reused_slot: false,
-        }];
-
-        // Happy path: the marker comes off, and the message says so.
-        let still_armed = rollback_duress_markers(&armed);
-        assert!(still_armed.is_empty());
-        // The slot survives as a decoy — rollback must not take this Cube
-        // from two blobs to one, which would both undo 6b's shape and flag
-        // the Cube where enrolment failed.
-        assert!(
-            crate::services::unlock::marker::exists(
-                root.path(),
-                Network::Bitcoin,
-                Some(marker_name.as_str())
-            ),
-            "rollback deleted the slot instead of overwriting it with a decoy"
-        );
-        assert!(
-            !crate::services::unlock::marker::verify(
-                root.path(),
-                Network::Bitcoin,
-                &cube.id,
-                Some(marker_name.as_str()),
-                "8765",
-                None,
-            ),
-            "the duress PIN still opens the slot after rollback — the wipe trigger is live"
-        );
-        let msg = describe_rollback("Couldn't arm.".to_string(), still_armed, Vec::new());
-        assert!(msg.contains("No changes were kept"), "{}", msg);
-        assert!(!msg.contains("WARNING"), "{}", msg);
-
-        // Failure path: whatever the cause, the user is told which Cube is still
-        // armed and what that PIN will now do.
-        let msg = describe_rollback(
-            "Couldn't arm.".to_string(),
-            vec!["Primary".to_string()],
-            Vec::new(),
-        );
-        assert!(msg.contains("Primary"), "the Cube must be named: {}", msg);
-        assert!(msg.contains("erase this device"), "{}", msg);
-        assert!(
-            !msg.contains("No changes were kept"),
-            "the message still claims nothing was kept: {}",
-            msg
-        );
+        let marker = ArmedMarker::snapshot(root.path(), &cube).unwrap();
+        let path =
+            crate::services::unlock::marker::path(root.path(), cube.network, &marker.file_name);
+        let original = std::fs::read(&path).unwrap();
+        crate::services::unlock::marker::write(
+            root.path(),
+            cube.network,
+            &cube.id,
+            &marker.file_name,
+            "4321",
+            None,
+        )
+        .unwrap();
+        // A sync error after the restore rename must propagate even when
+        // reading the ciphertext back already returns the original bytes.
+        let failed = marker.restore(|slot| {
+            assert_eq!(std::fs::read(slot).unwrap(), original);
+            Err(std::io::Error::other("parent sync failed"))
+        });
+        assert!(failed.is_err());
+        let restored =
+            rollback_duress_arming_error(root.path(), "Arm failed.".into(), false, &[marker], None);
+        assert!(restored.contains("No changes were kept"));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert!(crate::services::unlock::marker::verify(
+            root.path(),
+            cube.network,
+            &cube.id,
+            cube.duress_slot_file.as_deref(),
+            "8765",
+            None
+        ));
     }
 
-    /// A failed **re-**enrolment has already overwritten the old marker, so the
-    /// previously enrolled duress PIN is dead and rollback cannot bring it back.
-    /// Saying "no changes were kept" there would leave the owner believing a PIN
-    /// still wipes their device when it does not.
     #[test]
-    fn a_failed_reenrolment_admits_the_old_duress_pin_is_gone() {
-        let marker = |name: &str, reused: bool| ArmedMarker {
-            root: std::path::PathBuf::from("/nonexistent"),
-            cube_id: format!("id-{name}"),
-            cube_name: name.to_string(),
-            network: crate::chain::ChainId::Bitcoin,
-            file_name: "slot".to_string(),
-            reused_slot: reused,
-        };
-
-        // Never enrolled: since 6b the reused slot held a decoy, so overwriting
-        // it cost nothing. Warning here would invent a lost PIN.
-        assert!(prior_pin_deactivated(false, &[marker("Primary", true)]).is_empty());
-        // Enrolled, but this Cube's slot was minted by this attempt — its old
-        // state is whatever a fresh rollback decoy is.
-        assert!(prior_pin_deactivated(true, &[marker("Primary", false)]).is_empty());
-
-        let lost = prior_pin_deactivated(true, &[marker("Primary", true)]);
-        assert_eq!(lost, vec!["Primary".to_string()]);
-
-        // Markers all rolled back cleanly — but "no changes were kept" is still
-        // false, because the old duress PIN went with them.
-        let msg = describe_rollback("Couldn't arm.".to_string(), Vec::new(), lost.clone());
-        assert!(
-            !msg.contains("No changes were kept"),
-            "the old duress PIN is gone, so nothing-was-kept is a lie: {}",
-            msg
-        );
-        assert!(msg.contains("Primary"), "the Cube must be named: {}", msg);
-        assert!(
-            msg.contains("previous duress PIN no longer works"),
-            "{}",
-            msg
-        );
-
-        // Both failures at once: the live trigger and the dead old PIN.
-        let msg = describe_rollback("Couldn't arm.".to_string(), vec!["Other".to_string()], lost);
-        assert!(msg.contains("erase this device"), "{}", msg);
-        assert!(
-            msg.contains("previous duress PIN no longer works"),
-            "{}",
-            msg
+    fn failed_slot_restore_keeps_status_unknown_and_offers_regular_pin_recovery() {
+        let root = TempRoot::new("rollback-failure");
+        let mut cube = cube("cube-a", "Primary", Network::Bitcoin);
+        arm_duress(root.path(), &mut cube, "8765");
+        let marker = ArmedMarker::snapshot(root.path(), &cube).unwrap();
+        let path =
+            crate::services::unlock::marker::path(root.path(), cube.network, &marker.file_name);
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let msg =
+            rollback_duress_arming_error(root.path(), "Arm failed.".into(), false, &[marker], None);
+        assert!(msg.contains("Primary"));
+        assert!(msg.contains("regular unlock credentials"));
+        assert_eq!(
+            local_duress_arm_status(root.path()),
+            LocalDuressArmStatus::Unknown
         );
     }
 
@@ -15667,6 +17464,58 @@ pub(crate) mod tests {
     }
 }
 
+/// Lets a test hold an enrollment between arming the Cubes and recording
+/// `enrolled`, the window a crash's orphan check must not mistake for one.
+#[cfg(test)]
+pub(crate) mod persist_seam {
+    use std::path::{Path, PathBuf};
+    use tokio::sync::oneshot;
+
+    /// Where an enrollment pauses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        /// Its preflight has passed and nothing is written yet.
+        Preflighted,
+        /// Its Cubes are armed and the enrollment is not recorded yet.
+        Armed,
+    }
+
+    type Seam = (PathBuf, At, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static SEAMS: std::sync::Mutex<Vec<Seam>> = std::sync::Mutex::new(Vec::new());
+
+    /// Pauses the next enrollment persisted under `root` once its Cubes are
+    /// armed. The returned receiver fires when it gets there; it resumes when
+    /// the returned sender fires (or is dropped).
+    pub(crate) fn install(root: &Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        install_at(root, At::Armed)
+    }
+
+    /// Like [`install`], pausing at `at`.
+    pub(crate) fn install_at(root: &Path, at: At) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        SEAMS
+            .lock()
+            .unwrap()
+            .push((root.to_path_buf(), at, reached, resume));
+        (reached_rx, resume_tx)
+    }
+
+    pub(super) async fn pause(root: &Path, at: At) {
+        let seam = {
+            let mut seams = SEAMS.lock().unwrap();
+            seams
+                .iter()
+                .position(|(path, seam_at, ..)| path == root && *seam_at == at)
+                .map(|at| seams.swap_remove(at))
+        };
+        if let Some((_, _, reached, resume)) = seam {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod duress_chain_identity_tests {
     //! Duress arm/disarm across a datadir that holds a Cube on a chain this
@@ -15711,6 +17560,83 @@ mod duress_chain_identity_tests {
             serde_json::to_vec_pretty(&settings).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn unreadable_network_dir_returns_err_and_unknown_arm_status() {
+        let root = temp_root("unreadable-network-dir");
+        let pin = runtime_distinct_pins(1).pop().unwrap();
+        let (cube, _) =
+            pin_protected_cube(&root, "armed-cube-1", "Armed Cube", ChainId::Bitcoin, &pin);
+        write_settings(&root, "bitcoin", vec![cube]);
+        DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            armed_cube_ids: vec!["armed-cube-1".to_string()],
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        let bitcoin_dir = root.join("bitcoin");
+        let bitcoin_settings = bitcoin_dir.join(SETTINGS_FILE_NAME);
+
+        // Deterministic injection: `PermissionDenied` on `settings.json`
+        // metadata must surface `Err` rather than silently skipping `bitcoin/`.
+        let injected = duress_enroll_network_dirs_with(&root, |p| {
+            if p == bitcoin_settings {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected metadata permission denied",
+                ))
+            } else {
+                std::fs::metadata(p)
+            }
+        });
+        assert!(
+            injected.is_err(),
+            "duress_enroll_network_dirs_with must surface metadata PermissionDenied"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestorePerms(PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+
+            let _restore = RestorePerms(bitcoin_dir.clone());
+            std::fs::set_permissions(&bitcoin_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Guard against root / Linux `CAP_DAC_OVERRIDE` where chmod 0o000
+            // still permits `metadata()`.
+            if std::fs::metadata(&bitcoin_settings).is_err() {
+                assert!(
+                    duress_enroll_network_dirs(&root).is_err(),
+                    "duress_enroll_network_dirs must surface metadata PermissionDenied instead of skipping the directory"
+                );
+                assert_eq!(
+                    local_duress_arm_status(&root),
+                    LocalDuressArmStatus::Unknown,
+                    "inaccessible network dir holding an armed Cube must resolve to Unknown, never Unarmed"
+                );
+            }
+            drop(_restore);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A Cube record on `chain`, armed exactly as enrollment arms one: a real
@@ -15764,6 +17690,21 @@ mod duress_chain_identity_tests {
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    /// [`persist_duress_enrollment_in_session`] with no session to watch, for
+    /// the tests of the persist itself. Here, and not beside it under its
+    /// own `cfg(test)`: `the_copy_messages_are_translated` reads this file's
+    /// production code as everything above its first `cfg(test)` item.
+    async fn persist_duress_enrollment(
+        datadir: CoincubeDirectory,
+        duress_pin: zeroize::Zeroizing<String>,
+        duress_code: zeroize::Zeroizing<String>,
+        account_id: Option<String>,
+    ) -> Result<(), String> {
+        persist_duress_enrollment_in_session(datadir, duress_pin, duress_code, account_id, None)
+            .await
+            .map(|_| ())
     }
 
     /// The reviewer's case: a Bitcoin Cube armed in `bitcoin/`, and a Cube on a
@@ -15912,9 +17853,9 @@ mod duress_chain_identity_tests {
     #[test]
     fn enrolling_again_clears_a_pending_duress_off_notice() {
         let root = temp_root("re-enrol");
-        let mut bitcoin =
-            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
-        bitcoin.created_at = 1_700_000_000;
+        let pins = runtime_distinct_pins(2);
+        let (real_pin, duress_pin) = (&pins[0], &pins[1]);
+        let (bitcoin, _) = pin_protected_cube(&root, "btc", "btc", ChainId::Bitcoin, real_pin);
         write_settings(&root, "bitcoin", vec![bitcoin]);
         DuressLocalState {
             migration_disarm_notice: true,
@@ -15925,7 +17866,7 @@ mod duress_chain_identity_tests {
 
         block_on(persist_duress_enrollment(
             CoincubeDirectory::new(root.clone()),
-            zeroize::Zeroizing::new("4321".to_string()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
             zeroize::Zeroizing::new("code".to_string()),
             None,
         ))
@@ -15937,6 +17878,426 @@ mod duress_chain_identity_tests {
             !st.migration_disarm_notice,
             "a re-enrolled device would be told its duress PIN no longer works"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A reconcile that runs while an enrollment is being persisted (here a
+    /// sibling tab's sign-in check, during the seconds of Argon2 per Cube)
+    /// sees `arming && !enrolled`, exactly what a crash leaves. It must wait
+    /// for the enrollment instead of disarming the Cubes under it, which would
+    /// leave the device recorded as enrolled with no live duress PIN.
+    #[test]
+    fn a_reconcile_waits_for_an_enrollment_being_persisted() {
+        for disarm_reconcile in [false, true] {
+            let root = temp_root("serialized");
+            let pins = runtime_distinct_pins(2);
+            let (real_pin, duress_pin) = (&pins[0], &pins[1]);
+            let (bitcoin, _) = pin_protected_cube(&root, "btc", "btc", ChainId::Bitcoin, real_pin);
+            write_settings(&root, "bitcoin", vec![bitcoin]);
+            let (reached, resume) = persist_seam::install(&root);
+
+            block_on(async {
+                let datadir = CoincubeDirectory::new(root.clone());
+                let persist = tokio::spawn(persist_duress_enrollment(
+                    datadir.clone(),
+                    zeroize::Zeroizing::new(duress_pin.clone()),
+                    zeroize::Zeroizing::new("code".to_string()),
+                    Some("acct-1".to_string()),
+                ));
+                reached.await.expect("the enrollment reaches the seam");
+                let mid = DuressLocalState::load(&root).unwrap();
+                assert!(mid.arming && !mid.enrolled);
+
+                // The disarm reconcile runs for an account the server reports
+                // as not enrolled: here another account's sign-in.
+                let reconcile = if disarm_reconcile {
+                    let seen = crate::services::duress::enrollment_revision(&root);
+                    tokio::spawn(reconcile_duress_disarm(datadir, "acct-2".to_string(), seen))
+                } else {
+                    tokio::spawn(reconcile_duress_orphan(datadir))
+                };
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !reconcile.is_finished(),
+                    "the reconcile ran inside the enrollment (disarm: {})",
+                    disarm_reconcile
+                );
+
+                resume.send(()).unwrap();
+                persist.await.unwrap().expect("the enrollment completes");
+                assert_eq!(reconcile.await.unwrap(), Ok(false));
+            });
+
+            let st = DuressLocalState::load(&root).unwrap();
+            assert!(st.enrolled && !st.arming);
+            assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+            let settings: Settings = serde_json::from_slice(
+                &std::fs::read(root.join("bitcoin").join(SETTINGS_FILE_NAME)).unwrap(),
+            )
+            .unwrap();
+            let cube = &settings.cubes[0];
+            assert!(
+                crate::services::unlock::marker::verify(
+                    &root,
+                    ChainId::Bitcoin,
+                    &cube.id,
+                    cube.duress_slot_file.as_deref(),
+                    duress_pin,
+                    None,
+                ),
+                "the duress PIN no longer opens the Cube (disarm: {})",
+                disarm_reconcile
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A sibling tab's sign-in read "not enrolled" for this same account just
+    /// before Home enrolled it, and its reconcile then waited for that
+    /// enrollment to be persisted. The server's answer is older than the
+    /// enrollment it would disarm, so the reconcile leaves it armed, as it
+    /// does for a read taken while the enrollment was still being persisted.
+    /// One whose read came after the enrollment still disarms it.
+    #[test]
+    fn a_disarm_read_before_an_enrollment_of_the_same_account_leaves_it_armed() {
+        let root = temp_root("stale-disarm");
+        let pins = runtime_distinct_pins(2);
+        let (real_pin, duress_pin) = (&pins[0], &pins[1]);
+        let (bitcoin, _) = pin_protected_cube(&root, "btc", "btc", ChainId::Bitcoin, real_pin);
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let duress_pin_opens = || {
+            let settings: Settings = serde_json::from_slice(
+                &std::fs::read(root.join("bitcoin").join(SETTINGS_FILE_NAME)).unwrap(),
+            )
+            .unwrap();
+            let cube = &settings.cubes[0];
+            crate::services::unlock::marker::verify(
+                &root,
+                ChainId::Bitcoin,
+                &cube.id,
+                cube.duress_slot_file.as_deref(),
+                duress_pin,
+                None,
+            )
+        };
+
+        let read_before = crate::services::duress::enrollment_revision(&root);
+        block_on(persist_duress_enrollment(
+            datadir.clone(),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            zeroize::Zeroizing::new("code".to_string()),
+            Some("acct-1".to_string()),
+        ))
+        .expect("the enrollment completes");
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir.clone(),
+                "acct-1".to_string(),
+                read_before,
+            )),
+            Ok(false)
+        );
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        assert!(
+            duress_pin_opens(),
+            "the duress PIN no longer opens the Cube"
+        );
+
+        // A read taken while an enrollment is still being persisted is just
+        // as old: the revision moves when the enrollment ends.
+        let (reached, resume) = persist_seam::install(&root);
+        let read_during = block_on(async {
+            let persist = tokio::spawn(persist_duress_enrollment(
+                datadir.clone(),
+                zeroize::Zeroizing::new(duress_pin.clone()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+            ));
+            reached.await.expect("the enrollment reaches the seam");
+            let read_during = crate::services::duress::enrollment_revision(&root);
+            resume.send(()).unwrap();
+            persist.await.unwrap().expect("the enrollment completes");
+            read_during
+        });
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir.clone(),
+                "acct-1".to_string(),
+                read_during,
+            )),
+            Ok(false)
+        );
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        assert!(
+            duress_pin_opens(),
+            "the duress PIN no longer opens the Cube after a read mid-enrollment"
+        );
+
+        let read_after = crate::services::duress::enrollment_revision(&root);
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir,
+                "acct-1".to_string(),
+                read_after
+            )),
+            Ok(true)
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!duress_pin_opens());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An enrollment that fails records none, so it does not make a disable
+    /// read before it look older than this device's enrollment. Here the
+    /// account is enrolled, a second enrollment is refused (a Cube sits on a
+    /// chain this build cannot run), and the disable the server reported
+    /// before it still disarms.
+    #[test]
+    fn a_failed_enrollment_does_not_hold_back_a_disable_read_before_it() {
+        let root = temp_root("failed-enrol");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        enrolled_state(&root);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let read_before = crate::services::duress::enrollment_revision(&root);
+
+        // A dormant-chain Cube appears: the enrollment is refused whole.
+        let mut fork = CubeSettings::new_with_raw_id(
+            "fork".to_string(),
+            "fork".to_string(),
+            ChainId::BitcoinBlake2b,
+        );
+        fork.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin-blake2b", vec![fork]);
+        block_on(persist_duress_enrollment(
+            datadir.clone(),
+            zeroize::Zeroizing::new("4321".to_string()),
+            zeroize::Zeroizing::new("code".to_string()),
+            Some("acct-1".to_string()),
+        ))
+        .expect_err("the enrollment is refused");
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            read_before,
+            "a failed enrollment moved the revision"
+        );
+
+        // The Cube is gone again; the disable read before all this applies.
+        std::fs::remove_dir_all(root.join("bitcoin-blake2b")).unwrap();
+        assert_eq!(
+            block_on(reconcile_duress_disarm(
+                datadir,
+                "acct-1".to_string(),
+                read_before
+            )),
+            Ok(true)
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two reconciles hold the same read of one disable (the stream's event
+    /// and a sign-in check, say). The first fails; the second must still
+    /// disarm. A failed disarm that moved the revision would make the second
+    /// keep the enrollment, and its duress PIN would stay live.
+    #[test]
+    fn a_failed_disarm_is_retried_by_a_reconcile_holding_the_same_read() {
+        let root = temp_root("failed-disarm");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        let fork = armed_cube(&root, "fork", ChainId::BitcoinBlake2b, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        write_settings(&root, "bitcoin-blake2b", vec![fork]);
+        enrolled_state(&root);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let seen = crate::services::duress::enrollment_revision(&root);
+
+        // Refused by the preflight: a Cube on a chain this build cannot run.
+        block_on(reconcile_duress_disarm(
+            datadir.clone(),
+            "acct-1".to_string(),
+            seen,
+        ))
+        .expect_err("the first disarm fails");
+        assert!(DuressLocalState::load(&root).unwrap().enrolled);
+
+        std::fs::remove_dir_all(root.join("bitcoin-blake2b")).unwrap();
+        assert_eq!(
+            block_on(reconcile_duress_disarm(datadir, "acct-1".to_string(), seen)),
+            Ok(true),
+            "the failed disarm blocked its own retry"
+        );
+        assert!(!DuressLocalState::load(&root).unwrap().enrolled);
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The user finishes the wizard, and the enrollment waits for another
+    /// duress operation to release the lock. They sign out during the wait.
+    /// The completion was checked against its session before the wait began,
+    /// so the enrollment asks again once it holds the lock, and writes
+    /// nothing: no breadcrumb, no marker, no account recorded. With the
+    /// session still there, the same call enrolls.
+    #[test]
+    fn an_enrollment_whose_session_ended_while_it_waited_writes_nothing() {
+        use crate::app::state::connect::account::SessionWatch;
+
+        let root = temp_root("enrol-after-sign-out");
+        let pins = runtime_distinct_pins(2);
+        let (real_pin, duress_pin) = (&pins[0], &pins[1]);
+        let (bitcoin, _) = pin_protected_cube(&root, "btc", "btc", ChainId::Bitcoin, real_pin);
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let before = snapshot(&root);
+        let revision = crate::services::duress::enrollment_revision(&root);
+        let enroll = |session: SessionWatch| {
+            persist_duress_enrollment_in_session(
+                datadir.clone(),
+                zeroize::Zeroizing::new(duress_pin.clone()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+                Some(session),
+            )
+        };
+
+        let (session, changes) = SessionWatch::detached();
+        let outcome = block_on(async {
+            let operation = crate::services::duress::lock_operation().await;
+            let persist = tokio::spawn(enroll(session));
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!persist.is_finished(), "the enrollment did not wait");
+            // The user signs out.
+            changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(operation);
+            persist.await.unwrap()
+        });
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(snapshot(&root), before, "the enrollment wrote something");
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            revision
+        );
+
+        let (session, _changes) = SessionWatch::detached();
+        assert_eq!(block_on(enroll(session)), Ok(true));
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.account_id.as_deref(), Some("acct-1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The session can also end during the preflight, which checks the
+    /// duress PIN against every Cube and takes about a second for each. That
+    /// is before the first write, so the enrollment still writes nothing.
+    #[test]
+    fn an_enrollment_whose_session_ended_during_its_preflight_writes_nothing() {
+        use crate::app::state::connect::account::SessionWatch;
+
+        let root = temp_root("enrol-sign-out-preflight");
+        let mut bitcoin =
+            CubeSettings::new_with_raw_id("btc".to_string(), "btc".to_string(), ChainId::Bitcoin);
+        bitcoin.created_at = 1_700_000_000;
+        write_settings(&root, "bitcoin", vec![bitcoin]);
+        let datadir = CoincubeDirectory::new(root.clone());
+        let before = snapshot(&root);
+        let revision = crate::services::duress::enrollment_revision(&root);
+
+        let (session, changes) = SessionWatch::detached();
+        let (reached, resume) = persist_seam::install_at(&root, persist_seam::At::Preflighted);
+        let outcome = block_on(async {
+            let persist = tokio::spawn(persist_duress_enrollment_in_session(
+                datadir.clone(),
+                zeroize::Zeroizing::new("4321".to_string()),
+                zeroize::Zeroizing::new("code".to_string()),
+                Some("acct-1".to_string()),
+                Some(session),
+            ));
+            reached
+                .await
+                .expect("the enrollment never passed its preflight");
+            // The user signs out.
+            changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = resume.send(());
+            persist.await.unwrap()
+        });
+        assert_eq!(outcome, Ok(false));
+        // The PIN check leaves its throttle's lock file, which is empty and
+        // says nothing about duress.
+        let mut after = snapshot(&root);
+        after.retain(|(path, _)| !path.ends_with("unlock-throttle.lock"));
+        assert_eq!(after, before, "the enrollment wrote something");
+        assert_eq!(
+            DuressLocalState::load(&root).unwrap(),
+            DuressLocalState::default()
+        );
+        assert_eq!(
+            crate::services::duress::enrollment_revision(&root),
+            revision
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A remote lock is written without waiting for a duress operation, so
+    /// one can commit while a disarm is clearing Cubes. The disarm's state
+    /// reset, which comes last, must not take the lock with it: the device
+    /// would relaunch unlocked under a lock the server still holds.
+    #[test]
+    fn a_disarm_leaves_a_remote_lock_written_during_it() {
+        let root = temp_root("disarm-remote-lock");
+        let main = armed_cube(&root, "main", ChainId::Bitcoin, "8765");
+        write_settings(&root, "bitcoin", vec![main.clone()]);
+        enrolled_state(&root);
+        // The lock another account's stream raised, as its task writes it.
+        let mut st = DuressLocalState::load(&root).unwrap();
+        st.active = true;
+        st.record_remote_lock_account(Some("acct-7".to_string()), None);
+        st.save(&root).unwrap();
+
+        block_on(clear_duress_enrollment(CoincubeDirectory::new(
+            root.clone(),
+        )))
+        .expect("the disarm completes");
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(!st.enrolled && st.account_id.is_none());
+        assert!(st.duress_code.is_none());
+        assert!(st.active, "the disarm unlocked the device");
+        assert_eq!(st.lock_account(), Some("acct-7"));
+        assert!(!crate::services::unlock::marker::verify(
+            &root,
+            ChainId::Bitcoin,
+            &main.id,
+            main.duress_slot_file.as_deref(),
+            "8765",
+            None,
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -15977,6 +18338,7 @@ mod duress_chain_identity_tests {
         let err = block_on(reconcile_duress_disarm(
             CoincubeDirectory::new(root.clone()),
             "acct-1".to_string(),
+            crate::services::duress::enrollment_revision(&root),
         ))
         .expect_err("disarm reconcile must refuse");
         assert_eq!(err, DURESS_DORMANT_CHAIN_MSG);
@@ -16000,7 +18362,6 @@ mod duress_chain_identity_tests {
             root.clone(),
         )))
         .expect("ordinary disarm");
-
         for (cube, chain) in [(&main, ChainId::Bitcoin), (&sig, ChainId::Signet)] {
             assert!(cube.has_duress_slot(&root), "slot kept for {}", cube.id);
             assert!(
@@ -16020,6 +18381,714 @@ mod duress_chain_identity_tests {
             DuressLocalState::load(&root).unwrap(),
             DuressLocalState::default()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn runtime_distinct_pins(count: usize) -> Vec<String> {
+        let mut seed = uuid::Uuid::new_v4().as_u128();
+        let mut pins: Vec<String> = Vec::with_capacity(count);
+        while pins.len() < count {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let candidate = format!("{:04}", (seed % 9000) + 1000);
+            if pins
+                .iter()
+                .all(|existing| !crate::services::duress::enroll::too_similar(&candidate, existing))
+            {
+                pins.push(candidate);
+            }
+        }
+        pins
+    }
+
+    fn pin_protected_cube(
+        root: &Path,
+        id: &str,
+        name: &str,
+        chain: ChainId,
+        pin: &str,
+    ) -> (CubeSettings, coincube_core::signer::MasterSigner) {
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+        let signer = coincube_core::signer::MasterSigner::generate(chain.bitcoin_network())
+            .expect("generate signer");
+        let fp = signer.fingerprint(&secp);
+        signer
+            .store_encrypted_for_chain(root, chain, &secp, None, pin, id, None)
+            .expect("store encrypted seed");
+        let mut cube = CubeSettings::new_with_raw_id(id.to_string(), name.to_string(), chain);
+        cube.created_at = 1_700_000_000;
+        cube.master_signer_fingerprint = Some(fp);
+        (cube, signer)
+    }
+
+    #[test]
+    fn resolve_decoy_mnemonic_validates_inventory_and_pin_requirements() {
+        let root = temp_root("resolve-decoy");
+        let pins = runtime_distinct_pins(3);
+        let (real_pin, decoy_pin, duress_pin) = (&pins[0], &pins[1], &pins[2]);
+
+        let (decoy_cube, decoy_signer) = pin_protected_cube(
+            &root,
+            "decoy-1",
+            "Everyday Spark",
+            ChainId::Bitcoin,
+            decoy_pin,
+        );
+        let (real_cube, _real_signer) =
+            pin_protected_cube(&root, "real-1", "Family Vault", ChainId::Bitcoin, real_pin);
+        let mut passkey_cube = CubeSettings::new_with_raw_id(
+            "passkey-1".to_string(),
+            "Passkey Cube".to_string(),
+            ChainId::Bitcoin,
+        );
+        passkey_cube.passkey_metadata = Some(crate::app::settings::PasskeyMetadata {
+            credential_id: "synthetic-cred".to_string(),
+            rp_id: "coincube.io".to_string(),
+            created_at: 1_700_000_000,
+            label: None,
+        });
+        let no_seed_cube = CubeSettings::new_with_raw_id(
+            "noseed-1".to_string(),
+            "Remote Only".to_string(),
+            ChainId::Bitcoin,
+        );
+
+        // Single-Cube inventory is refused (must have at least one Real Cube).
+        write_settings(&root, "bitcoin", vec![decoy_cube.clone()]);
+        let err = resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, duress_pin)
+            .expect_err("single cube must be refused");
+        assert!(
+            err.contains("at least one other PIN-protected Cube"),
+            "{}",
+            err
+        );
+
+        // Full inventory with Real + Decoy + Passkey + No-seed Cubes.
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![
+                decoy_cube.clone(),
+                real_cube.clone(),
+                passkey_cube.clone(),
+                no_seed_cube.clone(),
+            ],
+        );
+
+        // Unknown Decoy Cube ID is refused.
+        assert!(
+            resolve_decoy_mnemonic_blocking(&root, "missing-id", decoy_pin, duress_pin).is_err()
+        );
+
+        // Duress PIN too close / identical to Decoy PIN is refused.
+        assert!(
+            resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, decoy_pin).is_err()
+        );
+        let reversed: String = decoy_pin.chars().rev().collect();
+        assert!(
+            resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, &reversed).is_err()
+        );
+
+        // Passkey-only Cube is refused with clear guidance.
+        let err = resolve_decoy_mnemonic_blocking(&root, &passkey_cube.id, decoy_pin, duress_pin)
+            .expect_err("passkey cube must be refused");
+        assert!(err.contains("passkey"), "{}", err);
+
+        // No-local-seed Cube is refused.
+        let err = resolve_decoy_mnemonic_blocking(&root, &no_seed_cube.id, decoy_pin, duress_pin)
+            .expect_err("no-seed cube must be refused");
+        assert!(err.contains("local PIN-protected seed"), "{}", err);
+
+        // Wrong Decoy PIN is refused.
+        let err = resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, real_pin, duress_pin)
+            .expect_err("wrong decoy PIN must be refused");
+        assert!(err.contains("Everyday Spark"), "{}", err);
+
+        // Valid Decoy PIN returns the exact Decoy Cube mnemonic.
+        let resolved =
+            resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, duress_pin)
+                .expect("valid decoy resolves mnemonic");
+        assert_eq!(resolved.as_str(), decoy_signer.mnemonic_str().as_str());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decoy_enrollment_arms_real_cubes_disarms_decoy_and_updates_arm_status() {
+        let root = temp_root("decoy-enrol");
+        // The fifth PIN is the "different duress PIN" for the re-arm check
+        // below. Drawing it from the same call guarantees it differs from the
+        // enrolled one.
+        let pins = runtime_distinct_pins(5);
+        let (real1_pin, real2_pin, decoy_pin, duress_pin) =
+            (&pins[0], &pins[1], &pins[2], &pins[3]);
+        let secp = coincube_core::miniscript::bitcoin::secp256k1::Secp256k1::new();
+
+        let (mut decoy_cube, decoy_signer) = pin_protected_cube(
+            &root,
+            "decoy-spark",
+            "Everyday Spark",
+            ChainId::Bitcoin,
+            decoy_pin,
+        );
+        let decoy_fp = decoy_signer.fingerprint(&secp);
+        // Simulate a prior legacy duress marker sitting on the chosen Decoy Cube.
+        let legacy_slot = crate::services::unlock::marker::new_file_name(decoy_cube.created_at);
+        crate::services::unlock::marker::write(
+            &root,
+            ChainId::Bitcoin,
+            &decoy_cube.id,
+            &legacy_slot,
+            duress_pin,
+            None,
+        )
+        .expect("write prior legacy marker");
+        decoy_cube.duress_slot_file = Some(legacy_slot);
+
+        let (real_cube, _real_signer) = pin_protected_cube(
+            &root,
+            "real-vault",
+            "Family Vault",
+            ChainId::Bitcoin,
+            real1_pin,
+        );
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), real_cube.clone()],
+        );
+
+        let code = crate::services::duress::enroll::generate_duress_code();
+        let persisted = block_on(persist_duress_enrollment_with_decoy_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            zeroize::Zeroizing::new(code),
+            Some("acct-v2".to_string()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: true,
+            }),
+            None,
+        ))
+        .expect("decoy enrollment persists");
+        assert!(persisted);
+
+        // Local state records Real Cube only, decoy metadata, and no arming breadcrumb.
+        let st = DuressLocalState::load(&root).unwrap();
+        assert!(st.enrolled);
+        assert_eq!(st.locally_armed, Some(true));
+        assert!(!st.arming);
+        assert_eq!(st.armed_cube_ids, vec!["real-vault".to_string()]);
+        assert_eq!(st.decoy_cube_id.as_deref(), Some("decoy-spark"));
+        assert!(st.scrub_real_vaults_on_decoy);
+        assert!(!st.decoy_session_active);
+        assert_eq!(st.account_id.as_deref(), Some("acct-v2"));
+        assert!(st.duress_code.is_some());
+
+        // Reload persisted settings and verify unlock outcomes on BOTH Cubes.
+        let net_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
+        let saved = Settings::from_file(&net_dir).unwrap();
+        let saved_real = saved.cubes.iter().find(|c| c.id == "real-vault").unwrap();
+        let saved_decoy = saved.cubes.iter().find(|c| c.id == "decoy-spark").unwrap();
+        assert!(saved_real.duress_slot_file.is_some());
+
+        // Entering the duress PIN on the Real Cube yields PinOutcome::DecoyUnlock
+        // with the exact Decoy Cube signer!
+        let real_loc = crate::services::unlock::CubeLocation::new(&root, saved_real);
+        match crate::services::unlock::unlock_blocking(&real_loc, duress_pin).unwrap() {
+            crate::services::unlock::PinOutcome::DecoyUnlock {
+                decoy_cube_id,
+                scrub,
+                signer,
+            } => {
+                let crate::services::unlock::DecoyScrubPolicy::CommittedScrub(id) = scrub else {
+                    panic!("expected a committed scrub enrollment");
+                };
+                assert!(crate::services::duress::slot_enrollment_committed(
+                    &root, id
+                ));
+                assert_eq!(decoy_cube_id, "decoy-spark");
+                assert_eq!(signer.fingerprint(&secp), decoy_fp);
+            }
+            other => panic!("expected DecoyUnlock on Real Cube, got {:?}", other),
+        }
+
+        // Entering the duress PIN on the Decoy Cube itself must NOT trigger
+        // duress (prior legacy marker was overwritten with an inert decoy).
+        let decoy_loc = crate::services::unlock::CubeLocation::new(&root, saved_decoy);
+        assert!(matches!(
+            crate::services::unlock::unlock_blocking(&decoy_loc, duress_pin).unwrap(),
+            crate::services::unlock::PinOutcome::Wrong
+        ));
+
+        // 1 armed Real Cube + 1 Decoy Cube => fully Armed (`has_unarmed_cubes: false`).
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+        let summary = local_duress_mode_summary(&root).expect("mode summary present");
+        assert_eq!(summary.decoy_cube_id.as_deref(), Some("decoy-spark"));
+        assert_eq!(summary.decoy_cube_name.as_deref(), Some("Everyday Spark"));
+        assert!(summary.scrub_real_vaults_on_decoy);
+
+        // Creating a 2nd Real Cube afterward flips `has_unarmed_cubes` to true.
+        let (real_cube_2, _) =
+            pin_protected_cube(&root, "real-2", "Second Vault", ChainId::Bitcoin, real2_pin);
+        let mut with_second = saved.cubes.clone();
+        with_second.push(real_cube_2.clone());
+        write_settings(&root, "bitcoin", with_second);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: true
+            }
+        );
+
+        // Re-arming via `arm_local_cubes_for_duress_in_session` with a
+        // DIFFERENT duress PIN is rejected (never silently rotates the armed
+        // PIN) and leaves the existing Real Cube's original slot intact.
+        let wrong_new_duress_pin = pins[4].clone();
+        let mismatch_err = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(wrong_new_duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            "acct-v2".to_string(),
+            st.duress_code.clone().unwrap(),
+            None,
+        ))
+        .expect_err("re-arming with a different duress PIN must be rejected");
+        assert!(
+            mismatch_err.contains("doesn't match the duress PIN already armed"),
+            "{}",
+            mismatch_err
+        );
+        // Original duress PIN still opens the existing Real Cube's decoy slot!
+        assert!(matches!(
+            crate::services::unlock::unlock_blocking(&real_loc, duress_pin).unwrap(),
+            crate::services::unlock::PinOutcome::DecoyUnlock { .. }
+        ));
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: true
+            }
+        );
+
+        // Re-arming via `arm_local_cubes_for_duress_in_session` with the
+        // EXISTING duress PIN arms BOTH Real Cubes while preserving existing
+        // `duress_code` and `account_id`.
+        let prior_encrypted_code = st.duress_code.clone();
+        let rearmed = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            "acct-v2".to_string(),
+            st.duress_code.clone().unwrap(),
+            None,
+        ))
+        .expect("re-arming new Real Cube with existing duress PIN succeeds");
+        assert!(rearmed);
+
+        let st_after = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st_after.duress_code, prior_encrypted_code);
+        assert_eq!(st_after.account_id.as_deref(), Some("acct-v2"));
+        assert_eq!(st_after.armed_cube_ids.len(), 2);
+        assert!(!st_after.armed_cube_ids.contains(&"decoy-spark".to_string()));
+        assert!(!st_after.scrub_real_vaults_on_decoy);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        // Deleting all Real Cubes leaving only the Decoy Cube resolves to Unarmed.
+        write_settings(&root, "bitcoin", vec![saved_decoy.clone()]);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_desktop_local_arm_preserves_device_code_and_fails_cleanly_on_bad_pin() {
+        let root = temp_root("second-desktop-arm");
+        let pins = runtime_distinct_pins(3);
+        let (real_pin, decoy_pin, duress_pin) = (&pins[0], &pins[1], &pins[2]);
+
+        let (decoy_cube, _) = pin_protected_cube(
+            &root,
+            "decoy-2nd",
+            "Travel Spark",
+            ChainId::Bitcoin,
+            decoy_pin,
+        );
+        let (real_cube, _) = pin_protected_cube(
+            &root,
+            "real-2nd",
+            "Primary Vault",
+            ChainId::Bitcoin,
+            real_pin,
+        );
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), real_cube.clone()],
+        );
+
+        // Simulate a 2nd desktop that registered a Connect device code for an
+        // already-enrolled account, so `locally_armed = Some(false)`.
+        let existing_code = crate::services::duress::enroll::generate_duress_code();
+        let key = crate::services::duress::cipher::DeviceKey::load_or_create(&root).unwrap();
+        let encrypted_code = key.encrypt(&existing_code).unwrap();
+        DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(false),
+            account_id: Some("acct-2nd".to_string()),
+            duress_code: Some(encrypted_code.clone()),
+            device_code_registered: true,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+        assert!(local_duress_mode_summary(&root).is_none());
+
+        // Wrong Decoy PIN fails preflight without mutating `locally_armed`.
+        let err = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(real_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            "acct-2nd".to_string(),
+            encrypted_code.clone(),
+            None,
+        ))
+        .expect_err("wrong decoy PIN must fail");
+        assert!(err.contains("Travel Spark"), "{}", err);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+
+        // Correct Decoy PIN arms the Real Cube without clobbering `duress_code`
+        // or `account_id`.
+        let armed = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            "acct-2nd".to_string(),
+            encrypted_code.clone(),
+            None,
+        ))
+        .expect("2nd desktop arming succeeds");
+        assert!(armed);
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st.locally_armed, Some(true));
+        assert_eq!(st.account_id.as_deref(), Some("acct-2nd"));
+        assert_eq!(st.duress_code, Some(encrypted_code));
+        assert_eq!(st.decoy_cube_id.as_deref(), Some("decoy-2nd"));
+        assert_eq!(st.armed_cube_ids, vec!["real-2nd".to_string()]);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_desktop_local_arm_requires_acknowledgment_of_held_code() {
+        let root = temp_root("second-desktop-missing-code");
+        let pins = runtime_distinct_pins(3);
+        let (real_pin, decoy_pin, duress_pin) = (&pins[0], &pins[1], &pins[2]);
+
+        let (decoy_cube, _) = pin_protected_cube(
+            &root,
+            "decoy-fresh",
+            "Travel Spark",
+            ChainId::Bitcoin,
+            decoy_pin,
+        );
+        let (real_cube, _) = pin_protected_cube(
+            &root,
+            "real-fresh",
+            "Primary Vault",
+            ChainId::Bitcoin,
+            real_pin,
+        );
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), real_cube.clone()],
+        );
+
+        // Holding a code before a failed registration must leave every slot untouched.
+        let fresh_code = crate::services::duress::enroll::generate_duress_code();
+        let key = crate::services::duress::cipher::DeviceKey::load_or_create(&root).unwrap();
+        let mut state = DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(false),
+            account_id: Some("acct-fresh".to_string()),
+            duress_code: Some(key.encrypt(&fresh_code).unwrap()),
+            ..Default::default()
+        };
+        state.save(&root).unwrap();
+        let err = block_on(arm_local_cubes_for_duress_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            "acct-fresh".to_string(),
+            state.duress_code.clone().unwrap(),
+            None,
+        ))
+        .expect_err("2nd desktop arming without registered device duress code must fail");
+        assert!(err.contains("COINCUBE Connect"), "{}", err);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+
+        // Connect confirms the same held code; arming preserves it.
+        state.device_code_registered = true;
+        state.save(&root).unwrap();
+        let stale_registration = DuressStateCodeUpdate::LocalArm {
+            account_id: "acct-fresh".into(),
+            registered_code: "previous encrypted code".into(),
+        };
+        assert!(persist_duress_local_state(
+            &root,
+            &stale_registration,
+            vec![real_cube.id.clone()],
+            Some(decoy_cube.id.clone()),
+            SlotEnrollment {
+                id: uuid::Uuid::new_v4(),
+                scrub: true
+            }
+        )
+        .is_err());
+        assert_eq!(DuressLocalState::load(&root).unwrap(), state);
+        let arm = || {
+            block_on(arm_local_cubes_for_duress_in_session(
+                CoincubeDirectory::new(root.clone()),
+                zeroize::Zeroizing::new(duress_pin.clone()),
+                Some(message::DecoyEnrollmentConfig {
+                    decoy_cube_id: decoy_cube.id.clone(),
+                    decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                    scrub_real_vaults_on_decoy: true,
+                }),
+                "acct-fresh".to_string(),
+                state.duress_code.clone().unwrap(),
+                None,
+            ))
+        };
+        // The independent commit can fail after the prepared state and all
+        // slots survive a restart. It is safe to retry using the same PIN.
+        let record = root.join(crate::services::duress::SLOT_ENROLLMENT_FILE);
+        std::fs::create_dir(&record).unwrap();
+        assert!(arm().unwrap_err().contains("Retry setup"));
+        let prepared = DuressLocalState::load(&root)
+            .unwrap()
+            .slot_enrollment
+            .unwrap();
+        assert!(!crate::services::duress::slot_enrollment_committed(
+            &root, prepared
+        ));
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unknown
+        );
+        std::fs::remove_dir(record).unwrap();
+        assert!(arm().expect("same PIN finishes a new enrollment"));
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st.locally_armed, Some(true));
+        assert_eq!(st.account_id.as_deref(), Some("acct-fresh"));
+        let key = crate::services::duress::cipher::DeviceKey::load(&root)
+            .unwrap()
+            .expect("device key created when encrypting duress code");
+        let decrypted = key.decrypt(st.duress_code.as_deref().unwrap()).unwrap();
+        assert_eq!(decrypted.as_str(), fresh_code.as_str());
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        let committed = st.slot_enrollment.unwrap();
+        assert_ne!(committed, prepared);
+        assert!(crate::services::duress::slot_enrollment_committed(
+            &root, committed
+        ));
+        block_on(clear_duress_enrollment(CoincubeDirectory::new(
+            root.clone(),
+        )))
+        .unwrap();
+        assert!(!crate::services::duress::slot_enrollment_committed(
+            &root, committed
+        ));
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn passkey_only_cubes_are_not_counted_or_armed_as_real_cubes() {
+        let root = temp_root("passkey-real-cube-filter");
+        let pins = runtime_distinct_pins(3);
+        let (real_pin, decoy_pin, duress_pin) = (&pins[0], &pins[1], &pins[2]);
+
+        let (decoy_cube, _) =
+            pin_protected_cube(&root, "decoy-pin", "Spending", ChainId::Bitcoin, decoy_pin);
+        let mut passkey_cube = CubeSettings::new("Passkey Vault".to_string(), ChainId::Bitcoin);
+        passkey_cube.id = "passkey-only".to_string();
+        passkey_cube.passkey_metadata = Some(settings::PasskeyMetadata {
+            credential_id: "cred-test-1".to_string(),
+            rp_id: "coincube.io".to_string(),
+            created_at: 1_700_000_000,
+            label: Some("MacBook".to_string()),
+        });
+
+        // (a) [PIN Decoy Cube, Passkey Cube] has zero PIN-armable Real Cubes and
+        // MUST be rejected at enrollment!
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), passkey_cube.clone()],
+        );
+        let err = resolve_decoy_mnemonic_blocking(&root, &decoy_cube.id, decoy_pin, duress_pin)
+            .expect_err("inventory with only passkey Real Cube must be rejected");
+        assert!(err.contains("PIN-protected Cube"), "{}", err);
+
+        // (b) [PIN Decoy Cube, PIN Real Cube, Passkey Cube] arms ONLY the PIN Real
+        // Cube, writes NO slot onto the Passkey Cube, and reports `has_unarmed_cubes: false`.
+        let (real_cube, _) =
+            pin_protected_cube(&root, "real-pin", "Savings", ChainId::Bitcoin, real_pin);
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), real_cube.clone(), passkey_cube.clone()],
+        );
+        let code = crate::services::duress::enroll::generate_duress_code();
+        let persisted = block_on(persist_duress_enrollment_with_decoy_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            zeroize::Zeroizing::new(code),
+            Some("acct-passkey-mix".to_string()),
+            Some(message::DecoyEnrollmentConfig {
+                decoy_cube_id: decoy_cube.id.clone(),
+                decoy_pin: zeroize::Zeroizing::new(decoy_pin.clone()),
+                scrub_real_vaults_on_decoy: false,
+            }),
+            None,
+        ))
+        .expect("enrollment with mixed PIN + passkey Cubes succeeds");
+        assert!(persisted);
+
+        let net_dir = CoincubeDirectory::new(root.clone()).network_directory(ChainId::Bitcoin);
+        let saved = Settings::from_file(&net_dir).unwrap();
+        let saved_passkey = saved.cubes.iter().find(|c| c.id == "passkey-only").unwrap();
+        assert!(
+            saved_passkey.duress_slot_file.is_none(),
+            "passkey-only Cube must NEVER have a duress_slot_file written"
+        );
+        let st = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st.armed_cube_ids, vec!["real-pin".to_string()]);
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Armed {
+                has_unarmed_cubes: false
+            }
+        );
+
+        // (c) Removing the PIN Real Cube leaving only [PIN Decoy, Passkey Cube]
+        // reports `Unarmed`.
+        write_settings(
+            &root,
+            "bitcoin",
+            vec![decoy_cube.clone(), saved_passkey.clone()],
+        );
+        assert_eq!(
+            local_duress_arm_status(&root),
+            LocalDuressArmStatus::Unarmed
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_enrollment_clears_prior_decoy_fields() {
+        let root = temp_root("legacy-clears-decoy");
+        let pins = runtime_distinct_pins(2);
+        let (real_pin, duress_pin) = (&pins[0], &pins[1]);
+
+        let (real_cube, _) = pin_protected_cube(
+            &root,
+            "real-legacy",
+            "Legacy Vault",
+            ChainId::Bitcoin,
+            real_pin,
+        );
+        write_settings(&root, "bitcoin", vec![real_cube]);
+        DuressLocalState {
+            enrolled: true,
+            locally_armed: Some(true),
+            decoy_cube_id: Some("old-decoy".to_string()),
+            scrub_real_vaults_on_decoy: true,
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+
+        let code = crate::services::duress::enroll::generate_duress_code();
+        block_on(persist_duress_enrollment_in_session(
+            CoincubeDirectory::new(root.clone()),
+            zeroize::Zeroizing::new(duress_pin.clone()),
+            zeroize::Zeroizing::new(code),
+            Some("acct-legacy".to_string()),
+            None,
+        ))
+        .expect("legacy enrollment succeeds");
+
+        let st = DuressLocalState::load(&root).unwrap();
+        assert_eq!(st.decoy_cube_id, None);
+        assert!(!st.scrub_real_vaults_on_decoy);
+        assert_eq!(st.armed_cube_ids, vec!["real-legacy".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -16065,6 +19134,22 @@ pub(crate) mod shell_tests {
             root,
             settings::CubeSettings::new("Fixture".into(), crate::chain::ChainId::Bitcoin),
         )
+    }
+
+    /// A Bitcoin Cube with no Vault yet (`has_vault == false`).
+    pub(crate) fn vaultless_bitcoin_app(root: &std::path::Path) -> App {
+        let cube_settings =
+            settings::CubeSettings::new("Vaultless".into(), crate::chain::ChainId::Bitcoin);
+        let (app, _task) = App::without_wallet(
+            None,
+            None,
+            Config::new(false),
+            CoincubeDirectory::new(root.to_path_buf()),
+            bitcoin::Network::Bitcoin,
+            cube_settings,
+            None,
+        );
+        app
     }
 
     /// [`bitcoin_app`] opening `cube_settings`, as the loader passes a saved
@@ -17425,6 +20510,30 @@ pub(crate) mod shell_tests {
         app.cache.connect_authenticated = true;
     }
 
+    pub(crate) fn set_connect_token_for_shell(app: &mut App, token: &str) {
+        let mut client = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
+        client.set_token(token);
+        app.panels.connect.account.client = client;
+    }
+
+    pub(crate) fn set_startup_connect_stream_for_shell(
+        app: &mut App,
+        email: &str,
+        access_token: &str,
+        refresh_token: &str,
+    ) -> Arc<tokio::sync::RwLock<crate::services::connect::client::auth::AccessTokenResponse>> {
+        app.connect_email = Some(email.into());
+        let auth = Arc::new(tokio::sync::RwLock::new(
+            crate::services::connect::client::auth::AccessTokenResponse {
+                access_token: access_token.into(),
+                refresh_token: refresh_token.into(),
+                expires_at: 2000,
+            },
+        ));
+        app.connect_auth = Some(auth.clone());
+        auth
+    }
+
     pub(crate) fn bitcoin_app_with_id(root: &std::path::Path, id: &str) -> App {
         let (mut app, _) = bitcoin_app(root);
         app.cube_settings.id = id.to_owned();
@@ -17868,7 +20977,6 @@ pub(crate) mod shell_tests {
                 pinned_at: None,
                 keys: Vec::new(),
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: Some(PendingRescan::DateUnknown),
                 keychain_keys_recorded: false,
@@ -17944,7 +21052,6 @@ pub(crate) mod shell_tests {
                     pinned_at: None,
                     keys: Vec::new(),
                     hardware_wallets: Vec::new(),
-                    remote_backend_auth: None,
                     start_internal_bitcoind: None,
                     pending_rescan: Some(PendingRescan::DateUnknown),
                     keychain_keys_recorded: false,
@@ -18057,7 +21164,6 @@ pub(crate) mod shell_tests {
                 pinned_at: None,
                 keys: Vec::new(),
                 hardware_wallets: Vec::new(),
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: Some(PendingRescan::DateUnknown),
                 keychain_keys_recorded: false,
@@ -18756,49 +21862,46 @@ mod settings_navigation_integration_tests {
             "dark",
             ui_theme::Theme::dark(),
         );
-        assert!(mounted.contains("Wallet & signers"));
         assert!(mounted.contains("Identity and policy"));
         assert!(mounted.contains("Signers"));
         assert!(!mounted.contains("Open Wallet & signers to review"));
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A full-page replacement on a Settings route (the received-payment
-    /// celebration, the unavailable placeholder) shows neither the Settings
-    /// head nor its tabs.
+    /// A full-page replacement on a route with route chrome (the received-payment
+    /// celebration, the unavailable placeholder) shows neither the route head
+    /// nor its tabs.
     #[test]
-    fn replacement_pages_on_settings_routes_take_no_route_chrome() {
+    fn replacement_pages_take_no_route_chrome() {
         let cache = Cache {
             has_vault: true,
             cube_name: "Everyday".into(),
             ..Cache::default()
         };
-        let menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
-            menu::SparkSettingsOption::Connections,
-        )));
+        let menu = Menu::Vault(menu::VaultSubMenu::Coins(None));
         let routed = capture::inspect(
-            "settings-route-page",
+            "tools-route-page",
             view::dashboard(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(routed.contains("Page body"));
-        assert!(routed.contains("Spark · Everyday"));
-        assert!(routed.contains("Balances & conversion"));
-        assert!(routed.contains("Lightning address"));
+        assert!(routed.contains("Tools"));
+        assert!(routed.contains("Coin control"));
+        assert!(routed.contains("PSBT proposals"));
 
         let replaced = capture::inspect(
-            "settings-route-replacement",
+            "tools-route-replacement",
             view::replacement_page(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(replaced.contains("Page body"));
-        assert!(!replaced.contains("Spark · Everyday"));
-        assert!(!replaced.contains("Balances & conversion"));
-        assert!(!replaced.contains("Lightning address"));
+        assert!(!replaced.contains("Tools"));
+        assert!(!replaced.contains("Coin control"));
+        assert!(!replaced.contains("PSBT proposals"));
     }
 
     /// Every message a task produces, in order.
@@ -20465,6 +23568,91 @@ mod wallet_recent_activity_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Backgrounding an in-flight Recovery Kit via sidebar navigation clears
+    /// `settings_sheet_menu` while preserving the in-flight server state.
+    /// Activity detail Back (`view::Message::Close`) must work immediately
+    /// because the kit is no longer occupying the screen, whereas an actively
+    /// shown own-screen flow still keeps `Close` from navigating behind it.
+    #[test]
+    fn activity_detail_back_works_after_backgrounding_in_flight_recovery_kit() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("activity-kit-bg-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        let activity = Menu::Cube(menu::CubeSubMenu::Activity);
+
+        // Start in-flight Recovery Kit on Backup & protection.
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Cube,
+            crate::gui::settings_sheet::Section::BackupProtection,
+        ));
+        app.panels.global_settings.recovery_kit.flow =
+            state::settings::recovery_kit::RecoveryKitState::Removing;
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::RecoveryKit),
+            "Recovery Kit owns the screen while settings_sheet_menu points to Backup & protection"
+        );
+
+        // Sidebar navigation backgrounds the in-flight kit and clears settings_sheet_menu.
+        drop(app.update(Message::View(view::Message::Menu(activity.clone()))));
+        assert!(matches!(
+            app.panels.global_settings.recovery_kit.flow,
+            state::settings::recovery_kit::RecoveryKitState::Removing
+        ));
+        assert!(app.settings_sheet_menu.is_none());
+        assert_eq!(
+            app.active_own_screen_flow(),
+            None,
+            "a backgrounded in-flight Recovery Kit does not occupy the screen"
+        );
+
+        // Opening an Activity detail and pressing Back must return to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        assert!(app.activity_detail_back_applies());
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current, activity,
+            "Activity detail Back must not be blocked by a backgrounded Recovery Kit"
+        );
+        assert!(!app.panels.transactions.as_ref().unwrap().has_selection());
+
+        // Conversely, while a Vault own-screen flow IS occupying the screen over an
+        // Activity detail (even with Recovery Kit still Removing in the background),
+        // Close must NOT steal Back to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Vault,
+            crate::gui::settings_sheet::Section::VaultDataExports,
+        ));
+        drop(app.update(Message::View(view::Message::Settings(
+            view::SettingsMessage::ReviewPlaintextDescriptorExport,
+        ))));
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::VaultImportExport),
+            "active Vault own-screen flow must not be shadowed by a backgrounded Recovery Kit"
+        );
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None)),
+            "Close while a Vault own-screen flow is visible must not navigate Activity detail behind it"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A PSBT that Activity opened returns there on Back; the PSBT list
     /// keeps its own Back otherwise.
     #[test]
@@ -21980,9 +25168,10 @@ mod recovery_settings_routing_tests {
             app.panels.global_settings.recovery_kit.status_loading = true;
             app.panels.global_settings.recovery_kit.status_stale = true;
             drop(app.update(Message::View(view::Message::Settings(
-                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(Ok(
-                    None,
-                ))),
+                view::SettingsMessage::RecoveryKit(view::RecoveryKitMessage::StatusLoaded(
+                    Ok(None),
+                    0,
+                )),
             ))));
             let card = &app.panels.global_settings.recovery_kit;
             assert!(!card.status_loading);

@@ -1,6 +1,7 @@
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
 pub mod editor;
+pub mod recovery_kit_file;
 
 use async_hwi::utils::extract_keys_and_template;
 use coincube_ui::locale::Text as CopyText;
@@ -706,22 +707,11 @@ fn recovery_policy_clause<'a>(
             ))
             .bold(),
         )
-        .push(text(
-            // If max timelock and all keys are from provider, then it's a safety net path.
-            if *sequence == u16::MAX
-                && recovery_keys
-                    .iter()
-                    .all(|fg| keys.get(fg).is_some_and(|k| k.provider_key.is_some()))
-            {
-                localized_copy("(Safety Net path)").to_string()
-            } else {
-                localized_format!(
-                    "(Recovery path #{})",
-                    "(Ruta de recuperación n.º {})",
-                    i + 1
-                )
-            },
-        ))
+        .push(text(localized_format!(
+            "(Recovery path #{})",
+            "(Ruta de recuperación n.º {})",
+            i + 1
+        )))
 }
 
 fn display_policy(
@@ -2421,15 +2411,6 @@ pub fn hw_list_view<'a>(
                     alias.as_ref(),
                     localized_copy("Device firmware version does not support taproot miniscript"),
                 )
-            } else if let Some(accounts) = accounts {
-                hw::supported_hardware_wallet_with_account(
-                    kind,
-                    version.as_ref(),
-                    *fingerprint,
-                    alias.as_ref(),
-                    accounts.get(fingerprint).cloned(),
-                    true,
-                )
             } else {
                 hw::supported_hardware_wallet(kind, version.as_ref(), *fingerprint, alias.as_ref())
             }
@@ -2636,19 +2617,22 @@ fn recovery_phrase<'a>(
 /// stays dumb — the caller owns the matching rule.
 pub fn restore_pin_setup<'a>(
     progress: (usize, usize),
-    entry: &'a crate::pin_input::PinInput,
-    confirm: &'a crate::pin_input::PinInput,
+    entry: Element<'a, crate::pin_input::Message>,
+    confirm: Element<'a, crate::pin_input::Message>,
     error: Option<&'static str>,
     ready: bool,
 ) -> Element<'a, Message> {
     use message::{PinField, RestorePinSetupMsg};
 
-    let entry_view = entry
-        .view()
-        .map(|m| Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Entry, m)));
-    let confirm_view = confirm
-        .view()
-        .map(|m| Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Confirm, m)));
+    let submit = Message::RestorePinSetup(RestorePinSetupMsg::Submit);
+    let entry_view =
+        entry.map(|m| Message::RestorePinSetup(RestorePinSetupMsg::Pin(PinField::Entry, m)));
+    let confirm_view = confirm.map(|m| {
+        Message::RestorePinSetup(match m {
+            crate::pin_input::Message::Submit => RestorePinSetupMsg::Submit,
+            m => RestorePinSetupMsg::Pin(PinField::Confirm, m),
+        })
+    });
 
     layout(
         progress,
@@ -2676,7 +2660,7 @@ pub fn restore_pin_setup<'a>(
             .push(
                 button::secondary(None, localized_copy("Next"))
                     .width(Length::Fixed(200.0))
-                    .on_press_maybe(if ready { Some(Message::Next) } else { None }),
+                    .on_press_maybe(ready.then_some(submit)),
             ),
         true,
         Some(Message::Previous),
@@ -2852,6 +2836,13 @@ pub(super) fn layout_start<'a>(
     )
 }
 
+const FOOTER_BUTTON_WIDTH: f32 = 112.0;
+
+/// The widest a framed step's column gets. The Create Vault frame caps its
+/// heading and step at the same width so they share one centred column, while
+/// the stepper takes its own centred row across the frame.
+pub(super) const FRAMED_STEP_MAX_WIDTH: f32 = 800.0;
+
 #[allow(clippy::too_many_arguments)]
 fn titled_layout<'a>(
     progress: (usize, usize),
@@ -2869,7 +2860,11 @@ fn titled_layout<'a>(
         // and path list leave it.
         let back = previous_message.map(|message| {
             button::secondary(Some(icon::previous_icon()), CopyText::Back.get())
-                .width(Length::Shrink)
+                .width(if actions.is_some() {
+                    Length::Fixed(FOOTER_BUTTON_WIDTH)
+                } else {
+                    Length::Shrink
+                })
                 .on_press(message)
         });
         // The frame already heads the page with the path's title. The step's
@@ -2877,7 +2872,7 @@ fn titled_layout<'a>(
         // step's actions.
         return Column::new()
             .spacing(24)
-            .max_width(800)
+            .max_width(FRAMED_STEP_MAX_WIDTH)
             .push(email.map(|email| {
                 p2_regular(localized_format!(
                     "Signed in as {email}",
@@ -3000,6 +2995,15 @@ fn restore_phase_heading(
                     selected.name
                 ),
             ),
+            RestorePhase::Exists { selected, .. } => (
+                "STEP 3 OF 3",
+                "Already on this device",
+                localized_format!(
+                    "Recovery Kit for \"{}\" is open.",
+                    "El Kit de recuperación de \"{}\" está abierto.",
+                    selected.name
+                ),
+            ),
             RestorePhase::Error { .. } => (
                 "NEEDS ATTENTION",
                 "Recovery needs attention",
@@ -3017,7 +3021,8 @@ fn restore_stepper<'a>(
         RestorePhase::LoadingCubes | RestorePhase::CubePicker { .. } => 2,
         RestorePhase::PasswordEntry { .. }
         | RestorePhase::Decrypting { .. }
-        | RestorePhase::Ready { .. } => 3,
+        | RestorePhase::Ready { .. }
+        | RestorePhase::Exists { .. } => 3,
         RestorePhase::Error { .. } => 0,
     };
     let stages = ["1  Sign in", "2  Choose Cube", "3  Open Kit"];
@@ -3072,15 +3077,89 @@ fn restore_cube_availability(
     (available, availability)
 }
 
+/// A Cube whose Recovery Kit check failed: a container (not a pressable
+/// row) with its own Retry, so Retry never sits inside a button.
+fn restore_cube_failed_row<'a>(
+    ui_instance: u64,
+    c: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
+    error: &str,
+    retrying: bool,
+) -> Element<'a, Message> {
+    use crate::installer::message::RecoveryKitRestoreMsg;
+    let id = c.id;
+    let retry = button::secondary_action(
+        format!("tenshu.installer.restore.{ui_instance}.cube.{id}.retry"),
+        None,
+        if retrying {
+            coincube_ui::locale::copy("Checking…")
+        } else {
+            coincube_ui::locale::copy("Retry")
+        },
+        Message::FocusAction,
+    )
+    .on_press_maybe((!retrying).then_some(Message::RecoveryKitRestore(
+        RecoveryKitRestoreMsg::RetryCubeStatus(id),
+    )));
+    let text_col = Column::new()
+        .spacing(4)
+        .width(Length::Fill)
+        .push(p2_regular(format!("○  {}", c.name)).style(theme::text::primary))
+        .push(
+            Row::new()
+                .spacing(6)
+                .align_y(iced::Alignment::Center)
+                .push(icon::warning_icon().size(13).style(theme::text::warning))
+                .push(
+                    p2_regular(localized_copy("Couldn't check Recovery Kit"))
+                        .style(theme::text::warning),
+                ),
+        )
+        .push(
+            p2_regular(coincube_ui::locale::notice(error.to_owned())).style(theme::text::secondary),
+        );
+    card::outlined(
+        Row::new()
+            .spacing(16)
+            .align_y(iced::Alignment::Center)
+            .push(text_col)
+            .push(retry.width(Length::Shrink)),
+    )
+    .padding([10, 18])
+    .width(Length::Fill)
+    // Outlined like the other rows, tinted with the warn colour.
+    .style(|t: &theme::Theme| {
+        let mut style = theme::card::outlined(t);
+        style.background = Some(
+            iced::Color {
+                a: 0.07,
+                ..t.colors.shell.warn
+            }
+            .into(),
+        );
+        style
+    })
+    .into()
+}
+
 fn restore_cube_choice<'a>(
     ui_instance: u64,
     scope: crate::installer::step::RestoreScope,
     c: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
     selected: &Option<u64>,
-) -> Action<'a, Message> {
+) -> Element<'a, Message> {
     use crate::installer::message::RecoveryKitRestoreMsg;
-    let (available, availability) = restore_cube_availability(scope, &c.status);
+    use crate::installer::step::recovery_kit_restore::KitStatusProbe;
     let id = c.id;
+    let status = match &c.status {
+        KitStatusProbe::Loaded(s) => s,
+        KitStatusProbe::Failed { error } => {
+            return restore_cube_failed_row(ui_instance, c, error, false);
+        }
+        KitStatusProbe::Retrying { last_error } => {
+            return restore_cube_failed_row(ui_instance, c, last_error, true);
+        }
+    };
+    let (available, availability) = restore_cube_availability(scope, status);
     let chosen = *selected == Some(id);
     let row_text = Column::new()
         .spacing(4)
@@ -3122,6 +3201,7 @@ fn restore_cube_choice<'a>(
     .on_press_maybe(available.then_some(Message::RecoveryKitRestore(
         RecoveryKitRestoreMsg::SelectCube(id),
     )))
+    .into()
 }
 
 fn restore_cube_picker<'a>(
@@ -3298,7 +3378,7 @@ pub fn recovery_kit_restore<'a>(
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
     use crate::installer::message::RecoveryKitRestoreMsg;
-    use crate::installer::step::recovery_kit_restore::RestorePhase;
+    use crate::installer::step::recovery_kit_restore::{CubeHere, RestorePhase};
 
     let title = match scope {
         crate::installer::step::RestoreScope::Full => {
@@ -3414,6 +3494,44 @@ pub fn recovery_kit_restore<'a>(
                     .padding([10, 20]),
                 );
         }
+        // The kit's Cube is already here: the kit file restore's note and
+        // its "Open it", which hands the Cube back to the Launcher.
+        RestorePhase::Exists {
+            cube: CubeHere::Listed(cube),
+            ..
+        } => {
+            content = content
+                // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
+                .push(card::outlined(p1_bold(localized_format!(
+                    "\"{}\" is already on this device.",
+                    "\"{}\" ya está en este dispositivo.",
+                    cube.name
+                ))))
+                .push(
+                    button::primary_action(
+                        format!("tenshu.installer.restore.{ui_instance}.open-existing"),
+                        None,
+                        localized_copy("Open it"),
+                        Message::FocusAction,
+                    )
+                    .on_press(Message::OpenExistingCube(cube.id.clone()))
+                    .width(Length::Fixed(220.0))
+                    .padding([10, 20]),
+                );
+        }
+        // Another Connect account's Cube: the Launcher hides it from this
+        // one, so the refusal names nothing and offers nothing to open.
+        RestorePhase::Exists {
+            cube: CubeHere::Hidden,
+            ..
+        } => {
+            content = content
+                // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
+                .push(card::outlined(p1_bold(localized_format!(
+                    "This Cube is already on this device under another Connect account. Nothing was restored.",
+                    "Este Cube ya está en este dispositivo con otra cuenta de Connect. No se restauró nada."
+                ))));
+        }
         RestorePhase::Error { message } => {
             content = content
                 // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
@@ -3527,10 +3645,12 @@ mod tests {
             uuid: format!("cube-{id}"),
             name: name.to_string(),
             network: "bitcoin".to_string(),
-            status: recovery_status(
-                has_recovery_kit,
-                has_encrypted_seed,
-                has_encrypted_wallet_descriptor,
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                recovery_status(
+                    has_recovery_kit,
+                    has_encrypted_seed,
+                    has_encrypted_wallet_descriptor,
+                ),
             ),
         }
     }
@@ -3742,15 +3862,78 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
-    struct RestoreLabels(Vec<(String, iced::Rectangle)>);
+    struct WidgetLabels(Vec<(String, iced::Rectangle)>);
 
-    impl Operation for RestoreLabels {
+    impl Operation for WidgetLabels {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
             operate(self);
         }
 
         fn text(&mut self, _: Option<&Id>, bounds: iced::Rectangle, value: &str) {
             self.0.push((value.to_owned(), bounds));
+        }
+    }
+
+    #[tokio::test]
+    async fn vault_creation_templates_have_no_descriptor_type_selector() {
+        use crate::{
+            dir::CoincubeDirectory,
+            hw::HardwareWallets,
+            installer::{
+                context::{Context, DescriptorTemplate},
+                step::{DefineDescriptor, Step},
+            },
+            signer::Signer,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let network = bitcoin::Network::Bitcoin;
+        let dir = CoincubeDirectory::new(std::env::temp_dir());
+        let mut ctx = Context::new(network, dir.clone(), None, None);
+        let hws = HardwareWallets::new(dir, network);
+        let signer = Arc::new(Mutex::new(Signer::generate(network).unwrap()));
+        let renderer = <iced::Renderer as Headless>::new(
+            coincube_ui::font::REGULAR,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .await
+        .unwrap();
+        for template in [
+            DescriptorTemplate::SimpleInheritance,
+            DescriptorTemplate::Custom,
+            DescriptorTemplate::MultisigSecurity,
+            DescriptorTemplate::TwoOfThreeInheritance,
+            DescriptorTemplate::MultisigInheritanceRecovery,
+            DescriptorTemplate::ExpandingMultisigInheritanceRecovery,
+        ] {
+            ctx.descriptor_template = template;
+            let mut step = DefineDescriptor::new(network, signer.clone());
+            step.load_context(&ctx);
+            let mut element = step.view(&hws, (1, 2));
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1024.0, 768.0)),
+            );
+            let mut labels = WidgetLabels::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
+            assert!(
+                labels.0.iter().any(|(text, _)| text == "Set keys"),
+                "{:?}",
+                template
+            );
+            assert!(
+                !labels.0.iter().any(|(text, _)| matches!(
+                    text.as_str(),
+                    "Advanced settings" | "Descriptor type" | "Taproot"
+                )),
+                "{:?}",
+                template
+            );
         }
     }
 
@@ -3815,7 +3998,7 @@ mod tests {
                 &renderer,
                 &layout::Limits::new(iced::Size::ZERO, size),
             );
-            let mut labels = RestoreLabels::default();
+            let mut labels = WidgetLabels::default();
             element
                 .as_widget_mut()
                 .operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
@@ -4018,7 +4201,6 @@ mod policy_layout_tests {
                 settings::KeySetting {
                     name: name.to_owned(),
                     master_fingerprint: fingerprint,
-                    provider_key: None,
                     is_border_wallet: false,
                     grid_seed_source: None,
                     replay_protected: None,
@@ -4618,15 +4800,17 @@ mod node_management_chain_tests {
             uuid: "cube-7".into(),
             name: "Everyday".into(),
             network: "mainnet".into(),
-            status: crate::services::coincube::RecoveryKitStatus {
-                has_recovery_kit: true,
-                has_encrypted_seed: true,
-                has_encrypted_wallet_descriptor: true,
-                encryption_scheme: "aes-256-gcm".into(),
-                created_at: None,
-                updated_at: None,
-                owner_self: None,
-            },
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                crate::services::coincube::RecoveryKitStatus {
+                    has_recovery_kit: true,
+                    has_encrypted_seed: true,
+                    has_encrypted_wallet_descriptor: true,
+                    encryption_scheme: "aes-256-gcm".into(),
+                    created_at: None,
+                    updated_at: None,
+                    owner_self: None,
+                },
+            ),
         }
     }
 
@@ -4845,15 +5029,17 @@ mod node_management_chain_tests {
             uuid: "cube-7".into(),
             name: "Everyday".into(),
             network: "mainnet".into(),
-            status: crate::services::coincube::RecoveryKitStatus {
-                has_recovery_kit: true,
-                has_encrypted_seed: true,
-                has_encrypted_wallet_descriptor: true,
-                encryption_scheme: "aes-256-gcm".into(),
-                created_at: None,
-                updated_at: None,
-                owner_self: None,
-            },
+            status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
+                crate::services::coincube::RecoveryKitStatus {
+                    has_recovery_kit: true,
+                    has_encrypted_seed: true,
+                    has_encrypted_wallet_descriptor: true,
+                    encryption_scheme: "aes-256-gcm".into(),
+                    created_at: None,
+                    updated_at: None,
+                    owner_self: None,
+                },
+            ),
         };
         let email = form::Value {
             value: "user@example.com".into(),
@@ -4920,7 +5106,11 @@ mod node_management_chain_tests {
         }
 
         let mut unavailable = candidate;
-        unavailable.status.has_encrypted_seed = false;
+        if let crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(s) =
+            &mut unavailable.status
+        {
+            s.has_encrypted_seed = false;
+        }
         let phase = RestorePhase::CubePicker {
             cubes: vec![unavailable],
             selected: None,
@@ -4966,6 +5156,262 @@ mod node_management_chain_tests {
         assert!(
             messages.is_empty(),
             "Next must not confirm without a selection"
+        );
+    }
+
+    /// A Cube here that another Connect account owns stops the restore, but
+    /// its name is not shown and there is no Open it; one listed for this
+    /// account is named and offered to open.
+    #[tokio::test]
+    async fn an_existing_cube_is_named_and_opened_only_when_listed() {
+        use crate::home::restore_frame::rendered_labels;
+        use crate::installer::step::{
+            recovery_kit_file_restore::ExistingCube,
+            recovery_kit_restore::{CubeHere, RestorePhase},
+            RestoreScope,
+        };
+
+        async fn view(phase: RestorePhase) -> (Vec<String>, Vec<Message>) {
+            let email = form::Value::default();
+            let otp = form::Value::default();
+            // These phases show no password field; nothing is typed.
+            let no_password = String::new();
+            let shown = rendered_labels(recovery_kit_restore(
+                (1, 8),
+                42,
+                RestoreScope::Full,
+                "mainnet",
+                &phase,
+                &email,
+                &otp,
+                &no_password,
+                false,
+                None,
+            ))
+            .await;
+            let open = activate_node_action(
+                recovery_kit_restore(
+                    (1, 8),
+                    42,
+                    RestoreScope::Full,
+                    "mainnet",
+                    &phase,
+                    &email,
+                    &otp,
+                    &no_password,
+                    false,
+                    None,
+                ),
+                "tenshu.installer.restore.42.open-existing",
+                keyboard::Key::Named(keyboard::key::Named::Enter),
+                false,
+            );
+            (shown, open)
+        }
+        let existing = ExistingCube {
+            id: "their-cube".into(),
+            name: "Their Cube".into(),
+        };
+
+        let (shown, open) = view(RestorePhase::Exists {
+            selected: restore_candidate(),
+            cube: CubeHere::Hidden,
+        })
+        .await;
+        assert!(
+            shown.iter().any(|l| l
+                == "This Cube is already on this device under another Connect account. Nothing was restored."),
+            "{:?}",
+            shown
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|l| l.contains("Their Cube") || l == "Open it"),
+            "{:?}",
+            shown
+        );
+        assert!(open.is_empty());
+
+        let (shown, open) = view(RestorePhase::Exists {
+            selected: restore_candidate(),
+            cube: CubeHere::Listed(existing),
+        })
+        .await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "\"Their Cube\" is already on this device."),
+            "{:?}",
+            shown
+        );
+        assert!(
+            matches!(open.as_slice(), [Message::OpenExistingCube(id)] if id == "their-cube"),
+            "{:?}",
+            open
+        );
+    }
+
+    #[test]
+    fn recovery_failed_row_retry_is_the_only_action_and_disables_while_checking() {
+        use crate::installer::message::RecoveryKitRestoreMsg;
+        use crate::installer::step::recovery_kit_restore::KitStatusProbe;
+
+        let mut candidate = restore_candidate();
+        candidate.status = KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        };
+        for key in [keyboard::key::Named::Enter, keyboard::key::Named::Space] {
+            let messages = activate_node_action(
+                restore_cube_choice(42, RestoreScope::Full, &candidate, &None),
+                "tenshu.installer.restore.42.cube.7.retry",
+                keyboard::Key::Named(key),
+                true,
+            );
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::RecoveryKitRestore(
+                    RecoveryKitRestoreMsg::RetryCubeStatus(7)
+                )]
+            ));
+        }
+        // A stale selection on the failed row does not make it pressable.
+        let messages = activate_node_action(
+            restore_cube_choice(42, RestoreScope::Full, &candidate, &Some(7)),
+            "tenshu.installer.restore.42.cube.7",
+            keyboard::Key::Named(keyboard::key::Named::Enter),
+            false,
+        );
+        assert!(messages.is_empty());
+
+        candidate.status = KitStatusProbe::Retrying {
+            last_error: "HTTP 503".into(),
+        };
+        let messages = activate_node_action(
+            restore_cube_choice(42, RestoreScope::Full, &candidate, &None),
+            "tenshu.installer.restore.42.cube.7.retry",
+            keyboard::Key::Named(keyboard::key::Named::Enter),
+            false,
+        );
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn recovery_failed_row_explains_the_error_in_both_languages() {
+        use coincube_ui::locale::{render_in, Language};
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let candidate = restore_candidate();
+        for (language, reason, detail, retry, checking) in [
+            (
+                Language::English,
+                "Couldn't check Recovery Kit",
+                "The request timed out.",
+                "Retry",
+                "Checking…",
+            ),
+            (
+                Language::Spanish,
+                "No se pudo comprobar el Kit de recuperación",
+                "Se agotó el tiempo de espera de la solicitud.",
+                "Reintentar",
+                "Comprobando…",
+            ),
+        ] {
+            for retrying in [false, true] {
+                render_in(language, || {
+                    let mut element =
+                        restore_cube_failed_row(42, &candidate, "The request timed out.", retrying);
+                    let mut tree = Tree::new(element.as_widget());
+                    let node = element.as_widget_mut().layout(
+                        &mut tree,
+                        &renderer,
+                        &layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0)),
+                    );
+                    let mut labels = Labels::default();
+                    element.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &mut labels,
+                    );
+                    for expected in [reason, detail, if retrying { checking } else { retry }] {
+                        assert!(
+                            labels.0.iter().any(|label| label == expected),
+                            "missing {} in {:?}",
+                            expected,
+                            labels.0
+                        );
+                    }
+                    assert!(!labels.0.iter().any(|label| label == "No Recovery Kit"));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn failed_recovery_row_offers_retry_and_cannot_be_selected() {
+        use crate::installer::{
+            message::RecoveryKitRestoreMsg,
+            step::recovery_kit_restore::{KitStatusProbe, RestoreCubeCandidate},
+        };
+
+        let email = restore_email();
+        let otp = form::Value::default();
+        let picker = |status: KitStatusProbe| RestorePhase::CubePicker {
+            cubes: vec![RestoreCubeCandidate {
+                id: 7,
+                uuid: "cube-7".into(),
+                name: "Family Vault".into(),
+                network: "mainnet".into(),
+                status,
+            }],
+            selected: None,
+        };
+        let press = |phase: &RestorePhase, target: &str| {
+            activate_node_action(
+                recovery_kit_restore(
+                    (1, 8),
+                    42,
+                    RestoreScope::Full,
+                    "mainnet",
+                    phase,
+                    &email,
+                    &otp,
+                    "",
+                    false,
+                    None,
+                ),
+                target,
+                keyboard::Key::Named(keyboard::key::Named::Enter),
+                false,
+            )
+        };
+
+        let failed = picker(KitStatusProbe::Failed {
+            error: "HTTP 503".into(),
+        });
+        assert!(matches!(
+            press(&failed, "tenshu.installer.restore.42.cube.7.retry").as_slice(),
+            [Message::RecoveryKitRestore(
+                RecoveryKitRestoreMsg::RetryCubeStatus(7)
+            )]
+        ));
+        assert!(
+            press(&failed, "tenshu.installer.restore.42.cube.7").is_empty(),
+            "a failed row is not a selectable Cube"
+        );
+
+        let retrying = picker(KitStatusProbe::Retrying {
+            last_error: "HTTP 503".into(),
+        });
+        assert!(
+            press(&retrying, "tenshu.installer.restore.42.cube.7.retry").is_empty(),
+            "Retry is disabled while the check is in flight"
         );
     }
 

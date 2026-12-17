@@ -37,7 +37,7 @@ use coincube_ui::{
 use crate::{
     app::state::vault::export::VaultExportModal,
     export::{ImportExportMessage, ImportExportType},
-    hw::{is_compatible_with_tapminiscript, HardwareWallet, HardwareWallets, UnsupportedReason},
+    hw::{HardwareWallet, HardwareWallets, UnsupportedReason},
     installer::{
         descriptor::{Key, KeySource, KeychainKeyOwner},
         message::{self, Message},
@@ -338,13 +338,12 @@ pub struct PathData {
 
 /// One device the hardware poller has surfaced, reduced to what the key
 /// picker renders: display alias, fingerprint (when the device reported one),
-/// connection state, whether it can sign tap-miniscript, and any firmware
+/// connection state, and any firmware
 /// advisory covering it.
 pub type DetectedHw = (
     String, /* alias */
     Option<Fingerprint>,
     HwState,
-    bool, /* support taproot */
     Option<crate::hw_advisory::AdvisoryHit>,
 );
 
@@ -375,8 +374,6 @@ pub struct SelectKeySource {
     // state
     network: Network,
     chain: crate::chain::ChainId,
-    /// Whether keys must support tap-miniscript signing.
-    taproot: bool,
     /// List of keys already in use, including metadata about spending
     /// path they are used in.
     keys: HashMap<Fingerprint, (Vec<(usize, usize)>, Key)>,
@@ -435,7 +432,6 @@ impl SelectKeySource {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         network: Network,
-        taproot: bool,
         actual_path: PathData,
         keys: HashMap<Fingerprint, (Vec<(usize, usize)>, Key)>,
         accounts: HashMap<Fingerprint, ChildNumber>,
@@ -448,7 +444,6 @@ impl SelectKeySource {
     ) -> Self {
         Self::new_for_chain(
             network.into(),
-            taproot,
             actual_path,
             keys,
             accounts,
@@ -462,7 +457,6 @@ impl SelectKeySource {
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_chain(
         chain: crate::chain::ChainId,
-        taproot: bool,
         actual_path: PathData,
         keys: HashMap<Fingerprint, (Vec<(usize, usize)>, Key)>,
         accounts: HashMap<Fingerprint, ChildNumber>,
@@ -477,7 +471,6 @@ impl SelectKeySource {
         Self {
             network,
             chain,
-            taproot: taproot && !chain.is_blake2b(),
             keys,
             accounts,
             actual_path,
@@ -579,14 +572,8 @@ impl SelectKeySource {
                     format!("{kind} {v}"),
                     None,
                     HwState::Unsupported(reason.clone()),
-                    is_compatible_with_tapminiscript(kind, Some(v)),
                 ),
-                None => (
-                    kind.to_string(),
-                    None,
-                    HwState::Unsupported(reason.clone()),
-                    is_compatible_with_tapminiscript(kind, None),
-                ),
+                None => (kind.to_string(), None, HwState::Unsupported(reason.clone())),
             },
             HardwareWallet::Locked {
                 kind, pairing_code, ..
@@ -596,7 +583,6 @@ impl SelectKeySource {
                 HwState::Locked {
                     pairing_code: pairing_code.clone(),
                 },
-                is_compatible_with_tapminiscript(kind, None),
             ),
             HardwareWallet::Supported {
                 kind,
@@ -608,14 +594,8 @@ impl SelectKeySource {
                     format!("{kind} {v}"),
                     Some(*fingerprint),
                     HwState::Supported,
-                    is_compatible_with_tapminiscript(kind, Some(v)),
                 ),
-                None => (
-                    kind.to_string(),
-                    Some(*fingerprint),
-                    HwState::Supported,
-                    is_compatible_with_tapminiscript(kind, None),
-                ),
+                None => (kind.to_string(), Some(*fingerprint), HwState::Supported),
             },
         };
 
@@ -625,13 +605,7 @@ impl SelectKeySource {
             first.make_ascii_uppercase();
         }
 
-        (
-            out.0,
-            out.1,
-            out.2,
-            out.3,
-            crate::hw_advisory::view::hit(hw),
-        )
+        (out.0, out.1, out.2, crate::hw_advisory::view::hit(hw))
     }
     pub fn route(msg: SelectKeySourceMessage) -> Message {
         Message::SelectKeySource(msg)
@@ -2023,19 +1997,15 @@ impl SelectKeySource {
         let alias = device.0.clone();
         let fg = device.1;
         let state = &device.2;
-        let support_taproot = device.3;
         let mut enabled = true;
-        let message = match (state, support_taproot, self.taproot) {
-            (HwState::Locked { pairing_code }, _, _) => Some(match pairing_code {
+        let message = match state {
+            HwState::Locked { pairing_code } => Some(match pairing_code {
                 Some(code) => {
                     localized_format!("Pairing code: {code}", "Código de vinculación: {code}")
                 }
                 None => localized_copy("Please unlock the device").to_string(),
             }),
-            (_, false, true) => {
-                Some(localized_copy("This device does not support taproot").to_string())
-            }
-            (HwState::Unsupported(ur), _, _) => {
+            HwState::Unsupported(ur) => {
                 enabled = false;
                 match ur {
                     UnsupportedReason::Version {
@@ -2089,7 +2059,7 @@ impl SelectKeySource {
         // Firmware advisory, if this device has one. It sits under the entry
         // and changes nothing about it: `enabled` above is untouched, so a
         // flagged device is picked exactly like any other.
-        match &device.4 {
+        match &device.3 {
             Some(hit) => Column::new()
                 .push(entry)
                 .push(crate::hw_advisory::view::section(
@@ -3076,7 +3046,6 @@ mod tests {
     fn empty_picker() -> SelectKeySource {
         SelectKeySource::new(
             Network::Signet,
-            false,
             PathData {
                 coordinates: vec![],
                 keys: vec![],

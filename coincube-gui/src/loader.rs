@@ -110,6 +110,11 @@ pub struct Loader {
     /// carries [`Self::cube_encryption_key`] instead.
     pub cube_signer: Option<app::cube_signer::CubeSigner>,
     pub connect_client: Option<crate::services::coincube::CoincubeClient>,
+    /// The adopted Connect session carried from an unlock (such as a restore's
+    /// "Open it"), for the App this Loader builds to adopt instead of reading
+    /// `connect.json`. Kept distinct from `connect_client`, which is the
+    /// daemon's fork or imported-wallet Esplora auth client.
+    pub(crate) app_session: Option<crate::services::coincube::CoincubeClient>,
     pub cube_encryption_key: Option<Arc<crate::services::connect::crypto::CubeEncryptionKey>>,
     /// The Spark load the unlock started, running beside this Loader's
     /// daemon start (see [`app::breez_spark::SparkStartup`]). The App is
@@ -132,6 +137,9 @@ pub struct Loader {
     step: Step,
     quote_provider: QuoteProvider,
     current_quote: Quote,
+    /// This Loader opens a Vault that Create Vault has just made: the App
+    /// offers "Update your Recovery Kit" over it once it opens (CDSK-34).
+    pub(crate) offer_vault_kit_update: bool,
 }
 
 /// A loaded Vault ([`Message::WalletsLoaded`]) waiting for the Spark load.
@@ -424,9 +432,7 @@ impl Loader {
                         || cube_signer.is_some()
                         || !matches!(spark.outcome(), Some(None))
                         || backup.is_some()
-                        || wallet_settings
-                            .as_ref()
-                            .is_none_or(|w| w.remote_backend_auth.is_some())) =>
+                        || wallet_settings.is_none()) =>
             {
                 Some(Error::Unexpected(
                     "Bitcoin Blake2b requires an authenticated Connect Vault session".into(),
@@ -494,9 +500,11 @@ impl Loader {
                 spark,
                 held_for_spark: HeldForSpark::default(),
                 connect_client,
+                app_session: None,
                 cube_encryption_key,
                 quote_provider,
                 current_quote,
+                offer_vault_kit_update: false,
             },
             task,
         )
@@ -820,6 +828,7 @@ impl Loader {
         }
         self.fork_session_revoked = true;
         self.connect_client = None;
+        self.app_session = None;
         self.cube_encryption_key = None;
         self.step = Step::Error(Box::new(Error::Unexpected(
             "Connect session changed; reopen this Cube".into(),
@@ -836,6 +845,7 @@ impl Loader {
     /// (any sign-in change), and stop a resync in flight from using it.
     pub(crate) fn clear_connect_session(&mut self) {
         self.connect_client = None;
+        self.app_session = None;
         self.cancel_fork_resync();
     }
 
@@ -1399,6 +1409,15 @@ pub async fn load_application(
             .recovery_kit_last_backed_up_keychain_descriptor_fingerprint
             .clone(),
         recovery_kit_password_backed_up: config.cube_settings.recovery_kit_password_backed_up,
+        recovery_kit_file: config.cube_settings.recovery_kit_file.clone(),
+        recovery_kit_connect_holds: config.cube_settings.recovery_kit_connect_holds,
+        passkey_cube: config.cube_settings.is_passkey_cube(),
+        connect_registered: config.cube_settings.is_connect_registered(),
+        created_with_recovery_kit: config
+            .cube_settings
+            .creation_recovery_kit
+            .as_ref()
+            .is_some_and(|kit| kit.has_seed),
         // Local-daemon path has no Connect tokens or gRPC URL; the user
         // would have to sign in via the Connect tab to populate these.
         connect_grpc_url: None,
@@ -1506,7 +1525,9 @@ fn cube_group<'a, M: 'a>(
         .spacing(CUBE_LOADER_GAP - QUOTE_DISPLAY_PADDING)
         .align_x(Alignment::Center)
         .push(cube)
-        .push(quote_display::display(&QuoteDisplayProps::new(quote)))
+        .push(quote_display::display_fixed_height(
+            &QuoteDisplayProps::new(quote),
+        ))
         .push(status)
 }
 
@@ -1946,7 +1967,7 @@ async fn start_fork_daemon(
     {
         return Err(Error::ChainUnavailable(reason));
     }
-    if !chain.is_blake2b() || settings.remote_backend_auth.is_some() {
+    if !chain.is_blake2b() {
         return Err(Error::Unexpected(
             "Authenticated Connect fork Vault required".into(),
         ));
@@ -2110,9 +2131,7 @@ fn validate_imported_open(
     let wallet_settings = wallet_settings.ok_or_else(|| {
         Error::Unexpected("The imported wallet's local registration is missing".into())
     })?;
-    if wallet_settings.wallet_id() != attachment.wallet_id
-        || wallet_settings.remote_backend_auth.is_some()
-    {
+    if wallet_settings.wallet_id() != attachment.wallet_id {
         return Err(Error::Unexpected(
             "The imported wallet registration does not match this Cube".into(),
         ));
@@ -2203,33 +2222,7 @@ async fn start_bitcoind_and_daemon_with_import_auth(
     } else {
         None
     };
-    // Promote pre-fallback vaults: rewrite `daemon.toml` so the
-    // Connect URL moves to `fallback_addr` and `mempool.space`
-    // becomes the primary `addr`. Idempotent (skips when
-    // `fallback_addr` is already present or `addr` isn't the
-    // Connect URL), so subsequent starts no-op. An I/O failure
-    // here is surfaced as a startup error rather than swallowed
-    // — if we can't migrate the file we shouldn't pretend we
-    // did.
-    let mut config = if found.main_descriptor.as_imported().is_some() {
-        // The imported wallet's provider order is an explicit user choice.
-        // The Vault-only legacy migration must never rewrite it.
-        found
-    } else {
-        match crate::installer::migration::migrate_esplora_config(&config_path) {
-            // Rewritten: read back what is now on disk.
-            Ok(true) => Config::from_file(Some(config_path)).map_err(Error::Config)?,
-            Ok(false) => found,
-            Err(e) => {
-                tracing::warn!(
-                "esplora-config migration failed for {}: {} — continuing with the existing daemon.toml",
-                config_path.display(),
-                e,
-            );
-                found
-            }
-        }
-    };
+    let mut config = migrate_vault_startup_config(found, config_path)?;
     drop(preflight_lock);
     if config.main_descriptor.as_imported().is_some() {
         authenticate_imported_connect_provider(
@@ -2270,6 +2263,39 @@ async fn start_bitcoind_and_daemon_with_import_auth(
         },
         info,
     ))
+}
+
+fn migrate_vault_startup_config(
+    found: Config,
+    config_path: std::path::PathBuf,
+) -> Result<Config, Error> {
+    // Promote pre-fallback vaults: rewrite `daemon.toml` so the
+    // Connect URL moves to `fallback_addr` and `mempool.space`
+    // becomes the primary `addr`. Idempotent (skips when
+    // `fallback_addr` is already present or `addr` isn't the
+    // Connect URL), so subsequent starts no-op. An I/O failure
+    // here is surfaced as a startup error rather than swallowed
+    // — if we can't migrate the file we shouldn't pretend we
+    // did.
+    if found.main_descriptor.as_imported().is_some() {
+        // The imported wallet's provider order is an explicit user choice.
+        // The Vault-only legacy migration must never rewrite it.
+        Ok(found)
+    } else {
+        match crate::installer::migration::migrate_esplora_config(&config_path) {
+            // Rewritten: read back what is now on disk.
+            Ok(true) => Config::from_file(Some(config_path)).map_err(Error::Config),
+            Ok(false) => Ok(found),
+            Err(e) => {
+                tracing::warn!(
+                "esplora-config migration failed for {}: {} — continuing with the existing daemon.toml",
+                config_path.display(),
+                e,
+            );
+                Ok(found)
+            }
+        }
+    }
 }
 
 async fn start_active_bitcoind(
@@ -2496,6 +2522,102 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[test]
+    fn cube_loader_status_stays_put_for_every_loader_quote() {
+        use crate::app::view::shared::landing::capture;
+        use coincube_ui::locale::{render_in, Language};
+
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../../coincube-ui/static/loading-quotes.json"))
+                .unwrap();
+        let quotes: Vec<Quote> = serde_json::from_value(catalog["quotes"].clone()).unwrap();
+        let step = Step::StartingDaemon { progress: 0.0 };
+        for language in [Language::English, Language::Spanish] {
+            for size in [(1024, 768), (1024, 900)] {
+                let mut baseline: Option<(f32, f32)> = None;
+                for quote in quotes.iter().filter(|quote| {
+                    quote
+                        .contexts
+                        .iter()
+                        .any(|context| matches!(context.as_str(), "loading" | "syncing" | "error"))
+                }) {
+                    let at = format!("cube-loader-{}-{language:?}-{size:?}", quote.id);
+                    let shown = capture::inspect_rendered_filled(
+                        &at,
+                        render_in(language, || view(&step, quote)),
+                        size,
+                        "dark",
+                        theme::Theme::dark(),
+                    );
+                    let attribution = if quote.category == "scripture" {
+                        format!("— {}", quote.author)
+                    } else {
+                        format!("— {}, {}", quote.author, quote.source)
+                    };
+                    let (cube, status, _) = render_in(language, || {
+                        // Natural bounds catch overflow even if a fixed box
+                        // would constrain the text's widget bounds.
+                        let natural = capture::inspect_filled(
+                            &at,
+                            quote_display::display::<()>(&QuoteDisplayProps::new(quote)).into(),
+                            (448, 768),
+                            "dark",
+                            theme::Theme::dark(),
+                            (448, 768),
+                        );
+                        let said = natural
+                            .text_bounds(quote.localized_text())
+                            .unwrap_or_else(|| panic!("{}: missing quote", at));
+                        let by = natural
+                            .text_bounds(&attribution)
+                            .unwrap_or_else(|| panic!("{}: missing author", at));
+                        for (words, expected) in
+                            [(quote.localized_text(), said), (&attribution, by)]
+                        {
+                            let actual = shown
+                                .text_bounds(words)
+                                .unwrap_or_else(|| panic!("{}: missing text {:?}", at, words));
+                            assert!(
+                                (actual.width - expected.width).abs() <= 0.5
+                                    && (actual.height - expected.height).abs() <= 0.5,
+                                "{}", format!("{at}: text changed size or was clipped: {actual:?}, natural {expected:?}")
+                            );
+                        }
+                        assert!(
+                            by.y + by.height - said.y <= 94.4 + 0.5,
+                            "{}",
+                            format!(
+                                "{at}: quote and author exceed four-line box: {said:?}, {by:?}"
+                            )
+                        );
+                        shown.assert_loader_quote_box(
+                            &at,
+                            (quote.localized_text(), &attribution),
+                            CopyText::StartingDaemon.get(),
+                            iced::Size::new(400.0, 4.0 * 14.0 * 1.3 + 6.0 + 12.0 * 1.3),
+                            32.0,
+                        )
+                    });
+                    if let Some((expected_cube, expected_status)) = baseline {
+                        assert!(
+                            (cube - expected_cube).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: Cube moved")
+                        );
+                        assert!(
+                            (status - expected_status).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: status moved")
+                        );
+                    } else {
+                        baseline = Some((cube, status));
+                    }
+                }
+                assert!(baseline.is_some());
+            }
+        }
+    }
+
     // A mainnet descriptor (so `Config::check()`'s xpub-network validation
     // passes against `network = "bitcoin"`), borrowed from coincubed's own
     // config tests.
@@ -2574,7 +2696,6 @@ mod tests {
             pinned_at: None,
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(false),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -3200,7 +3321,6 @@ mod chain_identity_tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(true),
             pending_rescan: None,
             keychain_keys_recorded: false,
@@ -3936,7 +4056,6 @@ mod bootstrap_backend_selection_tests {
     use super::chain_identity_tests::TESTNET_DESC;
     use super::tests::MAINNET_DESC;
     use super::*;
-    use crate::app::settings::AuthConfig;
     use crate::chain::ChainId;
     use std::path::PathBuf;
 
@@ -3958,22 +4077,9 @@ mod bootstrap_backend_selection_tests {
             pinned_at: Some(1_720_000_000),
             keys: Vec::new(),
             hardware_wallets: Vec::new(),
-            remote_backend_auth: None,
             start_internal_bitcoind: Some(true),
             pending_rescan: None,
             keychain_keys_recorded: false,
-        }
-    }
-
-    /// A Vault held on the remote backend: the fork route is for a local Vault
-    /// under an authenticated Connect *session*, never for a remote-backend one.
-    fn remote_backend_wallet() -> WalletSettings {
-        WalletSettings {
-            remote_backend_auth: Some(AuthConfig::new(
-                "someone@example.com".to_string(),
-                "wallet-uuid".to_string(),
-            )),
-            ..wallet()
         }
     }
 
@@ -4148,13 +4254,24 @@ mod bootstrap_backend_selection_tests {
             if error.to_string() == original));
         // Capability revocation may install a more specific refusal afterwards.
         let disabled =
-            "Bitcoin Blake2b is disabled. Check Global Settings before reopening this Cube.";
+            "Bitcoin Blake2b is disabled. Check App preferences before reopening this Cube.";
         loader.fail(Error::Unexpected(disabled.into()));
         let task = loader.update(Message::View(ViewMessage::Retry));
         assert_eq!(task.units(), 0);
         assert!(loader.fork_session_revoked);
         assert!(matches!(&loader.step, Step::Error(error)
             if error.to_string() == format!("Unexpected error: {disabled}")));
+        let rendered_es =
+            coincube_ui::locale::render_in(coincube_ui::locale::Language::Spanish, || {
+                coincube_ui::locale::notice(match &loader.step {
+                    Step::Error(error) => error.to_string(),
+                    _ => unreachable!("loader must be in Step::Error"),
+                })
+            });
+        assert_eq!(
+            rendered_es,
+            "Error inesperado: Bitcoin Blake2b está desactivado. Revisa Preferencias de la aplicación antes de volver a abrir este Cube."
+        );
         std::fs::remove_dir_all(root.path()).unwrap();
     }
 
@@ -4443,11 +4560,6 @@ mod bootstrap_backend_selection_tests {
                 ..ACCEPTED
             },
             Arm {
-                name: "a remote-backend Vault",
-                vault: || Some(remote_backend_wallet()),
-                ..ACCEPTED
-            },
-            Arm {
                 name: "a managed-node handle",
                 with_node: true,
                 ..ACCEPTED
@@ -4578,24 +4690,6 @@ mod bootstrap_backend_selection_tests {
         )
         .await
         .expect_err("an unauthenticated session cannot start the fork daemon");
-        assert!(
-            matches!(&err, Error::Unexpected(m) if m.as_str() == FORK_VAULT_REQUIRED),
-            "got {}",
-            err
-        );
-        assert_eq!(tree(root.path()), before);
-
-        // A remote-backend Vault.
-        let root = temp_root("start-remote");
-        let before = tree(root.path());
-        let err = start_connect_daemon(
-            root.clone(),
-            ChainId::BitcoinBlake2b,
-            remote_backend_wallet(),
-            authenticated_client(),
-        )
-        .await
-        .expect_err("a remote-backend Vault cannot start the fork daemon");
         assert!(
             matches!(&err, Error::Unexpected(m) if m.as_str() == FORK_VAULT_REQUIRED),
             "got {}",

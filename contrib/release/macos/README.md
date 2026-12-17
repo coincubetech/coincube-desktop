@@ -4,11 +4,27 @@ We distribute the application as a zipped [MacOS app bundle](https://developer.a
 
 ## Deployment target
 
-Shipping builds require **macOS 15 (Sequoia)** on both Apple Silicon and Intel.
-The repository's `.cargo/config.toml` forces `MACOSX_DEPLOYMENT_TARGET=15.0`
-for Cargo and native dependency builds, including the standalone Spark bridge.
-Run Cargo from this checkout (or a descendant) so it discovers that configuration.
-The app template's `LSMinimumSystemVersion` is also `15.0`.
+Shipping builds have one minimum per architecture:
+
+| Architecture | Target | Minimum |
+|---|---|---|
+| Apple Silicon | `aarch64-apple-darwin` | **macOS 15.0 (Sequoia)** |
+| Intel | `x86_64-apple-darwin` | **macOS 14.0 (Sonoma)** |
+
+The repository's `.cargo/config.toml` sets `MACOSX_DEPLOYMENT_TARGET=15.0` as a
+default (not forced) for Cargo and native dependency builds, including the
+standalone Spark bridge. Run Cargo from this checkout (or a descendant) so it
+discovers that configuration. Each macOS leg of `nightly.yml` and `releases.yml`
+sets `MACOSX_DEPLOYMENT_TARGET` from its `macos_min` matrix value, stamps it into
+the bundle's `LSMinimumSystemVersion` with PlistBuddy before signing (the
+template in `_coincube.zip` declares `15.0`), and passes it to
+`check-deployment-target.sh COINCUBE.app <minimum>`, which checks the bundle and
+all three binaries (`vtool` `minos`).
+
+Passkeys need macOS 15. On macOS 14 the Intel build is PIN-only: the passkey
+option is hidden when `services::passkey::macos::prf_supported()` is false, and
+passkey Cubes copied from a newer Mac are refused on the launcher with a pointer
+to the Recovery Kit.
 
 ## App icon (light and dark)
 

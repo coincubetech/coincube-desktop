@@ -29,11 +29,7 @@ use coincube_ui::{
     },
 };
 use iced::widget::text::IntoFragment;
-use iced::{
-    advanced::widget::Id,
-    widget::{container, scrollable},
-    Alignment, Length,
-};
+use iced::{advanced::widget::Id, widget::container, Alignment, Length};
 
 use crate::{
     app::{
@@ -53,7 +49,10 @@ use crate::app::state::connect::account::{
 
 use crate::app::view::Message as ViewMessage;
 
-pub fn connect_panel<'a>(state: &'a ConnectPanel) -> Element<'a, ViewMessage> {
+pub fn connect_panel<'a>(
+    state: &'a ConnectPanel,
+    live_updates: Option<crate::app::ConnectionStatus>,
+) -> Element<'a, ViewMessage> {
     let acct = &state.account;
     if acct.requires_authenticated_reopen() {
         return text::p1_regular(localized_copy("Connect authorization ended. Close and reopen this Cube through authenticated Connect startup to reconnect.")).into();
@@ -111,7 +110,9 @@ pub fn connect_panel<'a>(state: &'a ConnectPanel) -> Element<'a, ViewMessage> {
             .map(ViewMessage::ConnectAccount),
 
         ConnectFlowStep::Dashboard => match &acct.active_sub {
-            ConnectSubMenu::Overview => overview_ux(acct).map(ViewMessage::ConnectAccount),
+            ConnectSubMenu::Overview => {
+                overview_ux(acct, live_updates).map(ViewMessage::ConnectAccount)
+            }
             ConnectSubMenu::PlanBilling => plan_billing_ux(acct).map(ViewMessage::ConnectAccount),
             ConnectSubMenu::Security => security_ux(acct).map(ViewMessage::ConnectAccount),
             ConnectSubMenu::Duress => duress_ux(acct).map(ViewMessage::ConnectAccount),
@@ -195,23 +196,19 @@ pub fn connect_account_panel<'a>(
 pub enum ConnectSheetMessage {
     Account(ConnectAccountMessage),
     FocusAction(Id),
-    SelectSection(ConnectSheetSection),
     OpenAuthentication {
         create_account: bool,
     },
     /// "Not now" on the signed-out-by-Connect notice.
     DismissSignOut,
-    Close,
 }
 
-pub const CLOSE_ID: &str = "tenshu.connect.close";
-pub const CONTENT_SCROLL_ID: &str = "tenshu.connect.content-scroll";
 pub const EMAIL_INPUT_ID: &str = "tenshu.connect.auth.email";
 pub const OTP_INPUT_ID: &str = "tenshu.connect.auth.otp";
 pub const TWO_FACTOR_INPUT_ID: &str = "tenshu.connect.auth.authenticator";
 pub const TWO_FACTOR_SETTINGS_INPUT_ID: &str = "tenshu.connect.security.authenticator";
 
-/// Account-wide sections shown in the Connect sheet. Recovery
+/// Account-wide sections shown in `Settings › Connect`. Recovery
 /// services has its own section here without changing the older Home menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectSheetSection {
@@ -223,29 +220,57 @@ pub enum ConnectSheetSection {
     RecoveryServices,
 }
 
-/// The sheet's account navigation and the separate email/token flow. Its
-/// owner retains this page while the underlying account state changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectSheetPage {
-    Sections(ConnectSheetSection),
-    Authentication,
+/// Connect's content inside the unified Settings sheet (`Settings › Connect`).
+///
+/// The Settings shell draws the header, area toggle, Close button and left
+/// section menu. Sign-in steps run inside the Account section instead of in
+/// a separate 600px sheet.
+pub const PLAN_FLOW_SCROLL_ID: &str = "tenshu.connect.plan-flow-scroll";
+
+/// Own-screen Connect plan chooser / checkout flow (CDSK-68): renders the
+/// plan comparison or checkout state full-surface with zero Settings header,
+/// toggle, or left-rail chrome.
+pub fn plan_flow_own_screen<'a>(
+    acct: &'a ConnectAccountPanel,
+) -> Element<'a, ConnectAccountMessage> {
+    let mut inner = Column::new().spacing(16).width(Length::Fill);
+    if let Some(err) = &acct.error {
+        inner = inner.push(account_error_card(err));
+    }
+    inner = inner.push(plan_billing_ux(acct));
+
+    let body = iced::widget::scrollable(
+        Container::new(Container::new(inner).max_width(700.0).width(Length::Fill))
+            .center_x(Length::Fill)
+            .padding(iced::Padding {
+                top: 32.0,
+                right: 40.0,
+                bottom: 40.0,
+                left: 40.0,
+            })
+            .width(Length::Fill),
+    )
+    .id(PLAN_FLOW_SCROLL_ID)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    Container::new(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::container::background)
+        .into()
 }
 
-/// Connect's content inside an origin-preserving sheet. The caller draws the
-/// retained Launcher or Cube behind it and routes Close to that exact origin.
-/// This view never creates another account state or signs out on Close.
-///
-/// Geometry follows the Connect artboard (`design-review/canvas/P-Connect.dc.html`):
-/// a 72px header over a rule, a 232px section list with its own rule, and
-/// content inset 28/40px with a 680px reading width.
-pub fn connect_sheet<'a>(
+pub fn connect_area_content<'a>(
     acct: &'a ConnectAccountPanel,
-    page: ConnectSheetPage,
+    section: ConnectSheetSection,
+    auth_open: bool,
+    live_updates: Option<crate::app::ConnectionStatus>,
 ) -> Element<'a, ConnectSheetMessage> {
     let blocked = acct.requires_authenticated_reopen();
     let signed_in = matches!(acct.step, ConnectFlowStep::Dashboard) && !blocked;
     // Once token entry or duress verification begins, keep the real auth flow
-    // visible even if a stale caller page still names an account section.
+    // visible in Account even if `auth_open` was not toggled by the caller.
     let auth_in_progress = matches!(
         acct.step,
         ConnectFlowStep::OtpVerification { .. }
@@ -253,55 +278,41 @@ pub fn connect_sheet<'a>(
             | ConnectFlowStep::CheckingDuress { .. }
             | ConnectFlowStep::DuressRecovery { .. }
     );
-    let show_auth =
-        !signed_in && (matches!(page, ConnectSheetPage::Authentication) || auth_in_progress);
-    let requested_section = match page {
-        ConnectSheetPage::Sections(section) => section,
-        ConnectSheetPage::Authentication => ConnectSheetSection::Account,
-    };
-    // The sheet can outlive a feature refresh or account change. Never keep
-    // painting a hidden Duress route after its entitlement or launch gate drops.
     let active_section =
-        if requested_section == ConnectSheetSection::Duress && !(signed_in && acct.show_duress()) {
+        if section == ConnectSheetSection::Duress && !(signed_in && acct.show_duress()) {
             ConnectSheetSection::Account
         } else {
-            requested_section
+            section
         };
-    // A stored session that couldn't be checked is still this account's:
-    // the sheet says why instead of offering the sign-in form (L1).
     let unverified = (!signed_in && !blocked)
         .then_some(acct.unverified.as_ref())
         .flatten();
-    let title = if signed_in || unverified.is_some() {
-        "Connect account"
-    } else {
-        "Connect"
-    };
-    let identity = signed_in
-        .then_some(acct.user.as_ref())
-        .flatten()
-        .map(|user| user.email.as_str())
-        .or(unverified.map(|u| u.email.as_str()));
-    let heading = sheet_heading(title, identity);
-
-    let content = sheet_content(
+    let show_auth = !signed_in
+        && !blocked
+        && unverified.is_none()
+        && !matches!(acct.step, ConnectFlowStep::CheckingSession)
+        && active_section == ConnectSheetSection::Account
+        && (auth_open || auth_in_progress);
+    if show_auth {
+        let mut column = Column::new().width(Length::Fill);
+        if let Some((steps, step)) = auth_rail_position(acct) {
+            column = column
+                .push(crate::home::restore_frame::stepper(steps, step))
+                .push(iced::widget::Space::new().height(Length::Fixed(22.0)));
+        }
+        return column
+            .push(connect_account_body(acct).map(ConnectSheetMessage::Account))
+            .into();
+    }
+    sheet_content(
         acct,
         blocked,
         unverified,
-        show_auth,
+        false,
         signed_in,
         active_section,
-    );
-    let body = sheet_body(acct, content, show_auth, signed_in, active_section);
-
-    // The slot stays when there is no rail (a failed account check, duress
-    // recovery) so the body keeps its place in the tree.
-    let rail: Element<ConnectSheetMessage> = match auth_rail_position(acct) {
-        Some((steps, step)) if show_auth && !blocked => auth_rail(steps, step),
-        _ => iced::widget::Space::new().width(Length::Fill).into(),
-    };
-
-    sheet_surface(heading, rail, body, show_auth)
+        live_updates,
+    )
 }
 
 fn section_label(section: ConnectSheetSection) -> &'static str {
@@ -312,20 +323,6 @@ fn section_label(section: ConnectSheetSection) -> &'static str {
         ConnectSheetSection::DevicesSecurity => localized_copy("Devices & security"),
         ConnectSheetSection::Duress => localized_copy("Duress mode"),
         ConnectSheetSection::RecoveryServices => localized_copy("Recovery services"),
-    }
-}
-
-/// The sheet surface (`.sheet`): panel fill, 1px line, 12px radius.
-fn sheet_style(theme: &theme::Theme) -> container::Style {
-    let shell = &theme.colors.shell;
-    container::Style {
-        background: Some(iced::Background::Color(shell.panel)),
-        border: iced::Border {
-            color: shell.line,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        ..Default::default()
     }
 }
 
@@ -417,14 +414,6 @@ fn horizontal_rule<'a, M: 'a>() -> Element<'a, M> {
     container(iced::widget::Space::new())
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(theme::design::control::divider)
-        .into()
-}
-
-fn vertical_rule<'a, M: 'a>() -> Element<'a, M> {
-    container(iced::widget::Space::new())
-        .width(Length::Fixed(1.0))
-        .height(Length::Fill)
         .style(theme::design::control::divider)
         .into()
 }
@@ -657,7 +646,10 @@ fn sheet_action<'a>(
 
 /// Account-wide presentation shared by the sheet and the older Home panel.
 /// Plan, counts, and Recovery services stay in their own destinations.
-fn sheet_account_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
+fn sheet_account_ux<'a>(
+    state: &'a ConnectAccountPanel,
+    live_updates: Option<crate::app::ConnectionStatus>,
+) -> Element<'a, ConnectAccountMessage> {
     if state.delete_account.open {
         return delete_account::page(state);
     }
@@ -695,7 +687,11 @@ fn sheet_account_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAc
         .push(ruled_list([key_value_row(
             "Sign-in method",
             design_text::body(localized_copy("Email · one-time code")).into(),
-        )]));
+        )]))
+        .push(iced::widget::Space::new().height(Length::Fixed(24.0)))
+        .push(group_title(localized_copy("This computer")))
+        .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
+        .push(ruled_list([live_updates_row(live_updates)]));
     let column = match your_name::section(state) {
         Some(your_name) => column
             .push(iced::widget::Space::new().height(Length::Fixed(24.0)))
@@ -807,7 +803,7 @@ fn connect_account_body<'a>(acct: &'a ConnectAccountPanel) -> Element<'a, Connec
             cleared,
         } => duress_enroll::recovery_ux(unlock_at.as_ref(), passphrase, *submitting, *cleared),
         ConnectFlowStep::Dashboard => match &acct.active_sub {
-            ConnectSubMenu::Overview => overview_ux(acct),
+            ConnectSubMenu::Overview => overview_ux(acct, None),
             ConnectSubMenu::PlanBilling => plan_billing_ux(acct),
             ConnectSubMenu::Security => security_ux(acct),
             ConnectSubMenu::Duress => duress_ux(acct),
@@ -930,7 +926,7 @@ fn connect_benefit_rows<'a>() -> [(iced::widget::Text<'a, theme::Theme>, &'stati
         (lightning_outline_icon(), "Hosted Esplora server — use your Vault instantly while your node syncs", false),
         (laptop_icon(), "Sign Vault transactions from your phone with the companion COINCUBE Mobile app", false),
         (lightning_outline_icon(), "Lightning Address for Spark wallets", false),
-        (exclamation_circle_icon(), "Connect-enforced spending policies (Pro and Estate)", true),
+        (exclamation_circle_icon(), "Connect-enforced spending policies (Estate)", true),
     ]
 }
 
@@ -980,20 +976,6 @@ fn auth_rail_position(acct: &ConnectAccountPanel) -> Option<(&'static [&'static 
     } else {
         Some((&AUTH_STEPS, step))
     }
-}
-
-/// The sign-in step rail, in the same 52px band under the sheet header that
-/// Create Cube and Import or restore use, ruled off from the body.
-fn auth_rail<'a, M: 'a>(steps: &'static [&'static str], current: usize) -> Element<'a, M> {
-    Column::new()
-        .push(
-            container(crate::home::restore_frame::stepper(steps, current))
-                .width(Length::Fill)
-                .center_y(Length::Fixed(52.0))
-                .padding([0, 28]),
-        )
-        .push(horizontal_rule())
-        .into()
 }
 
 /// The rail position for an auth step. Done is the post-token account check
@@ -1263,8 +1245,11 @@ fn otp_ux<'a>(
         .into()
 }
 
-fn overview_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
-    sheet_account_ux(state)
+fn overview_ux<'a>(
+    state: &'a ConnectAccountPanel,
+    live_updates: Option<crate::app::ConnectionStatus>,
+) -> Element<'a, ConnectAccountMessage> {
+    sheet_account_ux(state, live_updates)
 }
 
 /// Source-backed Recovery services table. R03 can call this from its own
@@ -1404,10 +1389,12 @@ fn network_label(network: &str) -> String {
 const NEUTRAL_PROVENANCE_LABEL: &str = "Promotional access";
 
 /// Pre-launch campaign wording that must not render at launch (#511): no
-/// "Beta", no "free forever", no "Founding member", no year-one/year-two
-/// promises. Matched case-insensitively, with hyphens treated as spaces.
+/// "Beta", no "free forever", no year-one/year-two promises. Matched
+/// case-insensitively, with hyphens treated as spaces.
+///
+/// "Founding member" is intentionally allowed at launch (2026-12-14 pricing
+/// decision: Estate — Founding Member $5/mo or $50/yr, locked while subscribed).
 const STALE_CAMPAIGN_PHRASES: &[&str] = &[
-    "founding member",
     "free forever",
     "first year",
     "year one",
@@ -1428,7 +1415,7 @@ fn contains_stale_campaign_copy(copy: &str) -> bool {
 /// Launch-safe `(label, badge)` for the current plan's `plan_provenance`.
 ///
 /// The label and badge stay server-authored (the campaign engine owns grant
-/// semantics, so the desktop cannot know whether a grant is the 60-day launch
+/// semantics, so the desktop cannot know whether a grant is the 180-day launch
 /// offer, a year-one grant or an admin grant). Only stale campaign wording is
 /// filtered: a stale label becomes [`NEUTRAL_PROVENANCE_LABEL`] and a stale
 /// or empty badge is dropped. Returns `None` for purchased/free plans (no
@@ -1592,15 +1579,17 @@ fn checking_duress_ux<'a>(status: DuressGateStatus) -> Element<'a, ConnectAccoun
     col.width(Length::Fill).into()
 }
 
-/// Duress enrollment eligibility gate (Phase 2, Task 2.1).
+/// Duress mode dashboard, status, and Recovery-Kit eligibility surface.
 ///
-/// Inside the Connect dashboard the user is already signed in, so the tiers
-/// reduce to Tier 1 (Connect + CRK) and Tier 2 (Connect, no CRK). The sovereign
-/// Tier 3 flow lives behind a separate entry (Phase 8). The interactive
-/// multi-step wizard (`duress_enroll.rs`) builds on the credential rules in
-/// `services::duress::enroll`; this surface explains eligibility and the
-/// credentials the user will set, and surfaces the Tier 2 BIG warning.
+/// Duress is a paid (Pro/Estate) feature gated behind a complete, server-verified
+/// Recovery Kit for every Vault Cube, with new enrollment currently held under
+/// `ENROLLMENT_ON_HOLD`. Existing enrollments continue to render armed/disarmed
+/// device status, recovery, and disable controls.
 fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMessage> {
+    // Stealth Decoy Session: hide all duress status banners, badges, and controls.
+    if state.is_decoy_session_active() {
+        return Column::new().width(Length::Fill).into();
+    }
     // CDSK-4: new setup and its upsell are on hold for every plan. Existing
     // enrollment still exposes PIN status, recovery, and disable controls.
     if crate::services::duress::enroll::ENROLLMENT_ON_HOLD && !state.is_duress_enrolled() {
@@ -1618,6 +1607,12 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
     // Wizard takes over the panel while enrollment is in progress.
     if let Some(enroll) = &state.duress_enroll {
         return duress_enroll::enroll_ux(enroll);
+    }
+
+    // Local-arming form takes over the panel while arming new Real Cubes or a
+    // second desktop on an already-enrolled account.
+    if let Some(arm) = &state.duress_local_arm {
+        return duress_enroll::local_arm_ux(arm);
     }
 
     // The step-up re-auth dialog takes over the panel while a disable is in
@@ -1672,12 +1667,17 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
             )
             .push(iced::widget::Space::new().height(Length::Fixed(6.0)))
             .push(
-                text::p2_regular(localized_copy(
-                    "Unlocking any one Cube with your duress PIN wipes every Cube on this \
-                     device and signals Connect to lock your entire account — this locks all \
-                     of your Cubes, not just the one you opened. The device then shows a \
-                     dead-end screen until you clear duress from another trusted device.",
-                ))
+                text::p2_regular(match &state.duress_mode_summary {
+                    Some(summary) if summary.decoy_cube_id.is_some() => localized_copy(
+                        "Unlocking an armed PIN-protected Real Cube with your duress PIN opens your Decoy Cube and signals Connect to lock your account.",
+                    ),
+                    Some(_) => localized_copy(
+                        "Entering your duress PIN on an armed Cube wipes every Cube on this device and signals Connect to lock your account.",
+                    ),
+                    None => localized_copy(
+                        "A duress PIN on an armed device signals Connect to lock your account. Depending on the device's setup, it opens a Decoy Cube or wipes the local Cubes.",
+                    ),
+                })
                 .width(Length::Fill)
                 .style(theme::text::secondary),
             )
@@ -1710,19 +1710,33 @@ fn duress_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, ConnectAccountMe
         .as_ref()
         .map(|s| s.active)
         .unwrap_or(false);
-    let locally_armed = state.duress_locally_armed;
-
-    if locally_armed {
-        col = append_locally_armed_duress(state, col, duress_active);
-    } else if server_enrolled {
-        // Enrolled on the account but not armed on THIS device (set up on
-        // another device, or a local persist that didn't complete). Be honest:
-        // the duress PIN does nothing here. No setup CTA — re-enrolling an
-        // already-enrolled account is rejected server-side, and this device
-        // can't arm without the duress PIN it never had.
-        col = append_other_device_duress(col, duress_active);
-    } else {
-        col = append_duress_setup(state, col);
+    match state.duress_arm_status {
+        crate::app::LocalDuressArmStatus::Armed { has_unarmed_cubes } => {
+            col = append_locally_armed_duress(state, col, duress_active, has_unarmed_cubes);
+        }
+        crate::app::LocalDuressArmStatus::Unknown if server_enrolled => {
+            // Local state or Cube settings could not be read: never tell the
+            // user that entering their duress PIN will not trigger a wipe.
+            col = append_unknown_local_duress(col, duress_active);
+        }
+        crate::app::LocalDuressArmStatus::Unarmed if server_enrolled => {
+            // Enrolled on the account but confirmed not armed on THIS device
+            // (set up on another device, or a local persist that didn't
+            // complete). Be honest: the duress PIN does nothing here. No setup
+            // CTA — re-enrolling an already-enrolled account is rejected
+            // server-side, and this device can't arm without the duress PIN it
+            // never had.
+            col = append_other_device_duress(col, duress_active);
+        }
+        crate::app::LocalDuressArmStatus::Unknown => {
+            // Local state could not be verified and the server has not
+            // confirmed account enrollment; surface uncertainty without
+            // showing an unconfirmed disable control.
+            col = append_unknown_local_duress(col, true);
+        }
+        crate::app::LocalDuressArmStatus::Unarmed => {
+            col = append_duress_setup(state, col);
+        }
     }
 
     // Emergency contacts (Estate Notifications — PR 1). Rendered below the
@@ -1890,138 +1904,61 @@ fn divider_line<'a>() -> Element<'a, ConnectAccountMessage> {
         .into()
 }
 
-fn sheet_heading<'a>(
-    title: &'static str,
-    identity: Option<&'a str>,
-) -> Row<'a, ConnectSheetMessage> {
-    let mut heading = Row::new()
+fn live_updates_row<'a>(
+    live_updates: Option<crate::app::ConnectionStatus>,
+) -> Element<'a, ConnectAccountMessage> {
+    use crate::app::ConnectionStatus;
+    let (icon, status_word, tone, description) = match live_updates
+        .filter(ConnectionStatus::is_visible)
+    {
+        Some(status) => {
+            let (icon, tone) = match status {
+                ConnectionStatus::Connected => (check_circle_icon(), Tone::Good),
+                ConnectionStatus::Connecting => (clock_icon(), Tone::Muted),
+                ConnectionStatus::Reconnecting | ConnectionStatus::Renewing => {
+                    (warning_icon(), Tone::Warn)
+                }
+                ConnectionStatus::Offline => (dash_circle_icon(), Tone::Muted),
+                ConnectionStatus::RenewFailed => (x_circle_icon(), Tone::Bad),
+                ConnectionStatus::Inactive => unreachable!("filtered by is_visible"),
+            };
+            let description = if status == ConnectionStatus::RenewFailed {
+                crate::app::renew_failed_detail()
+            } else {
+                status.line().unwrap_or_else(|| {
+                    localized_copy("Updates from Connect reach this computer as they happen.")
+                        .to_owned()
+                })
+            };
+            (icon, localized_copy(status.word()), tone, description)
+        }
+        None => (
+            dash_circle_icon(),
+            localized_copy("Unavailable"),
+            Tone::Muted,
+            localized_copy("Updates from Connect reach this computer as they happen.").to_owned(),
+        ),
+    };
+    Row::new()
         .push(
-            iced::widget::text(localized_copy(title))
-                .size(24)
-                .font(coincube_ui::font::SEMIBOLD)
-                .style(theme::design::text::ink),
+            Column::new()
+                .push(design_text::label(localized_copy("Live updates")))
+                .push(lead(description))
+                .width(Length::Fill),
         )
+        .push(status_line(icon, status_word, tone))
         .spacing(16)
         .align_y(Alignment::Center)
-        .width(Length::Fill);
-    if let Some(email) = identity {
-        heading = heading.push(design_text::body(email).style(theme::design::text::muted));
-    }
-    heading = heading
-        .push(iced::widget::Space::new().width(Length::Fill))
-        .push(
-            FocusableAction::new(
-                CLOSE_ID,
-                centred(
-                    Row::new()
-                        .push(cross_icon().size(14).style(theme::design::text::ink))
-                        .push(design_text::label(localized_copy("Close")))
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                ),
-                ConnectSheetMessage::FocusAction,
-            )
-            .height(Length::Fixed(36.0))
-            .padding([0, 12])
-            .style(|theme, status| sheet_button_style(theme, status, ActionKind::Secondary))
-            .on_press(ConnectSheetMessage::Close),
-        );
-
-    heading
-}
-
-fn sheet_body<'a>(
-    acct: &'a ConnectAccountPanel,
-    content: Element<'a, ConnectSheetMessage>,
-    show_auth: bool,
-    signed_in: bool,
-    active_section: ConnectSheetSection,
-) -> Element<'a, ConnectSheetMessage> {
-    if !show_auth {
-        let navigation = sheet_navigation(acct, signed_in, active_section);
-        let reading_width = if signed_in && active_section == ConnectSheetSection::RecoveryServices
-        {
-            f32::INFINITY
-        } else {
-            680.0
-        };
-        Row::new()
-            .push(
-                container(navigation)
-                    .padding([16, 12])
-                    .width(Length::Fixed(232.0))
-                    .height(Length::Fill),
-            )
-            .push(vertical_rule())
-            .push(
-                scrollable(
-                    container(container(content).max_width(reading_width)).padding(iced::Padding {
-                        top: 28.0,
-                        right: 40.0,
-                        bottom: 40.0,
-                        left: 40.0,
-                    }),
-                )
-                .id(CONTENT_SCROLL_ID)
-                .width(Length::Fill)
-                .height(Length::Fill),
-            )
-            .height(Length::Fill)
-            .into()
-    } else {
-        container(
-            scrollable(container(content).padding(iced::Padding {
-                right: 30.0,
-                ..iced::Padding::ZERO
-            }))
-            .id(CONTENT_SCROLL_ID)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .max_width(600)
-        .center_x(Length::Fill)
-        .height(Length::Fill)
-        .padding(28)
         .into()
-    }
-}
-
-fn sheet_surface<'a>(
-    heading: Row<'a, ConnectSheetMessage>,
-    rail: Element<'a, ConnectSheetMessage>,
-    body: Element<'a, ConnectSheetMessage>,
-    show_auth: bool,
-) -> Element<'a, ConnectSheetMessage> {
-    container(
-        Column::new()
-            .push(
-                container(heading)
-                    .height(Length::Fixed(72.0))
-                    .center_y(Length::Fixed(72.0))
-                    .padding(iced::Padding {
-                        left: 28.0,
-                        right: 24.0,
-                        ..iced::Padding::ZERO
-                    }),
-            )
-            .push(horizontal_rule())
-            .push(rail)
-            .push(body)
-            .spacing(0)
-            .height(Length::Fill),
-    )
-    .max_width(if show_auth { 600 } else { 1040 })
-    .height(Length::Fill)
-    .style(sheet_style)
-    .into()
 }
 
 fn signed_in_sheet_section<'a>(
     acct: &'a ConnectAccountPanel,
     active_section: ConnectSheetSection,
+    live_updates: Option<crate::app::ConnectionStatus>,
 ) -> Element<'a, ConnectAccountMessage> {
     let section_content = match active_section {
-        ConnectSheetSection::Account => sheet_account_ux(acct),
+        ConnectSheetSection::Account => sheet_account_ux(acct, live_updates),
         ConnectSheetSection::PlanBilling => plan_billing_ux(acct),
         ConnectSheetSection::Contacts => contacts::contacts_ux(acct),
         ConnectSheetSection::DevicesSecurity => security_ux(acct),
@@ -2045,6 +1982,7 @@ fn sheet_content<'a>(
     show_auth: bool,
     signed_in: bool,
     active_section: ConnectSheetSection,
+    live_updates: Option<crate::app::ConnectionStatus>,
 ) -> Element<'a, ConnectSheetMessage> {
     if blocked {
         text::p1_regular("Connect authorization ended. Close and reopen this Cube through authenticated Connect startup to reconnect.").into()
@@ -2059,85 +1997,13 @@ fn sheet_content<'a>(
             .spacing(4)
             .into()
     } else if signed_in {
-        let content = signed_in_sheet_section(acct, active_section);
+        let content = signed_in_sheet_section(acct, active_section, live_updates);
         content.map(ConnectSheetMessage::Account)
     } else if active_section == ConnectSheetSection::Account {
         signed_out_account_ux(acct.signed_out_by)
     } else {
         signed_out_section_ux(active_section)
     }
-}
-
-fn sheet_navigation<'a>(
-    acct: &ConnectAccountPanel,
-    signed_in: bool,
-    active_section: ConnectSheetSection,
-) -> Column<'a, ConnectSheetMessage> {
-    let mut sections = vec![
-        (
-            "tenshu.connect.section.account",
-            ConnectSheetSection::Account,
-        ),
-        (
-            "tenshu.connect.section.plan",
-            ConnectSheetSection::PlanBilling,
-        ),
-        (
-            "tenshu.connect.section.contacts",
-            ConnectSheetSection::Contacts,
-        ),
-        (
-            "tenshu.connect.section.security",
-            ConnectSheetSection::DevicesSecurity,
-        ),
-    ];
-    if signed_in && acct.show_duress() {
-        sections.push(("tenshu.connect.section.duress", ConnectSheetSection::Duress));
-    }
-    sections.push((
-        "tenshu.connect.section.recovery",
-        ConnectSheetSection::RecoveryServices,
-    ));
-    let mut navigation = Column::new().spacing(6).height(Length::Fill);
-    for (id, section) in sections {
-        let selected = section == active_section;
-        let icon = match section {
-            ConnectSheetSection::Account => person_outline_icon(),
-            ConnectSheetSection::PlanBilling => credit_card_icon(),
-            ConnectSheetSection::Contacts => people_icon(),
-            ConnectSheetSection::DevicesSecurity => laptop_icon(),
-            ConnectSheetSection::Duress => shield_check_icon(),
-            ConnectSheetSection::RecoveryServices => shield_check_icon(),
-        };
-        let label = design_text::body(section_label(section));
-        navigation = navigation.push(
-            FocusableAction::new(
-                id,
-                centred(
-                    Row::new()
-                        .push(icon.size(18).style(if selected {
-                            theme::design::text::accent
-                        } else {
-                            theme::design::text::muted
-                        }))
-                        .push(if selected {
-                            label.font(coincube_ui::font::SEMIBOLD)
-                        } else {
-                            label
-                        })
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                ),
-                ConnectSheetMessage::FocusAction,
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(theme::design::size::NAV_ITEM_HEIGHT))
-            .padding([0, 12])
-            .style(move |theme, status| theme::design::control::nav_item(theme, status, selected))
-            .on_press(ConnectSheetMessage::SelectSection(section)),
-        );
-    }
-    navigation
 }
 
 fn append_verified_device<'a>(
@@ -2288,25 +2154,79 @@ fn append_locally_armed_duress<'a>(
     state: &'a ConnectAccountPanel,
     mut col: Column<'a, ConnectAccountMessage>,
     duress_active: bool,
+    has_unarmed_cubes: bool,
 ) -> Column<'a, ConnectAccountMessage> {
-    col = col.push(
-        Column::new()
-            .push(
-                text::p1_bold(localized_copy("Duress mode is enabled")).style(theme::text::success),
+    let decoy_summary = state
+        .duress_mode_summary
+        .as_ref()
+        .filter(|s| s.decoy_cube_id.is_some());
+
+    let mut status_col = Column::new()
+        .push(text::p1_bold(localized_copy("Duress mode is enabled")).style(theme::text::success))
+        .push(iced::widget::Space::new().height(Length::Fixed(8.0)));
+
+    if let Some(summary) = decoy_summary {
+        let decoy_label = summary
+            .decoy_cube_name
+            .as_deref()
+            .or(summary.decoy_cube_id.as_deref())
+            .unwrap_or("Decoy Cube");
+        let behavior_copy = if summary.scrub_real_vaults_on_decoy {
+            "On decoy unlock, Real Cubes are crypto-shredded from the system keychain and \
+             unlinked in the background while your Decoy Cube stays open."
+        } else {
+            "On decoy unlock, Real Cubes are hidden silently in a Stealth Decoy Session while \
+             your Decoy Cube opens normally."
+        };
+        let arm_copy = if has_unarmed_cubes {
+            format!(
+                "Decoy Mode is armed on PIN-protected Real Cubes that existed when you armed this device, but \
+                 newly created PIN-protected Real Cubes are not armed yet. Decoy Cube: {decoy_label}. \
+                 {behavior_copy}"
             )
-            .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
-            .push(
-                text::p2_regular(localized_copy(
-                    "Your duress PIN is armed on every Cube on this device. Entering it \
-                         at any Cube's unlock screen triggers a duress wipe and locks your \
-                         account.",
-                ))
+        } else {
+            format!(
+                "Decoy Mode is armed on every PIN-protected Real Cube on this device. Decoy Cube: \
+                 {decoy_label}. {behavior_copy}"
+            )
+        };
+        status_col = status_col.push(
+            text::p2_regular(arm_copy)
                 .width(Length::Fill)
                 .style(theme::text::secondary),
+        );
+    } else {
+        let armed_copy = if has_unarmed_cubes {
+            localized_copy(
+                "Your duress PIN is armed on Cubes that existed when you enabled Duress Mode, \
+                 but Cubes created afterward are not armed. Entering your duress PIN on an \
+                 armed Cube triggers a duress wipe and locks your account.",
             )
-            .spacing(2)
-            .width(Length::Fill),
-    );
+        } else {
+            localized_copy(
+                "Your duress PIN is armed on every Cube on this device. Entering it \
+                 at any Cube's unlock screen triggers a duress wipe and locks your \
+                 account.",
+            )
+        };
+        status_col = status_col.push(
+            text::p2_regular(armed_copy)
+                .width(Length::Fill)
+                .style(theme::text::secondary),
+        );
+    }
+
+    if has_unarmed_cubes && !duress_active && !crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+        status_col = status_col
+            .push(iced::widget::Space::new().height(Length::Fixed(12.0)))
+            .push(
+                button::primary(None, localized_copy("Arm new Cubes on this device"))
+                    .width(Length::Fixed(260.0))
+                    .on_press(ConnectAccountMessage::Duress(DuressMessage::StartLocalArm)),
+            );
+    }
+
+    col = col.push(status_col.spacing(2).width(Length::Fill));
 
     // Enrolled-state Recovery-Kit warning (master decision 6): if a Vault
     // Cube's kit is incomplete — e.g. a Vault created *after* enrollment,
@@ -2329,22 +2249,25 @@ fn append_locally_armed_duress<'a>(
     col
 }
 
-fn append_other_device_duress<'a>(
+fn append_unknown_local_duress<'a>(
     mut col: Column<'a, ConnectAccountMessage>,
     duress_active: bool,
 ) -> Column<'a, ConnectAccountMessage> {
     col = col.push(
         Column::new()
             .push(
-                text::p1_bold(localized_copy("Duress mode is enabled on your account"))
-                    .style(theme::text::primary),
+                text::p1_bold(localized_copy(
+                    "Could not verify local duress status on this device",
+                ))
+                .style(theme::text::warning),
             )
             .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
             .push(
                 text::p2_regular(localized_copy(
-                    "It was set up on another device, so it is not armed on this one — \
-                         entering your duress PIN here will not trigger a wipe. Manage duress \
-                         mode from the device where you enabled it.",
+                    "Local duress settings or Cube configuration could not be read, so \
+                     COINCUBE cannot confirm whether your duress PIN is armed on this \
+                     device. Do not assume entering your duress PIN here is safe until \
+                     local settings are readable again.",
                 ))
                 .width(Length::Fill)
                 .style(theme::text::secondary),
@@ -2352,6 +2275,53 @@ fn append_other_device_duress<'a>(
             .spacing(2)
             .width(Length::Fill),
     );
+
+    if !duress_active {
+        col = append_duress_disable_controls(col);
+    }
+
+    col
+}
+
+fn append_other_device_duress<'a>(
+    mut col: Column<'a, ConnectAccountMessage>,
+    duress_active: bool,
+) -> Column<'a, ConnectAccountMessage> {
+    let mut section = Column::new()
+        .push(
+            text::p1_bold(localized_copy("Duress mode is enabled on your account"))
+                .style(theme::text::primary),
+        )
+        .push(iced::widget::Space::new().height(Length::Fixed(8.0)))
+        .push(
+            text::p2_regular(if crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+                localized_copy(
+                    "It was set up on another device, so it is not armed on this one — \
+                     entering your duress PIN here will not trigger a wipe. Manage duress \
+                     mode from the device where you enabled it.",
+                )
+            } else {
+                localized_copy(
+                    "It was set up on another device, so it is not armed on this one — \
+                     entering your duress PIN here will not open your Decoy Cube or lock your \
+                     account. Arm this device below to protect local Cubes here too.",
+                )
+            })
+            .width(Length::Fill)
+            .style(theme::text::secondary),
+        );
+
+    if !duress_active && !crate::services::duress::enroll::ENROLLMENT_ON_HOLD {
+        section = section
+            .push(iced::widget::Space::new().height(Length::Fixed(12.0)))
+            .push(
+                button::primary(None, localized_copy("Arm this device"))
+                    .width(Length::Fixed(200.0))
+                    .on_press(ConnectAccountMessage::Duress(DuressMessage::StartLocalArm)),
+            );
+    }
+
+    col = col.push(section.spacing(2).width(Length::Fill));
 
     // Duress can still be turned off account-wide from here (the server
     // disable propagates to every device); this one just has no local PIN
@@ -2416,11 +2386,6 @@ fn append_duress_setup<'a>(
                     ))
                     .width(Length::Fill)
                     .style(theme::text::secondary),
-                )
-                .push(
-                    text::p2_regular(localized_copy("• A duress recovery-kit password — covers all your Cubes."))
-                        .width(Length::Fill)
-                        .style(theme::text::secondary),
                 )
                 .push(
                     text::p2_regular(localized_format!("• An unlock delay: {}.", "• Un retraso de desbloqueo: {}.", delays))
@@ -2845,7 +2810,7 @@ mod renewal_banner_tests {
         } else {
             "Sign out…"
         };
-        for label in ["Close", action_label, "Signed in on this device"] {
+        for label in [action_label, "Signed in on this device"] {
             let rect = bounds
                 .0
                 .iter()
@@ -2860,15 +2825,6 @@ mod renewal_banner_tests {
                 height,
                 rect
             );
-            if label == "Close" {
-                assert!(
-                    rect.y >= 0.0 && rect.y + rect.height <= size.height,
-                    "Close below viewport at {}x{}: {:?}",
-                    width,
-                    height,
-                    rect
-                );
-            }
         }
         if review_sign_out {
             assert!(bounds.0.iter().any(|(value, _)| value == "Cancel"));
@@ -2881,10 +2837,7 @@ mod renewal_banner_tests {
                 .filter(|(value, _)| value == email)
                 .map(|(_, rect)| rect)
                 .collect();
-            assert!(
-                email_bounds.len() >= 2,
-                "email missing from header or identity"
-            );
+            assert!(!email_bounds.is_empty(), "email missing from identity");
             assert!(
                 email_bounds
                     .iter()
@@ -2913,10 +2866,7 @@ mod renewal_banner_tests {
         )
         .await
         .expect("software renderer");
-        let mut element = connect_sheet(
-            account,
-            ConnectSheetPage::Sections(ConnectSheetSection::Account),
-        );
+        let mut element = connect_area_content(account, ConnectSheetSection::Account, false, None);
         let mut tree = Tree::new(element.as_widget());
         let size = iced::Size::new(width as f32, height as f32);
         let node = element.as_widget_mut().layout(
@@ -3027,7 +2977,7 @@ mod renewal_banner_tests {
         };
         account.step = step(false, None, false);
         let labels = visible_labels(
-            connect_sheet(&account, ConnectSheetPage::Authentication),
+            connect_area_content(&account, ConnectSheetSection::Account, true, None),
             &renderer,
         );
         assert!(
@@ -3046,7 +2996,7 @@ mod renewal_banner_tests {
 
         account.step = step(true, Some(TwoFactorStepFailure::Wrong), true);
         let labels = visible_labels(
-            connect_sheet(&account, ConnectSheetPage::Authentication),
+            connect_area_content(&account, ConnectSheetSection::Account, true, None),
             &renderer,
         );
         assert!(has(&labels, "Enter a backup code"));
@@ -3073,10 +3023,7 @@ mod renewal_banner_tests {
         let mut account = dashboard_panel();
         let security = |a: &ConnectAccountPanel| {
             visible_labels(
-                connect_sheet(
-                    a,
-                    ConnectSheetPage::Sections(ConnectSheetSection::DevicesSecurity),
-                ),
+                connect_area_content(a, ConnectSheetSection::DevicesSecurity, false, None),
                 &renderer,
             )
         };
@@ -3185,14 +3132,15 @@ mod renewal_banner_tests {
         features.duress_enabled = Some(true);
         account.features = Some(features);
 
-        for (name, step, page) in [
+        for (name, step, section, auth_open) in [
             (
                 "sign-in",
                 ConnectFlowStep::Login {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "sign-up",
@@ -3200,7 +3148,8 @@ mod renewal_banner_tests {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "token",
@@ -3211,21 +3160,24 @@ mod renewal_banner_tests {
                     is_signup: false,
                     cooldown: 0,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "done",
                 ConnectFlowStep::CheckingDuress {
                     status: DuressGateStatus::Checking,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "account-check-failed",
                 ConnectFlowStep::CheckingDuress {
                     status: DuressGateStatus::Unreachable,
                 },
-                ConnectSheetPage::Authentication,
+                ConnectSheetSection::Account,
+                true,
             ),
             (
                 "signed-out-account",
@@ -3233,7 +3185,8 @@ mod renewal_banner_tests {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Sections(ConnectSheetSection::Account),
+                ConnectSheetSection::Account,
+                false,
             ),
             (
                 "signed-out-plan-gate",
@@ -3241,34 +3194,39 @@ mod renewal_banner_tests {
                     email: String::new(),
                     loading: false,
                 },
-                ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling),
+                ConnectSheetSection::PlanBilling,
+                false,
             ),
             (
                 "plan",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling),
+                ConnectSheetSection::PlanBilling,
+                false,
             ),
             (
                 "security",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::DevicesSecurity),
+                ConnectSheetSection::DevicesSecurity,
+                false,
             ),
             (
                 "duress",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress),
+                ConnectSheetSection::Duress,
+                false,
             ),
             (
                 "recovery",
                 ConnectFlowStep::Dashboard,
-                ConnectSheetPage::Sections(ConnectSheetSection::RecoveryServices),
+                ConnectSheetSection::RecoveryServices,
+                false,
             ),
         ] {
             account.step = step;
             if matches!(account.step, ConnectFlowStep::Dashboard) {
                 account.user = Some(user());
             }
-            let mut element = connect_sheet(&account, page);
+            let mut element = connect_area_content(&account, section, auth_open, None);
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(
                 &mut tree,
@@ -3281,21 +3239,18 @@ mod renewal_banner_tests {
                 "{} overflows height",
                 name
             );
-            let labels = visible_labels(connect_sheet(&account, page), &renderer);
+            let labels = visible_labels(
+                connect_area_content(&account, section, auth_open, None),
+                &renderer,
+            );
             let rail: Vec<&str> = labels
                 .iter()
                 .map(String::as_str)
                 .filter(|label| AUTH_STEPS.contains(label))
                 .collect();
             if matches!(name, "sign-in" | "sign-up" | "token" | "done") {
-                // The rail sits in its band right under the header, ahead of
-                // the step's own copy, with its three steps in order.
-                let close = labels
-                    .iter()
-                    .position(|label| label == "Close")
-                    .expect("sheet header Close");
                 // A completed step shows the rail's check glyph in place of
-                // its number.
+                // its number, ahead of the step's own copy.
                 const CHECK: &str = "\u{f633}";
                 let expected = match name {
                     "token" => [CHECK, "Email", "2", "Token", "3", "Done"],
@@ -3303,7 +3258,7 @@ mod renewal_banner_tests {
                     _ => ["1", "Email", "2", "Token", "3", "Done"],
                 };
                 assert_eq!(
-                    labels.get(close + 1..close + 7).map(|rail| rail.to_vec()),
+                    labels.get(..6).map(|rail| rail.to_vec()),
                     Some(expected.map(String::from).to_vec()),
                     "{} rail: {:?}",
                     name,
@@ -3315,11 +3270,9 @@ mod renewal_banner_tests {
             }
             if name == "signed-out-account" {
                 assert!(labels.iter().any(|label| label == "Create account"));
-                assert!(labels.iter().any(|label| label == "Recovery services"));
             }
             if name == "signed-out-plan-gate" {
                 assert!(labels.iter().any(|label| label == "Sign in to see this"));
-                assert!(labels.iter().any(|label| label == "Account"));
             }
         }
     }
@@ -3339,31 +3292,23 @@ mod renewal_banner_tests {
         account.plan.as_mut().unwrap().entitlements.duress = true;
         account.features.as_mut().unwrap().duress_enabled = Some(true);
         let labels = visible_labels(
-            connect_sheet(
-                &account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-            ),
+            connect_area_content(&account, ConnectSheetSection::Duress, false, None),
             &renderer,
         );
-        assert!(labels.iter().any(|label| label == "Duress mode"));
         assert!(labels
             .iter()
             .any(|label| label == "Duress Mode setup is on hold."));
         assert!(!labels.iter().any(|label| label == "Set up Duress Mode"));
 
-        // A server kill switch or lost entitlement hides both navigation and
-        // stale route contents, including an in-flight enrollment screen.
+        // A server kill switch or lost entitlement hides stale route contents,
+        // including an in-flight enrollment screen.
         for (entitled, enabled) in [(true, false), (false, true)] {
             account.plan.as_mut().unwrap().entitlements.duress = entitled;
             account.features.as_mut().unwrap().duress_enabled = Some(enabled);
             let labels = visible_labels(
-                connect_sheet(
-                    &account,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-                ),
+                connect_area_content(&account, ConnectSheetSection::Duress, false, None),
                 &renderer,
             );
-            assert!(!labels.iter().any(|label| label == "Duress mode"));
             assert!(!labels
                 .iter()
                 .any(|label| label == "Duress Mode setup is on hold."));
@@ -3376,13 +3321,12 @@ mod renewal_banner_tests {
             status: DuressGateStatus::Checking,
         };
         let labels = visible_labels(
-            connect_sheet(
-                &account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-            ),
+            connect_area_content(&account, ConnectSheetSection::Duress, false, None),
             &renderer,
         );
-        assert!(!labels.iter().any(|label| label == "Duress mode"));
+        assert!(!labels
+            .iter()
+            .any(|label| label == "Duress Mode setup is on hold."));
         assert!(!labels
             .iter()
             .any(|label| label == "Signed in on this device"));
@@ -3442,21 +3386,21 @@ mod renewal_banner_tests {
                 badge
             );
         }
-        // The fixture above an "Expires Jul 4, 2027" line keeps a neutral label.
+        // The fixture above an "Expires Jul 4, 2027" line neutralizes its stale
+        // "first year" label while keeping the allowed "Founding member" badge.
         let granted = granted_estate(Some("2027-07-04T00:00:00Z"), Some("Founding member"));
         assert_eq!(
             plan_provenance_display(&granted),
-            Some((NEUTRAL_PROVENANCE_LABEL, None))
+            Some((NEUTRAL_PROVENANCE_LABEL, Some("Founding member")))
         );
     }
 
     /// Server labels/badges carrying banned pre-launch campaign copy are
     /// replaced by the neutral fallback label and the badge is dropped.
+    /// Launch-approved "Founding member" wording renders unchanged.
     #[test]
     fn stale_campaign_provenance_copy_falls_back_to_neutral() {
         for stale in [
-            "Founding member",
-            "FOUNDING MEMBER perks",
             "Estate free forever",
             "Free for your first year",
             "Free for year-one",
@@ -3473,8 +3417,21 @@ mod renewal_banner_tests {
                 stale
             );
         }
+        // Founding member pricing/badge wording is approved for launch.
+        let founding = provenance_plan(
+            PlanTier::Estate,
+            "Founding Member — rate locked while subscribed",
+            Some("Founding Member"),
+        );
+        assert_eq!(
+            plan_provenance_display(&founding),
+            Some((
+                "Founding Member — rate locked while subscribed",
+                Some("Founding Member")
+            ))
+        );
         // A clean label keeps rendering while only the stale badge is dropped.
-        let p = provenance_plan(PlanTier::Pro, "Partner grant", Some("Founding member"));
+        let p = provenance_plan(PlanTier::Pro, "Partner grant", Some("Beta cohort"));
         assert_eq!(plan_provenance_display(&p), Some(("Partner grant", None)));
         // Word matching: "Alphabetic" is not "Beta".
         assert!(!contains_stale_campaign_copy("Alphabetic betatron"));
@@ -4233,11 +4190,12 @@ mod renewal_banner_tests {
     }
 
     #[test]
-    fn recovery_kit_allowance_follows_cube_limit() {
+    fn recovery_kit_allowance_follows_kit_limit() {
         use billing::FeatureValue::Included;
         let mut account = dashboard_panel();
         let mut features = billing_v2_features();
-        // The server's bullet lags the entitlement (7 vs 10 Cubes).
+        // The server's bullet lags the entitlement (7 vs Estate's 10 kits;
+        // the fixture omits recoveryKitLimit, so the plan default applies).
         features
             .plans
             .iter_mut()
@@ -4248,7 +4206,10 @@ mod renewal_banner_tests {
         account.features = Some(features);
         account.plan = Some(plan(PlanTier::Estate, PlanStatus::Active, None));
         let rows = billing::account_feature_rows(&account);
-        assert!(rows.contains(&("Cube Recovery Kit (up to 10)".to_string(), Included)));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 10 per network)".to_string(),
+            Included
+        )));
         assert!(!rows.iter().any(|(n, _)| n.contains("up to 7")));
     }
 
@@ -4280,8 +4241,65 @@ mod renewal_banner_tests {
                 Value("10".to_string())
             ]
         );
-        assert_eq!(rows[4].1, [Included, Included, Included]);
-        assert_eq!(rows[7].1, [Muted("—".to_string()), ComingSoon, ComingSoon]);
+        assert_eq!(rows[4].1, vec![Included, Included, Included]);
+        assert_eq!(
+            rows[7].1,
+            vec![Muted("—".to_string()), ComingSoon, ComingSoon]
+        );
+    }
+
+    #[test]
+    fn launch_catalog_hides_pro_unless_account_is_grandfathered_pro() {
+        use billing::FeatureValue::{ComingSoon, Included, Muted, Value};
+        let mut launch_features = billing_v2_features();
+        launch_features.plans.retain(|p| p.name != "pro");
+        // Set Founding Member launch Estate prices ($5/mo, $50/yr).
+        let estate_info = launch_features
+            .plans
+            .iter_mut()
+            .find(|p| p.name == "estate")
+            .unwrap();
+        estate_info.price = Some(PlanPrice {
+            monthly: 5,
+            annual: 50,
+        });
+
+        let mut account = dashboard_panel();
+        account.plan = Some(plan(PlanTier::Free, PlanStatus::Active, None));
+        account.features = Some(launch_features.clone());
+        assert_eq!(
+            billing::visible_tiers(&account),
+            vec![PlanTier::Free, PlanTier::Estate]
+        );
+        let rows = billing::comparison_rows(&account);
+        assert_eq!(
+            rows[1].1,
+            vec![Value("1".to_string()), Value("10".to_string())]
+        );
+        assert_eq!(rows[4].1, vec![Included, Included]);
+        assert_eq!(rows[7].1, vec![Muted("—".to_string()), ComingSoon]);
+
+        // Offline defaults to the two public launch tiers (Free and Estate).
+        account.features = None;
+        assert_eq!(
+            billing::visible_tiers(&account),
+            vec![PlanTier::Free, PlanTier::Estate]
+        );
+
+        // A grandfathered Pro subscriber still sees Pro in the comparison table
+        // while the picker falls back to a purchasable tier without panicking.
+        account.plan = Some(plan(
+            PlanTier::Pro,
+            PlanStatus::Active,
+            Some("2099-01-01T00:00:00Z"),
+        ));
+        account.features = Some(launch_features);
+        assert_eq!(
+            billing::visible_tiers(&account),
+            vec![PlanTier::Free, PlanTier::Pro, PlanTier::Estate]
+        );
+        account.show_plan_comparison = true;
+        let _ = plan_billing_ux(&account);
     }
 
     #[test]
@@ -4610,10 +4628,8 @@ mod renewal_banner_tests {
             )
             .await
             .expect("software renderer");
-            let mut element = connect_sheet(
-                account,
-                ConnectSheetPage::Sections(ConnectSheetSection::PlanBilling),
-            );
+            let mut element =
+                connect_area_content(account, ConnectSheetSection::PlanBilling, false, None);
             let mut tree = Tree::new(element.as_widget());
             let viewport_size = iced::Size::new(width as f32, height as f32);
             let node = element.as_widget_mut().layout(
@@ -5852,7 +5868,9 @@ mod renewal_banner_tests {
         assert!(account.show_duress());
         let _ = duress_ux(&account);
 
-        account.duress_locally_armed = true;
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
         account.duress_state = Some(crate::services::coincube::DuressState {
             active: false,
             unlock_at: None,
@@ -5861,7 +5879,7 @@ mod renewal_banner_tests {
         });
         let _ = duress_ux(&account);
 
-        account.duress_locally_armed = false;
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
         account.duress_state = Some(crate::services::coincube::DuressState {
             active: true,
             unlock_at: None,
@@ -5890,6 +5908,7 @@ mod renewal_banner_tests {
                 method,
                 submitting: false,
                 error: Some("bad pin".to_string()),
+                passkey_ceremony: None,
             });
             let _ = duress_ux(&account);
         }
@@ -5907,6 +5926,7 @@ mod renewal_banner_tests {
             ))),
             submitting: true,
             error: None,
+            passkey_ceremony: None,
         });
         let _ = duress_ux(&account);
     }
@@ -5943,7 +5963,13 @@ mod renewal_banner_tests {
         for locally_armed in [false, true] {
             let mut account = dashboard_panel();
             account.plan.as_mut().unwrap().entitlements.duress = true;
-            account.duress_locally_armed = locally_armed;
+            account.duress_arm_status = if locally_armed {
+                crate::app::LocalDuressArmStatus::Armed {
+                    has_unarmed_cubes: false,
+                }
+            } else {
+                crate::app::LocalDuressArmStatus::Unarmed
+            };
             account.duress_state = Some(crate::services::coincube::DuressState {
                 active: false,
                 unlock_at: None,
@@ -5967,6 +5993,205 @@ mod renewal_banner_tests {
     }
 
     #[test]
+    fn second_desktop_and_unarmed_new_cubes_render_honest_arming_copy() {
+        use crate::app::view::shared::landing::capture;
+
+        // Second desktop: account is enrolled and this device registered a
+        // Connect code (`this_device_registered: true`), but no local Cube
+        // slots were armed (`LocalDuressArmStatus::Unarmed`).
+        let mut second = dashboard_panel();
+        second.plan.as_mut().unwrap().entitlements.duress = true;
+        second.duress_arm_status = crate::app::LocalDuressArmStatus::Unarmed;
+        second.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let second_view = capture::inspect_wide_content(
+            "duress-second-desktop",
+            duress_ux(&second),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(second_view.contains("set up on another device"));
+        assert!(second_view.contains("not armed on this one"));
+        assert!(!second_view.contains("armed on every Cube on this device"));
+
+        // First desktop after creating a new Cube post-enrollment: must NOT
+        // claim "armed on every Cube on this device".
+        let mut partial = dashboard_panel();
+        partial.plan.as_mut().unwrap().entitlements.duress = true;
+        partial.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: true,
+        };
+        partial.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let partial_view = capture::inspect_wide_content(
+            "duress-partial-cubes",
+            duress_ux(&partial),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(partial_view.contains("Cubes created afterward are not armed"));
+        assert!(!partial_view.contains("armed on every Cube on this device"));
+
+        // Unreadable local duress/settings state (`LocalDuressArmStatus::Unknown`):
+        // must surface uncertainty and NEVER claim entering the duress PIN will
+        // not trigger a wipe.
+        let mut unknown = dashboard_panel();
+        unknown.plan.as_mut().unwrap().entitlements.duress = true;
+        unknown.duress_arm_status = crate::app::LocalDuressArmStatus::Unknown;
+        unknown.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+        let unknown_view = capture::inspect_wide_content(
+            "duress-unknown-local",
+            duress_ux(&unknown),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(unknown_view.contains("Could not verify local duress status"));
+        assert!(unknown_view.contains("Disable Duress Mode"));
+        assert!(!unknown_view.contains("will not trigger a wipe"));
+        assert!(!unknown_view.contains("not armed on this one"));
+    }
+
+    #[test]
+    fn decoy_mode_status_copy_names_decoy_cube_and_behavior_in_both_themes() {
+        use crate::app::view::shared::landing::capture;
+
+        for (scrub, expected_behavior) in [
+            (false, "hidden silently in a Stealth Decoy Session"),
+            (true, "crypto-shredded from the system keychain"),
+        ] {
+            for has_unarmed_cubes in [false, true] {
+                let mut account = dashboard_panel();
+                account.plan.as_mut().unwrap().entitlements.duress = true;
+                account.duress_arm_status =
+                    crate::app::LocalDuressArmStatus::Armed { has_unarmed_cubes };
+                account.duress_mode_summary = Some(crate::app::LocalDuressModeSummary {
+                    decoy_cube_id: Some("decoy-spark".to_string()),
+                    decoy_cube_name: Some("Everyday Spark".to_string()),
+                    scrub_real_vaults_on_decoy: scrub,
+                });
+                account.duress_state = Some(crate::services::coincube::DuressState {
+                    active: false,
+                    unlock_at: None,
+                    enrolled: true,
+                    this_device_registered: true,
+                });
+                for (appearance, theme) in [
+                    ("dark", theme::Theme::dark()),
+                    ("light", theme::Theme::light()),
+                ] {
+                    let view = capture::inspect_wide_content(
+                        "duress-decoy-mode-status",
+                        duress_ux(&account),
+                        (1024, 768),
+                        appearance,
+                        theme,
+                        711,
+                    );
+                    assert!(
+                        view.contains("Decoy Cube: Everyday Spark"),
+                        "missing Decoy Cube name ({}, scrub={}, unarmed={})",
+                        appearance,
+                        scrub,
+                        has_unarmed_cubes
+                    );
+                    assert!(
+                        view.contains(expected_behavior),
+                        "missing behavior copy ({}, scrub={})",
+                        appearance,
+                        scrub
+                    );
+                    if has_unarmed_cubes {
+                        assert!(view
+                            .contains("newly created PIN-protected Real Cubes are not armed yet"));
+                    } else {
+                        assert!(
+                            view.contains("Decoy Mode is armed on every PIN-protected Real Cube")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn connect_panel_hides_duress_ui_during_decoy_session() {
+        use crate::app::view::shared::landing::capture;
+
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-connect-decoy-hide-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut account = dashboard_panel();
+        account.duress_datadir_override = Some(dir.clone());
+        account.plan.as_mut().unwrap().entitlements.duress = true;
+        account.features.as_mut().unwrap().duress_enabled = Some(true);
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
+        account.duress_state = Some(crate::services::coincube::DuressState {
+            active: false,
+            unlock_at: None,
+            enrolled: true,
+            this_device_registered: true,
+        });
+
+        assert!(account.show_duress());
+
+        let decoy_state = crate::services::duress::DuressLocalState {
+            enrolled: true,
+            active: true,
+            decoy_cube_id: Some("decoy-1".to_string()),
+            decoy_session_active: true,
+            ..Default::default()
+        };
+        decoy_state.save(&dir).unwrap();
+
+        assert!(
+            !account.show_duress(),
+            "ConnectAccountPanel::show_duress must return false during Decoy Session"
+        );
+        let view = capture::inspect_wide_content(
+            "duress-decoy-session-hidden",
+            duress_ux(&account),
+            (1024, 768),
+            "dark",
+            theme::Theme::dark(),
+            711,
+        );
+        assert!(
+            !view.contains("Duress")
+                && !view.contains("duress")
+                && !view.contains("Disable Duress Mode"),
+            "duress_ux must render zero duress telltales during Decoy Session"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn duress_status_fits_compact_connect_in_both_themes() {
         use crate::app::view::shared::landing::capture;
 
@@ -5975,7 +6200,9 @@ mod renewal_banner_tests {
         account.plan.as_mut().unwrap().entitlements.duress = true;
         account.plan.as_mut().unwrap().entitlements.duress_alerts = true;
         account.features.as_mut().unwrap().duress_enabled = Some(true);
-        account.duress_locally_armed = true;
+        account.duress_arm_status = crate::app::LocalDuressArmStatus::Armed {
+            has_unarmed_cubes: false,
+        };
         account.duress_state = Some(crate::services::coincube::DuressState {
             active: false,
             unlock_at: None,
@@ -6009,10 +6236,7 @@ mod renewal_banner_tests {
             };
             let inspection = capture::inspect_full_window(
                 "duress-status-sheet",
-                connect_sheet(
-                    &account,
-                    ConnectSheetPage::Sections(ConnectSheetSection::Duress),
-                ),
+                connect_area_content(&account, ConnectSheetSection::Duress, false, None),
                 (1024, 768),
                 appearance,
                 theme,
@@ -6069,7 +6293,7 @@ mod renewal_banner_tests {
             ConnectFlowStep::Dashboard,
         ] {
             panel.account.step = step;
-            let _ = connect_panel(&panel);
+            let _ = connect_panel(&panel, None);
         }
     }
 
@@ -6136,7 +6360,7 @@ mod renewal_banner_tests {
         account.overview_contact_count = Some(42);
         account.overview_cube_count = Some(84);
         account.recovery_services = RecoveryServicesState::Ready(Vec::new());
-        let labels = visible_labels(overview_ux(&account), &renderer);
+        let labels = visible_labels(overview_ux(&account, None), &renderer);
 
         for expected in [
             "Account",
@@ -6172,9 +6396,67 @@ mod renewal_banner_tests {
         assert_eq!(connect_benefit_rows().len(), 7);
 
         account.review_sign_out = true;
-        let review = visible_labels(overview_ux(&account), &renderer);
+        let review = visible_labels(overview_ux(&account, None), &renderer);
         assert!(review.iter().any(|label| label == "Sign out"));
         assert!(review.iter().any(|label| label == "Cancel"));
+    }
+
+    #[tokio::test]
+    async fn in_app_connect_panel_overview_forwards_live_stream_status() {
+        use crate::app::ConnectionStatus;
+        use iced::advanced::renderer::Headless;
+
+        let renderer = <iced::Renderer as Headless>::new(
+            coincube_ui::font::REGULAR,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .await
+        .expect("software renderer");
+        let mut panel = ConnectPanel::new(
+            None,
+            "cube-uuid".to_string(),
+            "Family Vault".to_string(),
+            "bitcoin".to_string(),
+            true,
+        );
+        panel.account = dashboard_panel();
+        panel.account.active_sub = ConnectSubMenu::Overview;
+
+        let connected = visible_labels(
+            connect_panel(&panel, Some(ConnectionStatus::Connected)),
+            &renderer,
+        );
+        assert!(
+            connected.iter().any(|label| label == "Live updates"),
+            "connected overview should show Live updates: {:?}",
+            connected
+        );
+        assert!(
+            connected.iter().any(|label| label == "On"),
+            "connected overview should show 'On' instead of Unavailable: {:?}",
+            connected
+        );
+        assert!(
+            !connected.iter().any(|label| label == "Unavailable"),
+            "connected overview must not fall back to Unavailable: {:?}",
+            connected
+        );
+
+        let inactive = visible_labels(
+            connect_panel(&panel, Some(ConnectionStatus::Inactive)),
+            &renderer,
+        );
+        assert!(
+            inactive.iter().any(|label| label == "Unavailable"),
+            "inactive stream should show Unavailable: {:?}",
+            inactive
+        );
+        assert!(
+            !inactive.iter().any(|label| label == "Connecting…"),
+            "inactive stream must not paint Connecting…: {:?}",
+            inactive
+        );
     }
 
     /// Lay out the real sheet at the minimum and reference window sizes.
@@ -6236,8 +6518,6 @@ mod renewal_banner_tests {
         )
         .await
         .expect("software renderer");
-        let page = ConnectSheetPage::Sections(ConnectSheetSection::Account);
-
         let mut waiting = ConnectAccountPanel::new();
         waiting.step = ConnectFlowStep::Login {
             email: String::new(),
@@ -6248,12 +6528,11 @@ mod renewal_banner_tests {
             trouble: Trouble::Offline,
             attempts: 2,
         });
-        let labels = visible_labels(connect_sheet(&waiting, page), &renderer);
-        for expected in [
-            "Connect account",
-            "alex@example.test",
-            "No internet connection",
-        ] {
+        let labels = visible_labels(
+            connect_area_content(&waiting, ConnectSheetSection::Account, false, None),
+            &renderer,
+        );
+        for expected in ["Account", "No internet connection"] {
             assert!(
                 labels.iter().any(|l| l == expected),
                 "{}: {:?}",
@@ -6271,7 +6550,10 @@ mod renewal_banner_tests {
             loading: false,
         };
         ended.signed_out_by = Some(crate::app::SignedOutBy::SessionEnded);
-        let labels = visible_labels(connect_sheet(&ended, page), &renderer);
+        let labels = visible_labels(
+            connect_area_content(&ended, ConnectSheetSection::Account, false, None),
+            &renderer,
+        );
         for expected in [
             "Your Connect session on this computer ended",
             "Not now",
@@ -6285,7 +6567,10 @@ mod renewal_banner_tests {
             );
         }
         let plain = ConnectAccountPanel::new();
-        let labels = visible_labels(connect_sheet(&plain, page), &renderer);
+        let labels = visible_labels(
+            connect_area_content(&plain, ConnectSheetSection::Account, false, None),
+            &renderer,
+        );
         assert!(!labels.iter().any(|l| l == "Not now"));
     }
 
@@ -6304,14 +6589,13 @@ mod renewal_banner_tests {
         let account = dashboard_panel();
         let labels = |section| {
             visible_labels(
-                connect_sheet(&account, ConnectSheetPage::Sections(section)),
+                connect_area_content(&account, section, false, None),
                 &renderer,
             )
         };
 
         let overview = labels(ConnectSheetSection::Account);
         for expected in [
-            "Connect account",
             "Signed in on this device",
             "Sign-in method",
             "What Connect provides",
@@ -6338,13 +6622,6 @@ mod renewal_banner_tests {
             !overview
                 .iter()
                 .any(|l| l.contains("marketplace") || l.contains("Buy/Sell")),
-            "{:?}",
-            overview
-        );
-        // The section list already routes to Plan & billing.
-        assert_eq!(
-            overview.iter().filter(|l| *l == "Plan & billing").count(),
-            1,
             "{:?}",
             overview
         );
@@ -6382,10 +6659,7 @@ mod delete_account_view_tests {
     fn render(account: &ConnectAccountPanel, scenario: &str) -> capture::Inspection {
         capture::inspect_full_window(
             scenario,
-            connect_sheet(
-                account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Account),
-            ),
+            connect_area_content(account, ConnectSheetSection::Account, false, None),
             (1024, 768),
             "dark",
             theme::Theme::dark(),
@@ -6530,10 +6804,7 @@ mod your_name_view_tests {
     fn render(account: &ConnectAccountPanel, scenario: &str) -> capture::Inspection {
         capture::inspect_full_window(
             scenario,
-            connect_sheet(
-                account,
-                ConnectSheetPage::Sections(ConnectSheetSection::Account),
-            ),
+            connect_area_content(account, ConnectSheetSection::Account, false, None),
             (1024, 768),
             "dark",
             theme::Theme::dark(),

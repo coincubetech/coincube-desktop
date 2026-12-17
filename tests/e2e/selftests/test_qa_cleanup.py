@@ -248,7 +248,7 @@ def test_capacity_available_performs_no_cleanup(monkeypatch):
         account={'tokens': {'access_token': 'synthetic'}}, account_user_id=5, config={'qa_cleanup': {'version': 1, 'preserve_runs': []}})
     monkeypatch.setattr('harness.provisioning.http', lambda url, **kwargs: sponsor.encoded(
         {'success': True, 'data': {'entitlements': {'personalKeyLimit': 7}}} if url.endswith('/plan') else
-        {'success': True, 'data': {'userId': 5, 'network': 'testnet4', 'noOfKeys': 0, 'keyLimit': 21}}))
+        {'success': True, 'data': {'keychains': [{'userId': 5, 'network': 'testnet4', 'noOfKeys': 0, 'keyLimit': 21}]}}))
     monkeypatch.setattr(cleanup, 'ensure_capacity', lambda _: pytest.fail('cleanup without a capacity refusal'))
     monkeypatch.setattr(cleanup, 'reconcile_capacity', lambda _: False)
     FreshRunner.preflight_capacity(runner)
@@ -428,7 +428,7 @@ def test_capacity_resume_finishes_cube_after_key_success_even_with_free_slot(flo
     runner.preflight_capacity = MethodType(FreshRunner.preflight_capacity, runner)
     monkeypatch.setattr('harness.provisioning.http', lambda url, **kwargs: sponsor.encoded(
         {'success': True, 'data': {'entitlements': {'personalKeyLimit': 7}}} if url.endswith('/plan') else
-        {'success': True, 'data': {'userId': 5, 'network': 'testnet4', 'noOfKeys': 6, 'keyLimit': 21}}))
+        {'success': True, 'data': {'keychains': [{'userId': 5, 'network': 'testnet4', 'noOfKeys': 6, 'keyLimit': 21}]}}))
     runner.preflight_capacity()
     assert cloud['cube'] is None
     assert cloud['deletes'] == ['/connect/cubes/12/vault', '/keys/delete', '/connect/cubes/12']

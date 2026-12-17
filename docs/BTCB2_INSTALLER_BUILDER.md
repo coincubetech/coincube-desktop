@@ -14,10 +14,10 @@ clients are refused at the public boundary. This constructs a Vault flow; it
 does not enable Claim/Split or seed-only fork products. Home creation separately
 requires the current authenticated account flag.
 
-The descriptor editor resets stale Taproot state on chain load, refuses a
-Taproot event, rejects invalid type/chain at apply, and hides the Taproot picker
-in every template's advanced settings. P2WSH remains the supported creation
-format. These guards are independent of the global dormant runtime gate.
+Every native Vault template compiles its spending and recovery paths to P2WSH
+on both Bitcoin and Bitcoin Blake2b. The editor checks that its chain matches
+the installer context before applying the policy. Bitcoin Vault restore parses
+the original descriptor, including compatible Taproot policies.
 
 The integrated route includes installer/seed isolation, registration chain
 mapping, loader isolation, signer discovery and explicit descriptor key-picker

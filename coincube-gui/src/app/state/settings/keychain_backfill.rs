@@ -92,7 +92,6 @@ pub fn record_keychain_keys(
         entry.keys.push(KeySetting {
             name: key.name.clone(),
             master_fingerprint: *fp,
-            provider_key: None,
             is_border_wallet: false,
             grid_seed_source: None,
             replay_protected: None,
@@ -197,7 +196,6 @@ mod tests {
                 pinned_at: wallet.pinned_at,
                 keys,
                 hardware_wallets: vec![],
-                remote_backend_auth: None,
                 start_internal_bitcoind: None,
                 pending_rescan: None,
                 keychain_keys_recorded: false,
@@ -249,7 +247,6 @@ mod tests {
         let named = |hex: &str, name: &str| KeySetting {
             name: name.to_string(),
             master_fingerprint: fp(hex),
-            provider_key: None,
             is_border_wallet: false,
             grid_seed_source: None,
             replay_protected: Some(true),

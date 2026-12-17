@@ -21,7 +21,7 @@
 
 use coincube_ui::locale::copy as localized_copy;
 use coincube_ui::localized_format;
-use iced::widget::{scrollable, Space};
+use iced::widget::Space;
 use iced::{Alignment, Length, Task};
 
 use coincube_ui::{
@@ -321,7 +321,7 @@ impl RecoverVaultPanel {
     }
 }
 
-/// Renders the discovery surface for the launcher main-content area.
+/// Renders the discovery surface inside the Import or restore sheet.
 pub fn view(panel: &RecoverVaultPanel) -> Element<'_, RecoverVaultMessage> {
     let header = Column::new()
         .spacing(8)
@@ -373,7 +373,7 @@ pub fn view(panel: &RecoverVaultPanel) -> Element<'_, RecoverVaultMessage> {
             for row in rows {
                 col = col.push(vault_row(row, panel.active.as_ref()));
             }
-            scrollable(col).into()
+            col.into()
         }
     };
 

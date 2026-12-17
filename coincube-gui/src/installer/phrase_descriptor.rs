@@ -269,14 +269,16 @@ impl VaultKeyReview {
         let mut keys: Vec<ReviewedKey> = Vec::new();
         let mut note = |key: &DescriptorPublicKey| {
             let (fingerprint, origin_path) = origin(key);
-            if !keys
-                .iter()
-                .any(|k| k.fingerprint == fingerprint && k.origin_path == origin_path)
-            {
+            let signs_here = signs(key);
+            if !keys.iter().any(|k| {
+                k.fingerprint == fingerprint
+                    && k.origin_path == origin_path
+                    && k.signs_here == signs_here
+            }) {
                 keys.push(ReviewedKey {
                     fingerprint,
                     origin_path,
-                    signs_here: signs(key),
+                    signs_here,
                 });
             }
         };
@@ -356,10 +358,17 @@ impl VaultKeyReview {
     pub fn device_line(&self) -> String {
         let p = self.primary;
         if p.held == 0 {
-            localized_format!(
-                "Holds none of the keys. This device can't sign for this Vault.",
-                "No tiene ninguna de las claves. Este dispositivo no puede firmar por este Vault."
-            )
+            if self.holds_any() {
+                localized_format!(
+                    "Holds none of the primary spending keys. This device can't spend on the primary path.",
+                    "No tiene ninguna de las claves de gasto principales. Este dispositivo no puede gastar en la ruta principal."
+                )
+            } else {
+                localized_format!(
+                    "Holds none of the keys. This device can't sign for this Vault.",
+                    "No tiene ninguna de las claves. Este dispositivo no puede firmar por este Vault."
+                )
+            }
         } else if p.total == 1 {
             localized_format!(
                 "Holds the key. This Cube can sign on its own.",

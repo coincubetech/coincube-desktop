@@ -116,14 +116,25 @@ def identity(directory, run_id, binding):
             and a["cube_id"] == state.get("cube_id") and type(a["cube_id"]) is int and type(state.get("cube_id")) is int
             and a["cube_id"] > 0 and a["strict_acceptance"] == {"version": 1, "config_binding": binding}, "TARGET_FIELDS")
     process = a["strict_process"]
+    qa_build = a["qa_build"]
+    android = isinstance(qa_build, dict) and qa_build.get("platform") == "android"
+    # A standalone Android build receipt binds the isolated package as well
+    # as its candidate hash. Original iOS sponsor receipts retain their shape.
+    bundle = "io.coincube.keychainApp.qa" if android else "io.coincube.keychainApp"
     require(isinstance(process, dict) and isinstance(process.get("process"), dict)
-            and process["process"].get("bundle_id") == "io.coincube.keychainApp"
+            and process["process"].get("bundle_id") == bundle
             and type(process["process"].get("pid")) is int and process["process"]["pid"] > 0
             and type(process.get("build")) is int and process["build"] >= 39
             and isinstance(process.get("device"), str) and re.fullmatch(r"[0-9a-f]{64}", process["device"]), "PROCESS")
     require(isinstance(a["qa_build"], dict) and isinstance(a["qa_build"].get("app"), dict)
             and a["qa_build"].get("define") == "COINCUBE_QA_HOME_REFRESH=true"
             and a["qa_build"].get("app", {}).get("build") == process["build"], "BUILD")
+    if android:
+        require(qa_build["app"].get("package") == bundle
+                and isinstance(qa_build["app"].get("apk_sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", qa_build["app"]["apk_sha256"])
+                and isinstance(process["process"].get("window"), str)
+                and re.fullmatch(r"[0-9a-f]+", process["process"]["window"]), "BUILD")
     require(isinstance(a["target_key_id"], str) and a["target_key_id"]
             and isinstance(a["target_fingerprint"], str) and re.fullmatch(r"[0-9a-f]{8}", a["target_fingerprint"]), "TARGET_FIELDS")
     sponsor.p2wsh_script(a["receive_address"])

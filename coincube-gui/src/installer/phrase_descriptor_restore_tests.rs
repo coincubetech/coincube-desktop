@@ -949,3 +949,65 @@ fn phrase_descriptor_installer_accepts_all_bitcoin_networks_without_connect() {
         assert!(is_empty_dir(dir.path()));
     }
 }
+
+#[test]
+fn changing_phrase_after_going_back_refreshes_descriptor_seed_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut installer = installer(&root);
+
+    // First enter the matching phrase and paste the descriptor.
+    enter_phrase(&mut installer);
+    assert_eq!(installer.current, 1);
+    drop(installer.update(Message::DefineDescriptor(
+        message::DefineDescriptor::ImportDescriptor(fixture.to_string()),
+    )));
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 2);
+    assert!(installer
+        .context
+        .phrase_descriptor_review
+        .as_ref()
+        .unwrap()
+        .can_sign_alone());
+
+    // Go back through Descriptor to Phrase and replace the phrase with an unrelated one.
+    drop(installer.update(Message::Previous));
+    assert_eq!(installer.current, 1);
+    drop(installer.update(Message::Previous));
+    assert_eq!(installer.current, 0);
+    let other = coincube_core::bip39::Mnemonic::from_entropy(&[11; 16]).unwrap();
+    for (index, word) in other.words().enumerate() {
+        drop(installer.update(Message::MnemonicWord(index, word.to_owned())));
+    }
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 1);
+    drop(installer.update(Message::Next));
+    assert_eq!(installer.current, 2);
+
+    let review = installer.context.phrase_descriptor_review.as_ref().unwrap();
+    assert!(
+        !review.holds_any(),
+        "stale match must not survive phrase edit"
+    );
+    assert!(!review.can_sign_alone());
+    assert!(review.device_line().contains("can't sign"));
+}
+
+#[test]
+fn recovery_only_phrase_does_not_claim_primary_or_no_keys() {
+    let me = signer_from(&phrase(), Network::Bitcoin);
+    let other = other_signer(11, Network::Bitcoin);
+    let descriptor = vault(
+        PathInfo::Single(key(&other, "48'/0'/0'/2'")),
+        PathInfo::Single(key(&me, "48'/0'/1'/2'")),
+    );
+    let review = VaultKeyReview::new(&descriptor, Some(&me), Network::Bitcoin);
+    assert!(review.holds_any());
+    assert!(!review.can_sign_alone());
+    assert_eq!(review.primary.held, 0);
+    assert_eq!(review.recovery[0].1.held, 1);
+    assert!(review.device_line().contains("primary spending keys"));
+    assert!(review.recovery_lines()[0].contains("this device can spend alone"));
+}

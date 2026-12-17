@@ -201,6 +201,14 @@ pub enum Message {
     /// the import panel stood in for it (a forwarded signature). Delivered to
     /// that panel, never to the import panel; see `App::update_dispatch`.
     RoutePanelResult(Box<Message>),
+    /// A `Signed` or `Updated` result of the Transfer signer's own work,
+    /// tagged with the signing request `(request_id, generation, direction)`
+    /// that opened it. Delivered to the Overview whichever page is open; a
+    /// result for a signer since closed (Close, then Sign again) is dropped.
+    TransferSignerResult {
+        request: (u64, u64, view::global_home::TransferDirection),
+        result: Box<Message>,
+    },
     /// UI-only signal to recompute collected signatures and re-evaluate the
     /// Sign picker's close/broadcast state after an in-memory PSBT merge —
     /// distinct from `Updated(Ok)`, which additionally marks the spend tx as
@@ -245,9 +253,12 @@ pub enum Message {
     /// for fetching payments. This limit may differ from HISTORY_EVENT_PAGE_SIZE when
     /// multiple events occur in the same block, and is used to accurately detect the last page.
     PaymentsExtension(Result<(Vec<Payment>, u64), Error>),
-    Payment(Result<(HistoryTransaction, usize), Error>),
     LabelsUpdated(Result<HashMap<String, Option<String>>, Error>),
     BroadcastModal(Result<HashSet<Txid>, Error>),
+    /// The result of the Vault Broadcast dialog's `broadcast_spend_tx` call
+    /// for that transaction. Its own message, so that a save's `Updated`
+    /// can never be read as a broadcast.
+    SpendBroadcast(Txid, Result<(), Error>),
     RbfModal(Box<HistoryTransaction>, bool, Result<HashSet<Txid>, Error>),
     Export(ImportExportMessage),
     /// Forwarded from the [`coincube-spark-bridge`] subprocess via
@@ -468,6 +479,9 @@ pub enum Message {
     /// One message from the live Connect realtime stream subscription.
     /// Routed to the active vault PSBT modal in PR B; PR A logs only.
     ConnectStream(crate::services::connect::grpc::ConnectStreamMessage),
+    /// A computer removal that waited for the stream's token lock has read
+    /// its tokens. Only the waiting removal with this id handles it.
+    ConnectDeviceRevocationRead(u64),
     /// The wait between automatic renewal attempts is over (C1).
     ConnectRenewalRetry,
     /// The stored signer device ids were discarded after Connect said this
@@ -555,6 +569,33 @@ pub enum Message {
     /// which writes the active Cube's duress PIN hash and this device's
     /// encrypted duress code into `DuressLocalState`.
     CompleteDuressEnrollment(DuressEnrollmentPayload),
+    /// Arm local Cube duress slots on an already-enrolled account (re-arming
+    /// newly created Real Cubes on a primary desktop or arming a second
+    /// desktop without re-enrolling server-side).
+    ArmLocalDuressCubes(DuressLocalArmPayload),
+}
+
+/// Optional Duress v2 Decoy Cube configuration sealed locally into Real Cubes'
+/// second slots during enrollment or local arming. `decoy_pin` is used once
+/// locally to unlock the Decoy Cube's seed and is never stored on disk.
+#[derive(Clone)]
+pub struct DecoyEnrollmentConfig {
+    pub decoy_cube_id: String,
+    pub decoy_pin: Zeroizing<String>,
+    pub scrub_real_vaults_on_decoy: bool,
+}
+
+impl std::fmt::Debug for DecoyEnrollmentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecoyEnrollmentConfig")
+            .field("decoy_cube_id", &self.decoy_cube_id)
+            .field("decoy_pin", &"<redacted>")
+            .field(
+                "scrub_real_vaults_on_decoy",
+                &self.scrub_real_vaults_on_decoy,
+            )
+            .finish()
+    }
 }
 
 /// Sensitive payload for [`Message::CompleteDuressEnrollment`]. The duress PIN
@@ -570,6 +611,9 @@ pub struct DuressEnrollmentPayload {
     /// Connect account id, persisted so the unauth activation POST can address
     /// it later. `None` for sovereign (no-Connect) enrollment.
     pub account_id: Option<String>,
+    /// Duress v2 Decoy Cube configuration; `None` preserves legacy wipe-only
+    /// slot enrollment.
+    pub decoy: Option<DecoyEnrollmentConfig>,
     pub gen: u64,
 }
 
@@ -578,6 +622,32 @@ impl std::fmt::Debug for DuressEnrollmentPayload {
         f.debug_struct("DuressEnrollmentPayload")
             .field("duress_pin", &"<redacted>")
             .field("duress_code", &"<redacted>")
+            .field("decoy", &self.decoy)
+            .field("gen", &self.gen)
+            .finish()
+    }
+}
+
+/// Sensitive payload for [`Message::ArmLocalDuressCubes`]. Arms local Cubes on
+/// an already-enrolled Connect account (either re-arming newly created Real
+/// Cubes or arming a second desktop) without re-enrolling on the server.
+#[derive(Clone)]
+pub struct DuressLocalArmPayload {
+    pub duress_pin: Zeroizing<String>,
+    pub decoy: Option<DecoyEnrollmentConfig>,
+    pub account_id: String,
+    /// Ciphertext identity of the device code acknowledged by Connect.
+    pub registered_code: String,
+    pub gen: u64,
+    pub attempt: u64,
+}
+
+impl std::fmt::Debug for DuressLocalArmPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuressLocalArmPayload")
+            .field("duress_pin", &"<redacted>")
+            .field("decoy", &self.decoy)
+            .field("account_id", &self.account_id)
             .field("gen", &self.gen)
             .finish()
     }

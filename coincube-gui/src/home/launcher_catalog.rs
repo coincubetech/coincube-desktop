@@ -14,44 +14,55 @@
 
 use crate::app::view::responsive;
 use coincube_ui::locale::copy as localized_copy;
+#[cfg(test)]
 use coincube_ui::localized_format;
+#[cfg(test)]
+use iced::widget::{button as iced_button, text::Wrapping, Space};
 use iced::{
     advanced::widget::Id,
     event,
     keyboard::{self, key},
     mouse,
-    widget::{button as iced_button, container, rule, scrollable, text::Wrapping, Space},
+    widget::{container, rule, scrollable},
     Alignment, Length, Size, Task,
 };
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use coincube_ui::{
-    component::{
-        card,
-        cube_mark::{self, CubeMarkStyle},
-        text::*,
-    },
+    component::cube_mark,
+    widget::{action::Action, text_input, TextInput},
+};
+use coincube_ui::{
+    component::{card, cube_mark::CubeMarkStyle, text::*},
     theme,
-    widget::{action::Action, text_input, Column, Container, Element, Row, TextInput},
+    widget::{Column, Container, Element, Row},
 };
 
+#[cfg(test)]
+use super::DeleteCubeMessage;
 use super::{
-    catalog_display_name, vault_subtitle, CubeCatalogKey, DeleteCubeMessage, Home, HomeSection,
-    Message, RemoteCube, State, ViewMessage,
+    catalog_display_name, vault_subtitle, CubeCatalogKey, Home, Message, RemoteCube, State,
+    ViewMessage,
 };
 use crate::{
-    app::settings::{self, CubeConnectState, CubeSettings},
+    app::settings::{self, CubeConnectState, CubeSettings, KitBadge},
+    app::view::shared::kit_badge,
     chain::{ChainId, ChainIdExt},
     feature_flags,
 };
+use coincube_ui::locale::Text as CopyText;
 
 /// The selected Cube's details panel width when there is room beside the list.
+#[cfg(test)]
 pub(super) const DETAILS_WIDTH: f32 = 440.0;
 /// Narrowest list kept beside the details panel; below this the panel stacks
 /// above the list instead of squeezing it. With the body's 24px gutters the
 /// switch happens at a 1024px body (a 1072px window): 1024 stays stacked and
 /// 1440 is side by side.
+#[cfg(test)]
 const LIST_MIN_WIDTH: f32 = 560.0;
+#[cfg(test)]
 const PANEL_GAP: f32 = 24.0;
 /// Height of the compact Launcher top bar.
 #[cfg(test)]
@@ -59,15 +70,24 @@ const TOP_BAR_HEIGHT: f32 = 64.0;
 /// Horizontal gutter of the top bar, the body and the dock.
 const GUTTER: f32 = 24.0;
 /// At the compact window size the columns become labeled, stacked facts.
+#[cfg(test)]
 const TABLE_MIN_VIEW_WIDTH: f32 = 1100.0;
 /// Fixed slots plus gaps and row padding use 660px; reserve 180px for the
 /// Cube name when details occupy the right side of the body.
+#[cfg(test)]
 const TABLE_MIN_LIST_WIDTH: f32 = 840.0;
+#[cfg(test)]
 const AVATAR_WIDTH: f32 = 44.0;
+#[cfg(test)]
 const NETWORK_WIDTH: f32 = 145.0;
+#[cfg(test)]
 const WALLETS_WIDTH: f32 = 160.0;
-const BACKUP_WIDTH: f32 = 145.0;
+/// The Recovery Kit column: wide enough for "Sin comprobar" and its glyph.
+#[cfg(test)]
+const KIT_WIDTH: f32 = 145.0;
+#[cfg(test)]
 const ACTION_WIDTH: f32 = 72.0;
+#[cfg(test)]
 const CELL_GAP: f32 = 14.0;
 
 /// The one scrollable that owns the visible List's vertical overflow: the
@@ -85,12 +105,10 @@ pub(super) fn shows_catalog(home: &Home) -> bool {
     }
 }
 
-/// Whether the List is what the user actually sees: the Cubes section, an
-/// available network, and a list body rather than a form or another screen.
+/// Whether the List is what the user actually sees: an available network and
+/// a list body rather than a form, loading state, or unavailable screen.
 pub(super) fn catalog_visible(home: &Home) -> bool {
-    matches!(home.active_section, HomeSection::Cubes)
-        && home.chain_availability(home.network).is_available()
-        && shows_catalog(home)
+    home.chain_availability(home.network).is_available() && shows_catalog(home)
 }
 
 /// Transient, in-memory presentation state for the catalog. Boxed in `Home`
@@ -135,7 +153,6 @@ pub(crate) struct LauncherSceneContext {
     pub selected: CubeCatalogKey,
     pub page: usize,
     pub selected_slot: usize,
-    pub backup: &'static str,
     pub connect: String,
     pub wallets: String,
     pub peers: Vec<LauncherScenePeer>,
@@ -279,6 +296,10 @@ pub(super) struct CatalogState {
     /// A Cube picked or opened on another network, replayed once that
     /// network is current and its list is checked.
     pub(super) pending_select: Option<(CubeCatalogKey, PendingIntent)>,
+    /// A Cube revealed by Recovery Services whose floor page should stay on
+    /// screen as local/remote refreshes and stage-width measurements land.
+    /// Cleared on any manual paging, selection, filter, or search action.
+    pub(super) pending_reveal: Option<CubeCatalogKey>,
     /// Each floor Open gets a distinct origin carried by its queued Run.
     /// Clearing open_from_floor invalidates that origin even if the selected
     /// identity is later selected again.
@@ -704,7 +725,10 @@ impl Home {
                     key: row.key.clone(),
                     name: row.name.clone(),
                     status: if row.actionable {
-                        super::launcher_presenter::unlock_prompt(row.cube)
+                        super::launcher_presenter::unlock_prompt(
+                            row.cube,
+                            crate::feature_flags::passkey_platform_supported(),
+                        )
                     } else {
                         "Unavailable on this network"
                     },
@@ -727,8 +751,7 @@ impl Home {
             selected: selected.key.clone(),
             page,
             selected_slot,
-            backup: super::launcher_presenter::backup(cube).0,
-            connect: selected.connect.1.clone(),
+            connect: selected.kit_words.clone(),
             wallets: selected.wallets.clone(),
             peers,
             pages: floor_pages(projection.floor_len(), self.catalog.page_size()),
@@ -763,6 +786,7 @@ impl Home {
     }
 
     fn select_catalog_floor(&mut self, key: CubeCatalogKey) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         if let Some(task) = self.select_on_other_network(&key, PendingIntent::Select) {
             return task;
         }
@@ -788,6 +812,7 @@ impl Home {
     }
 
     fn apply_catalog_filter(&mut self, filter: NetworkFilter) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         let from_menu = std::mem::take(&mut self.catalog.network_menu);
         // Create and Import act on the current network, so it must
         // be one the filter shows: one network becomes current, and
@@ -856,6 +881,7 @@ impl Home {
     }
 
     fn set_catalog_page(&mut self, page: usize) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         let pages = floor_pages(project(self).floor_len(), self.catalog.page_size());
         if page < pages {
             self.catalog.page = page;
@@ -887,6 +913,7 @@ impl Home {
     }
 
     fn select_catalog_item(&mut self, key: CubeCatalogKey) -> Task<Message> {
+        self.catalog.pending_reveal = None;
         if let Some(task) = self.select_on_other_network(&key, PendingIntent::Select) {
             return task;
         }
@@ -937,6 +964,7 @@ impl Home {
             CatalogMessage::Filter(filter) => self.apply_catalog_filter(filter),
             CatalogMessage::MotionTick(now) => self.advance_catalog_motion(now),
             CatalogMessage::ClearSelection => {
+                self.catalog.pending_reveal = None;
                 // Back spins the Cube to rest and brightens its peers, as the
                 // prototype's `toBrowse` reverses the same transitions.
                 let returning = self.catalog.selected.take();
@@ -950,6 +978,7 @@ impl Home {
                 Task::none()
             }
             CatalogMessage::Query(query) => {
+                self.catalog.pending_reveal = None;
                 self.catalog.query = query;
                 self.catalog.page = 0;
                 self.catalog.open_from_floor = false;
@@ -963,6 +992,7 @@ impl Home {
                 Task::none()
             }
             CatalogMessage::ClearQuery => {
+                self.catalog.pending_reveal = None;
                 self.catalog.query.clear();
                 self.catalog.page = 0;
                 self.catalog.open_from_floor = false;
@@ -1078,10 +1108,11 @@ impl Home {
     /// chain). Never moves it to another Cube. Runs after every message.
     pub(super) fn reconcile_catalog(&mut self) {
         // A pick or Open on another network belongs to the Launcher. Leaving
-        // it by any route (a nav click, a banner CTA, a handoff) drops it, so
-        // its replay cannot start an unlock from another section.
-        if !matches!(self.active_section, HomeSection::Cubes) {
+        // it by any route (a sheet, a nav click, an unavailable chain) drops
+        // it, so its replay cannot start an unlock from another screen.
+        if !catalog_visible(self) {
             self.catalog.pending_select = None;
+            self.catalog.pending_reveal = None;
         }
         // The Key card belongs to the Key button, which needs a Cube the
         // filter shows.
@@ -1093,7 +1124,21 @@ impl Home {
         if !self.activity_blake2b_offered() {
             self.catalog.activity.blake2b = false;
         }
-        let pages = floor_pages(project(self).floor_len(), self.catalog.page_size());
+        let (floor_len, reveal_mismatch, reveal_index) = {
+            let projection = project(self);
+            let floor_len = projection.floor_len();
+            match self.catalog.pending_reveal.as_ref() {
+                Some(reveal_key) if reveal_key.chain != self.network => (floor_len, true, None),
+                Some(reveal_key) => (floor_len, false, projection.floor_position(reveal_key)),
+                None => (floor_len, false, None),
+            }
+        };
+        if reveal_mismatch {
+            self.catalog.pending_reveal = None;
+        } else if let Some(index) = reveal_index {
+            self.catalog.page = floor_page_keeping(index, self.catalog.page_size(), floor_len);
+        }
+        let pages = floor_pages(floor_len, self.catalog.page_size());
         self.catalog.page = self.catalog.page.min(pages - 1);
         if let Some(key) = &self.catalog.selected {
             let hidden_on_floor = self.catalog.mode == LauncherMode::Cubes
@@ -1125,36 +1170,33 @@ impl Home {
 }
 
 /// How the Connect state reads, and how strongly to tint it.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
-    Good,
-    Muted,
     Warn,
 }
 
-/// The local Cube's Recovery Kit line: whether Connect holds its encrypted
-/// Kit. The tones are the former Connect caption's, which also tint the
-/// avatar; a registration refusal still reads as the server's reason.
-pub(super) fn recovery_kit_caption(
+/// The reason Connect refused to register `cube`, where the Launcher shows
+/// one: signed in, and the Cube still unregistered. `None` while a
+/// registration is only pending.
+pub(super) fn registration_refusal(
     cube: &CubeSettings,
     signed_in: bool,
     sync_error: Option<String>,
-) -> (Tone, String) {
-    match cube.connect_state() {
-        CubeConnectState::BackedUp => (Tone::Good, "On Connect".to_string()),
-        CubeConnectState::Registered => (
-            Tone::Muted,
-            if cube.has_imported_bitcoin() && cube.has_recovery_kit() {
-                "Needs updating for imported wallet".to_string()
-            } else {
-                "None yet".to_string()
-            },
-        ),
-        CubeConnectState::Sovereign if signed_in => match sync_error {
-            Some(reason) => (Tone::Warn, reason),
-            None => (Tone::Muted, "None yet — syncing to Connect".to_string()),
-        },
-        CubeConnectState::Sovereign => (Tone::Warn, "None — local only".to_string()),
+) -> Option<String> {
+    (signed_in && cube.connect_state() == CubeConnectState::Sovereign)
+        .then_some(sync_error)
+        .flatten()
+}
+
+/// The local Cube's Recovery Kit line for the fixed-size faces, which draw
+/// one short line of text: the badge word, and a registration refusal's
+/// reason after it. The hint under the name stays in the List, where it
+/// fits.
+pub(super) fn recovery_kit_words(badge: KitBadge, refusal: Option<&str>) -> String {
+    match refusal {
+        Some(reason) => format!("{} · {reason}", badge.label()),
+        None => badge.label().to_string(),
     }
 }
 
@@ -1245,6 +1287,9 @@ pub(super) fn open_id(key: &CubeCatalogKey) -> Id {
 pub(super) fn details_open_id(key: &CubeCatalogKey) -> Id {
     local_action_id("details-open", key)
 }
+pub(super) fn details_phrase_id(key: &CubeCatalogKey) -> Id {
+    local_action_id("details-phrase", key)
+}
 pub(super) fn rename_id(key: &CubeCatalogKey) -> Id {
     local_action_id("rename", key)
 }
@@ -1260,6 +1305,7 @@ pub(super) fn restore_id(uuid: &str) -> Id {
 pub(super) fn remote_delete_id(uuid: &str) -> Id {
     remote_action_id("delete", uuid)
 }
+#[cfg(test)]
 fn search_input_id() -> text_input::Id {
     text_input::Id::new("tenshu.launcher.catalog:control:search")
 }
@@ -1296,6 +1342,7 @@ pub(super) fn recover_vault_id() -> Id {
 pub(super) fn split_wallet_id() -> Id {
     control_id("split-wallet")
 }
+#[cfg(test)]
 pub(super) fn clear_query_id() -> Id {
     control_id("clear-query")
 }
@@ -1314,6 +1361,7 @@ pub(super) fn import_id() -> Id {
     control_id("import")
 }
 
+#[cfg(test)]
 fn focus(id: Id) -> ViewMessage {
     ViewMessage::Catalog(CatalogMessage::Focus(id))
 }
@@ -1368,7 +1416,14 @@ pub(super) struct LocalRow<'a> {
     /// ([`CubeSettings::cube_mark_style`]).
     pub(super) mark_style: CubeMarkStyle,
     pub(super) vault: String,
-    pub(super) connect: (Tone, String),
+    /// The Cube's Recovery Kit badge, from its settings alone.
+    pub(super) kit: KitBadge,
+    /// The badge word, with a registration refusal after it, as one line of
+    /// text for the fixed-size faces ([`recovery_kit_words`]).
+    pub(super) kit_words: String,
+    /// Connect's reason for refusing this Cube's registration, in full, for
+    /// the details.
+    pub(super) kit_refusal: Option<String>,
     /// A short, visible registration refusal; full guidance stays in details.
     pub(super) sync_warning: Option<String>,
     /// This process holds the Cube's unlocked session.
@@ -1384,6 +1439,23 @@ pub(super) struct LocalRow<'a> {
     /// list's source, and `catalog_index` resolves to this very record.
     /// Otherwise the row is shown but its controls have no press target.
     pub(super) actionable: bool,
+}
+
+impl LocalRow<'_> {
+    /// The line under the Cube's name that says why its badge is Partial.
+    pub(super) fn kit_hint(&self) -> Option<&'static str> {
+        self.kit.launcher_hint(self.cube.has_imported_bitcoin())
+    }
+}
+
+/// The "Recovery Kit" column heading: `label` and the (i) that explains the
+/// badge words.
+pub(super) fn kit_heading<'a>(label: impl Into<Element<'a, ViewMessage>>) -> Row<'a, ViewMessage> {
+    Row::new()
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(label)
+        .push(kit_badge::tip(CopyText::KitBadgeLauncherTip.get()))
 }
 
 /// Everything the List body shows, derived from Home without side effects.
@@ -1680,9 +1752,11 @@ impl<'a> LocalProjection<'a> {
                 self.hidden += 1;
                 continue;
             }
-            let connect = recovery_kit_caption(cube, signed_in, home.cube_sync_hint(cube));
-            let sync_warning = (signed_in && connect.0 == Tone::Warn)
-                .then(|| connect.1.lines().next().unwrap_or_default().to_string());
+            let kit = cube.recovery_kit_badge();
+            let kit_refusal = registration_refusal(cube, signed_in, home.cube_sync_hint(cube));
+            let sync_warning = kit_refusal
+                .as_ref()
+                .map(|reason| reason.lines().next().unwrap_or_default().to_string());
             self.locals.push(LocalRow {
                 // `catalog_index` also requires key chain == source == network.
                 // Another network's row is acted on by switching to it.
@@ -1693,7 +1767,9 @@ impl<'a> LocalProjection<'a> {
                         key.chain == chain
                     },
                 index: if current { index } else { usize::MAX },
-                connect,
+                kit_words: recovery_kit_words(kit, kit_refusal.as_deref()),
+                kit,
+                kit_refusal,
                 sync_warning,
                 open: open_cube == Some(cube.id.as_str()),
                 wallets: super::launcher_presenter::local_wallets(cube),
@@ -1829,6 +1905,7 @@ pub(super) fn project(home: &Home) -> Projection<'_> {
     }
 }
 
+#[cfg(test)]
 fn row_style(selected: bool) -> impl Fn(&theme::Theme, iced_button::Status) -> iced_button::Style {
     move |theme, status| {
         let shell = theme.colors.shell;
@@ -1854,6 +1931,7 @@ fn row_style(selected: bool) -> impl Fn(&theme::Theme, iced_button::Status) -> i
     }
 }
 
+#[cfg(test)]
 fn link_style(theme: &theme::Theme, status: iced_button::Status) -> iced_button::Style {
     let shell = theme.colors.shell;
     iced_button::Style {
@@ -1880,6 +1958,7 @@ fn link_style(theme: &theme::Theme, status: iced_button::Status) -> iced_button:
     }
 }
 
+#[cfg(test)]
 fn panel_style(theme: &theme::Theme) -> container::Style {
     container::Style {
         background: Some(iced::Background::Color(theme.colors.shell.panel)),
@@ -1892,36 +1971,26 @@ fn panel_style(theme: &theme::Theme) -> container::Style {
     }
 }
 
+#[cfg(test)]
 fn tone_style(tone: Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style {
     move |theme| {
         let shell = theme.colors.shell;
         iced::widget::text::Style {
             color: Some(match tone {
-                Tone::Good => shell.good,
-                Tone::Muted => shell.muted,
                 Tone::Warn => shell.warn,
             }),
         }
     }
 }
 
+#[cfg(test)]
 fn muted(theme: &theme::Theme) -> iced::widget::text::Style {
     iced::widget::text::Style {
         color: Some(theme.colors.shell.muted),
     }
 }
 
-/// The Launcher presenter's Seed phrase line, in the List's tones.
-fn backup_caption(cube: &CubeSettings) -> (Tone, &'static str) {
-    let (text, tone) = super::launcher_presenter::backup(cube);
-    let tone = match tone {
-        coincube_ui::theme::design::Tone::Good => Tone::Good,
-        coincube_ui::theme::design::Tone::Warn => Tone::Warn,
-        _ => Tone::Muted,
-    };
-    (tone, text)
-}
-
+#[cfg(test)]
 fn wallets_cell<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
     Row::new()
         .spacing(6)
@@ -1937,10 +2006,12 @@ fn wallets_cell<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
 
 /// The Cube's 32px mark, in its chosen style, beside its name in the list
 /// and table.
+#[cfg(test)]
 fn cube_avatar<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
     cube_mark::cube_mark(row.mark_style, row.mark_seed.as_deref(), 32.0)
 }
 
+#[cfg(test)]
 fn label_action<'a>(
     id: Id,
     label: &'static str,
@@ -1956,8 +2027,8 @@ fn label_action<'a>(
     .on_press_maybe(press)
 }
 
+#[cfg(test)]
 fn local_row<'a>(row: &LocalRow<'_>, selected: bool, table: bool) -> Element<'a, ViewMessage> {
-    let (backup_tone, backup) = backup_caption(row.cube);
     let name = Column::new()
         .spacing(2)
         .width(Length::Fill)
@@ -1967,6 +2038,11 @@ fn local_row<'a>(row: &LocalRow<'_>, selected: bool, table: bool) -> Element<'a,
                 .width(Length::Fill),
         )
         .push(p2_regular(super::launcher_presenter::lock_state(row.open)).style(muted))
+        .push(row.kit_hint().map(|hint| {
+            p2_regular(hint)
+                .style(muted)
+                .wrapping(Wrapping::WordOrGlyph)
+        }))
         .push(row.sync_warning.as_ref().map(|warning| {
             p2_regular(warning.clone())
                 .style(tone_style(Tone::Warn))
@@ -1985,12 +2061,7 @@ fn local_row<'a>(row: &LocalRow<'_>, selected: bool, table: bool) -> Element<'a,
                     .width(Length::Fixed(NETWORK_WIDTH)),
             )
             .push(wallets_cell(row))
-            .push(
-                p2_regular(backup)
-                    .style(tone_style(backup_tone))
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .width(Length::Fixed(BACKUP_WIDTH)),
-            )
+            .push(Container::new(kit_badge::badge(row.kit)).width(Length::Fixed(KIT_WIDTH)))
             .into()
     } else {
         Column::new()
@@ -2005,15 +2076,15 @@ fn local_row<'a>(row: &LocalRow<'_>, selected: bool, table: bool) -> Element<'a,
             )
             .push(
                 p2_regular(localized_format!(
-                    "Network: {}  ·  Wallets: {}  ·  Backup: {}",
-                    "Red: {} · Carteras: {} · Copia de seguridad: {}",
+                    "Network: {}  ·  Wallets: {}",
+                    "Red: {} · Carteras: {}",
                     row.key.chain.label(),
                     row.wallets,
-                    backup,
                 ))
                 .style(muted)
                 .wrapping(Wrapping::WordOrGlyph),
             )
+            .push(kit_badge::badge(row.kit))
             .into()
     };
     let select = Action::new(select_id(&row.key), facts, focus)
@@ -2053,6 +2124,7 @@ pub(super) fn remote_row_for_test<'a>(cube: &RemoteCube) -> Element<'a, ViewMess
     remote_row(cube)
 }
 
+#[cfg(test)]
 fn remote_row<'a>(cube: &RemoteCube) -> Element<'a, ViewMessage> {
     let restore = remote_restore(cube);
     Row::new()
@@ -2084,8 +2156,14 @@ fn remote_row<'a>(cube: &RemoteCube) -> Element<'a, ViewMessage> {
                             p2_regular(restore.status)
                                 .style(muted)
                                 .wrapping(Wrapping::WordOrGlyph),
-                        ),
-                ),
+                        )
+                        .push(KitBadge::remote().launcher_hint(false).map(|hint| {
+                            p2_regular(hint)
+                                .style(muted)
+                                .wrapping(Wrapping::WordOrGlyph)
+                        })),
+                )
+                .push(kit_badge::badge(KitBadge::remote())),
         )
         .push(restore.action.map(|(message, label)| {
             label_action(restore_id(&cube.uuid), label, Some(message), link_style)
@@ -2101,6 +2179,7 @@ fn remote_row<'a>(cube: &RemoteCube) -> Element<'a, ViewMessage> {
         .into()
 }
 
+#[cfg(test)]
 fn detail_line<'a>(
     label: &'static str,
     value: Element<'a, ViewMessage>,
@@ -2112,9 +2191,8 @@ fn detail_line<'a>(
         .into()
 }
 
+#[cfg(test)]
 fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
-    let (tone, caption) = row.connect.clone();
-    let (backup_tone, backup) = backup_caption(row.cube);
     Container::new(
         Column::new()
             .spacing(16)
@@ -2149,10 +2227,6 @@ fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
                     .into(),
             ))
             .push(detail_line(
-                localized_copy("Seed phrase"),
-                p2_regular(backup).style(tone_style(backup_tone)).into(),
-            ))
-            .push(detail_line(
                 "Vault",
                 p2_regular(row.vault.clone())
                     .wrapping(Wrapping::WordOrGlyph)
@@ -2160,9 +2234,19 @@ fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
             ))
             .push(detail_line(
                 localized_copy("Recovery Kit"),
-                p2_regular(caption)
-                    .style(tone_style(tone))
-                    .wrapping(Wrapping::WordOrGlyph)
+                Column::new()
+                    .spacing(2)
+                    .push(kit_badge::badge(row.kit))
+                    .push(row.kit_hint().map(|hint| {
+                        p2_regular(hint)
+                            .style(muted)
+                            .wrapping(Wrapping::WordOrGlyph)
+                    }))
+                    .push(row.kit_refusal.clone().map(|reason| {
+                        p2_regular(reason)
+                            .style(tone_style(Tone::Warn))
+                            .wrapping(Wrapping::WordOrGlyph)
+                    }))
                     .into(),
             ))
             .push(row.connect_off.map(|note| {
@@ -2225,6 +2309,7 @@ fn details_panel<'a>(row: &LocalRow<'_>) -> Element<'a, ViewMessage> {
     .into()
 }
 
+#[cfg(test)]
 fn section_heading<'a>(title: &'static str, count: usize) -> Element<'a, ViewMessage> {
     Row::new()
         .spacing(8)
@@ -2237,6 +2322,7 @@ fn section_heading<'a>(title: &'static str, count: usize) -> Element<'a, ViewMes
 
 /// Mirrors the reference's six slots. The final slot is reserved for the
 /// independent Open Action, so headings stay aligned with row content.
+#[cfg(test)]
 fn table_heading<'a>() -> Element<'a, ViewMessage> {
     Row::new()
         .spacing(CELL_GAP)
@@ -2256,9 +2342,8 @@ fn table_heading<'a>() -> Element<'a, ViewMessage> {
                 .width(Length::Fixed(WALLETS_WIDTH)),
         )
         .push(
-            p2_regular(localized_copy("Seed phrase"))
-                .style(muted)
-                .width(Length::Fixed(BACKUP_WIDTH)),
+            kit_heading(p2_regular(localized_copy("Recovery Kit")).style(muted))
+                .width(Length::Fixed(KIT_WIDTH)),
         )
         .push(Space::new().width(Length::Fixed(ACTION_WIDTH)))
         .into()
@@ -2373,6 +2458,7 @@ fn launcher_screen(
 }
 
 /// The List body. Pure: it reads Home and builds widgets, nothing else.
+#[cfg(test)]
 pub(super) fn catalog_view(home: &Home) -> Element<'_, ViewMessage> {
     let projection = project(home);
     responsive(move |size: Size| layout(&projection, size.width))
@@ -2382,6 +2468,7 @@ pub(super) fn catalog_view(home: &Home) -> Element<'_, ViewMessage> {
 
 /// Owns everything it renders, so the element does not borrow the Home the
 /// projection was read from.
+#[cfg(test)]
 pub(super) fn layout<'a>(projection: &Projection<'_>, width: f32) -> Element<'a, ViewMessage> {
     let list_width =
         if projection.selected.is_some() && width >= LIST_MIN_WIDTH + DETAILS_WIDTH + PANEL_GAP {
@@ -2476,7 +2563,7 @@ pub(super) fn layout<'a>(projection: &Projection<'_>, width: f32) -> Element<'a,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app::view::shared::landing::capture;
     use crate::dir::CoincubeDirectory;
@@ -2750,6 +2837,7 @@ mod tests {
             network: settings::network_to_api_string(ChainId::Bitcoin),
             has_recovery_kit: kit,
             has_encrypted_seed: seed,
+            status_probe_failed: false,
             phone_recoverable: phone,
             phone_full_cube: full,
             encryption_pubkey: None,
@@ -3367,16 +3455,6 @@ mod tests {
         let mut home = home_with(&[("a", "Alpha")]);
         assert_eq!(lock_state(project(&home).locals[0].open), "Locked");
         let cube = &mut cubes_mut(&mut home)[0];
-        // No master seed recorded for this Cube: this device cannot tell.
-        assert_eq!(backup_caption(cube), (Tone::Muted, "Status unknown"));
-        cube.master_signer_fingerprint = Some([1, 2, 3, 4].into());
-        // Matches the open Cube's "Backup not confirmed" warning.
-        assert_eq!(backup_caption(cube), (Tone::Warn, "Not confirmed"));
-        // A Recovery Kit is shown on the Recovery Kit line, not here.
-        cube.recovery_kit_password_backed_up = true;
-        assert_eq!(backup_caption(cube), (Tone::Warn, "Not confirmed"));
-        cube.backed_up = true;
-        assert_eq!(backup_caption(cube), (Tone::Good, "Confirmed"));
 
         // Spark comes with every mainnet Cube.
         assert_eq!(wallets(cube), "Spark");
@@ -3450,10 +3528,20 @@ mod tests {
             assert!(tree.has(&open_id(&key("a"))));
             assert!(tree.has(&details_open_id(&key("a"))));
             assert!(tree.contains("Locked"));
-            assert!(tree.contains("Status unknown"));
+            // The details no longer show the recovery phrase's status; the
+            // kit badge says it.
+            for gone in [
+                "Seed phrase",
+                "Confirmed",
+                "Not confirmed",
+                "Status unknown",
+            ] {
+                assert!(!tree.contains(gone), "details show {:?}", gone);
+            }
             // The presenter draws these rows: the network is a coin mark and
-            // label in both layouts, and the compact List folds Wallets and
-            // Backup into one caption that the wide table splits into columns.
+            // label in both layouts, the compact List captions its Wallets,
+            // which the wide table puts in a column, and the Recovery Kit
+            // badge is in the row either way.
             let mounted_row = tree.bounds(&select_id(&key("a")));
             let in_row = |bounds: &iced::Rectangle| {
                 bounds.x >= mounted_row.x
@@ -3470,10 +3558,20 @@ mod tests {
                 "network label outside the row at {:?}",
                 size
             );
-            let folded_facts_in_row = tree.text.iter().any(|(value, bounds)| {
-                value.starts_with("Wallets: ") && value.contains(" · Backup: ") && in_row(bounds)
-            });
+            let folded_facts_in_row = tree
+                .text
+                .iter()
+                .any(|(value, bounds)| value.starts_with("Wallets: ") && in_row(bounds));
             assert_eq!(folded_facts_in_row, !table, "at {:?}", size);
+            let badge_in_row = tree
+                .text
+                .iter()
+                .any(|(value, bounds)| value == "No kit" && in_row(bounds));
+            assert!(
+                badge_in_row,
+                "Recovery Kit badge outside the row at {:?}",
+                size
+            );
 
             let width = size.0 as f32 - 2.0 * GUTTER;
             let bounds = focus_bounds(layout(&project(&home), width), width);
@@ -3507,7 +3605,8 @@ mod tests {
                 theme::Theme::light(),
             );
             assert_eq!(inspection.contains("Network: Bitcoin"), !table);
-            assert!(inspection.contains("Backup: Status unknown") || table);
+            assert!(!inspection.contains("Backup: "));
+            assert!(inspection.contains("No kit"));
             let bounds = focus_bounds(layout(&projection, body_width), body_width);
             let select = bounds_of(&bounds, &select_id(&key("a")));
             let long_name = inspection
@@ -3540,7 +3639,6 @@ mod tests {
     #[test]
     fn catalog_messages_touch_only_transient_presentation_state() {
         let mut home = home_with(&[("a", "Alpha"), ("b", "Beta")]);
-        let section = home.active_section.clone();
         for message in [
             CatalogMessage::Select(key("a")),
             CatalogMessage::Query("alp".to_string()),
@@ -3548,7 +3646,7 @@ mod tests {
             CatalogMessage::ClearSelection,
         ] {
             catalog(&mut home, message);
-            assert_eq!(home.active_section, section);
+            assert!(catalog_visible(&home));
             assert!(home.delete_cube_modal.is_none());
             assert!(home.rename_cube_modal.is_none());
             assert!(home.recovery_method_modal.is_none());
@@ -3937,6 +4035,10 @@ mod tests {
             let floor = || super::super::launcher_presenter::floor_body(&home);
             assert!(matches!(
                 activate_once(floor(), details_open_id(&ghost(&home, "nokit")), pointer),
+                ViewMessage::RestoreGhostFromKitFile(uuid) if uuid == "nokit"
+            ));
+            assert!(matches!(
+                activate_once(floor(), details_phrase_id(&ghost(&home, "nokit")), pointer),
                 ViewMessage::ImportGhostWithPhrase(uuid) if uuid == "nokit"
             ));
             assert!(matches!(
@@ -4866,14 +4968,12 @@ mod tests {
         assert_eq!(project(&home).selected, None);
 
         catalog(&mut home, CatalogMessage::Select(key("a")));
-        let _ = home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::Settings,
-        )));
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
         assert_eq!(home.catalog.selected, None);
         // Nothing can be selected while the List is not on screen.
         catalog(&mut home, CatalogMessage::Select(key("a")));
         assert_eq!(home.catalog.selected, None);
-        let _ = home.update(Message::View(ViewMessage::GoToSection(HomeSection::Cubes)));
+        let _ = home.update(Message::View(ViewMessage::ShowCreateCube(false)));
         assert_eq!(home.catalog.selected, None);
         assert_eq!(project(&home).selected, None);
         // Search is a List preference for this Home and survives the visit.
@@ -6472,21 +6572,18 @@ mod tests {
         };
         drop(home.update(Message::View(ViewMessage::RunCatalog(lab))));
         assert!(home.catalog.pending_select.is_some());
-        drop(home.update(Message::View(ViewMessage::GoToSection(
-            HomeSection::RecoverVault,
-        ))));
+        drop(home.update(Message::View(ViewMessage::ShowRestoreHub)));
         assert_eq!(home.catalog.pending_select, None);
-        // A direct section change, such as a Connect banner CTA, too.
+        // Opening Connect also drops a pending cross-network open.
+        drop(home.update(Message::View(ViewMessage::ShowCreateCube(false))));
         let lab = CubeCatalogKey {
             chain: ChainId::Testnet4,
             cube_id: "t1".into(),
         };
-        home.active_section = HomeSection::Cubes;
         drop(home.update(Message::View(ViewMessage::RunCatalog(lab))));
         assert!(home.catalog.pending_select.is_some());
-        home.active_section = HomeSection::Connect(crate::app::menu::ConnectSubMenu::Overview);
-        drop(home.update(Message::View(ViewMessage::Catalog(
-            CatalogMessage::NetworkMenu(false),
+        drop(home.update(Message::View(ViewMessage::OpenConnect(
+            crate::app::menu::ConnectSubMenu::Overview,
         ))));
         assert_eq!(home.catalog.pending_select, None);
     }
@@ -6553,10 +6650,7 @@ mod tests {
         use crate::app::menu::ConnectSubMenu;
         use crate::app::state::connect::ConnectFlowStep;
         let overview = |message: &ViewMessage| {
-            matches!(
-                message,
-                ViewMessage::GoToSection(HomeSection::Connect(ConnectSubMenu::Overview))
-            )
+            matches!(message, ViewMessage::OpenConnect(ConnectSubMenu::Overview))
         };
         for pointer in [Press::Enter, Press::Pointer, Press::SpaceHeld] {
             // A pending session: Checking only, no new sign-in path.
@@ -6570,7 +6664,7 @@ mod tests {
                 theme::Theme::dark(),
             );
             assert!(tree.contains("Checking…"));
-            // The theme lives in App preferences, as in the prototype.
+            // The theme lives in Settings › This device.
             assert!(!tree.contains("Light Mode"));
             assert!(!tree.has(&theme_id()));
             assert!(!tree.has(&sign_in_id()));
@@ -6578,7 +6672,7 @@ mod tests {
             assert!(!tree.has(&recover_vault_id()));
             assert!(matches!(
                 activate_chrome(&checking, settings_id(), pointer),
-                ViewMessage::OpenAppPreferences
+                ViewMessage::OpenSettings
             ));
             assert!(matches!(
                 activate_chrome(&checking, key_id(), pointer),
@@ -6637,7 +6731,7 @@ mod tests {
             if recover {
                 assert!(matches!(
                     activate_chrome(&signed_in, recover_vault_id(), pointer),
-                    ViewMessage::GoToSection(HomeSection::RecoverVault)
+                    ViewMessage::ShowRecoverVault
                 ));
             }
             // "Split a Bitcoin wallet" is not in the Launcher design.
@@ -6687,8 +6781,14 @@ mod tests {
         }
         let mut recovery = rows(2);
         recovery.state = State::RecoveryInput;
-        let mut settings_section = rows(2);
-        settings_section.active_section = HomeSection::Settings;
+        let mut unchecked = rows(2);
+        unchecked.state = State::Unchecked;
+        let mut recover_vault = rows(2);
+        recover_vault.restore_hub = true;
+        recover_vault.restore_recover_vault = true;
+        if let State::Cubes { create_cube, .. } = &mut recover_vault.state {
+            *create_cube = true;
+        }
         // Bitcoin Blake2b without the beta opt-in renders the unavailable body.
         let mut unavailable = home_with(&[]);
         unavailable.network = ChainId::BitcoinBlake2b;
@@ -6701,7 +6801,8 @@ mod tests {
             ("first-run", &first_run),
             ("create-form", &create),
             ("recovery", &recovery),
-            ("settings", &settings_section),
+            ("unchecked", &unchecked),
+            ("recover-vault", &recover_vault),
             ("unavailable", &unavailable),
         ] {
             let tree = home_tree(
@@ -6729,7 +6830,7 @@ mod tests {
                 let (nine, theme) = themed(rows(9), appearance);
                 let tree = home_tree("r05b-nine", &nine, window, appearance, theme);
                 assert!(tree.contains("9 Cubes"));
-                assert!(tree.contains("App preferences"));
+                assert!(tree.contains("Settings"));
                 for index in 0..9 {
                     assert!(tree.has(&select_id(&key(&format!("cube-{}", index)))));
                 }
@@ -7355,7 +7456,7 @@ mod tests {
     /// Presses `target` in the Create journey with the keyboard, as a user
     /// does: focus, then Enter. A disabled control is not focusable, so it
     /// yields nothing.
-    fn press_in_journey(home: &Home, target: &'static str) -> Vec<ViewMessage> {
+    pub(crate) fn press_in_journey(home: &Home, target: &'static str) -> Vec<ViewMessage> {
         use iced::advanced::widget::operation::focusable;
         let target = Id::new(target);
         let mut mounted = mount_window(home.create_journey_frame(), 1440.0, 900.0);
@@ -7571,6 +7672,144 @@ mod tests {
         ));
     }
 
+    /// The recovery phrase (CDSK-5) opens signed out, from its row under
+    /// Advanced restore and from the path list, and closes at the plan limit
+    /// and on Bitcoin Blake2b, where it shows the kit file's reason.
+    #[test]
+    fn the_phrase_restore_path_opens_signed_out_and_closes_when_it_cannot_restore() {
+        let start = super::super::RESTORE_START_PHRASE_ID;
+        let nav = super::super::RESTORE_PHRASE_ID;
+        let mut home = home_with(&[("a", "Alpha"), ("b", "Beta")]);
+        assert!(!home.connect_account.is_authenticated());
+        home.server_cube_limit = Some(3);
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        // The row sits under Advanced restore, which starts folded.
+        assert!(press_in_journey(&home, start).is_empty());
+        let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
+        for target in [start, nav] {
+            let pressed = press_in_journey(&home, target);
+            assert!(
+                matches!(pressed.as_slice(), [ViewMessage::RestoreFromPhrase]),
+                "{} {:?}",
+                target,
+                pressed
+            );
+        }
+
+        // Full: nothing opens, and a stale press is refused.
+        home.server_cube_limit = Some(2);
+        assert!(project(&home).at_limit());
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(!matches!(home.state, State::RecoveryInput));
+        assert!(!home.local_restore);
+
+        // Bitcoin Blake2b: closed, with the kit file's reason.
+        home.server_cube_limit = Some(10);
+        crate::home::tests::enable_btcb2(&mut home);
+        home.network = ChainId::BitcoinBlake2b;
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        assert_eq!(
+            home.kit_file_restore_reason(),
+            Some("Not yet on Bitcoin Blake2b in this build.")
+        );
+    }
+
+    /// The kit file path closes at a full plan as Import and the phrase
+    /// restore do: its Overview row and path list item cannot be pressed
+    /// and a stale Show opens nothing. Signed out, the plan this window
+    /// last knew (Free unless told otherwise) sets the limit, as for them.
+    #[test]
+    fn the_kit_file_path_closes_at_a_full_plan() {
+        let start = super::super::RESTORE_START_FILE_ID;
+        let nav = super::super::RESTORE_KIT_FILE_ID;
+        let mut home = home_with(&[("a", "Alpha"), ("b", "Beta")]);
+        assert!(!home.connect_account.is_authenticated());
+        home.server_cube_limit = Some(3);
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        assert!(home.can_start_kit_file_restore());
+        for target in [start, nav] {
+            assert!(
+                matches!(
+                    press_in_journey(&home, target).as_slice(),
+                    [ViewMessage::RestoreKitFile(
+                        super::super::KitFileMessage::Show
+                    )]
+                ),
+                "{}",
+                target
+            );
+        }
+
+        home.server_cube_limit = Some(2);
+        assert!(project(&home).at_limit());
+        assert!(!home.can_start_kit_file_restore());
+        assert!(!home.can_start_bitcoin_import());
+        assert!(!home.can_start_phrase_restore());
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+        let _ = home.update(Message::View(ViewMessage::RestoreKitFile(
+            super::super::KitFileMessage::Show,
+        )));
+        assert!(
+            home.restore_kit_file.is_none(),
+            "a stale Show opens nothing"
+        );
+
+        // Full only once Connect-only Cubes are counted: the path stays
+        // open, since a kit for one of those Cubes adds none; the step
+        // decides on the kit it opens. Import and the phrase restore,
+        // which always add a Cube, stay closed.
+        let mut home = home_with(&[]);
+        home.state = State::NoCube { create_cube: false };
+        home.server_cube_limit = Some(1);
+        home.remote_cubes = vec![crate::home::RemoteCube {
+            id: 1,
+            uuid: "connect-only".to_string(),
+            name: "On Connect".to_string(),
+            network: crate::app::settings::network_to_api_string(home.network),
+            has_recovery_kit: true,
+            has_encrypted_seed: true,
+            status_probe_failed: false,
+            phone_recoverable: false,
+            phone_full_cube: false,
+            encryption_pubkey: None,
+            has_vault: None,
+            mark_variation: 0,
+            mark_style: 0,
+        }];
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        assert!(project(&home).at_limit());
+        assert!(home.can_start_kit_file_restore());
+        assert!(!home.can_start_bitcoin_import());
+        assert!(!home.can_start_phrase_restore());
+        assert!(matches!(
+            press_in_journey(&home, start).as_slice(),
+            [ViewMessage::RestoreKitFile(
+                super::super::KitFileMessage::Show
+            )]
+        ));
+
+        // Pro at its limit with every Cube on this device: closed.
+        let mut home = home_with(&[("a", "A"), ("b", "B"), ("c", "C")]);
+        home.server_cube_limit = None;
+        home.account_tier = crate::app::settings::global::AccountTier::Pro;
+        let _ = home.update(Message::View(ViewMessage::ShowRestoreHub));
+        assert!(!home.can_start_kit_file_restore());
+        assert!(press_in_journey(&home, start).is_empty());
+        assert!(press_in_journey(&home, nav).is_empty());
+
+        // Signed out with no plan seen, the Free plan's limit applies.
+        let mut home = home_with(&[("a", "Alpha")]);
+        home.server_cube_limit = None;
+        home.account_tier = crate::app::settings::global::AccountTier::Free;
+        let full = home.account_tier.cube_limit() <= 1;
+        assert_eq!(!home.can_start_kit_file_restore(), full);
+        assert_eq!(!home.can_start_bitcoin_import(), full);
+    }
+
     /// The design's Recovery Kit and Recover with phone paths: the Kit
     /// path opens the installer's sign-in and Cube picker; the phone path
     /// lists only Cubes a phone can recover.
@@ -7578,6 +7817,8 @@ mod tests {
     fn import_or_restore_offers_the_kit_and_phone_paths() {
         let mut home = home_with(&[("a", "Alpha")]);
         crate::home::tests::enable_btcb2(&mut home);
+        // The Overview lists Restore from Connect on Pro and Estate.
+        home.account_tier = crate::app::settings::global::AccountTier::Pro;
         home.remote_cubes = vec![
             remote("kit", "Kit only", true, true, false, false),
             remote("phone", "Phone only", false, false, true, true),
@@ -7599,18 +7840,13 @@ mod tests {
         if !feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
             return;
         }
-        for target in [
-            super::super::RESTORE_START_PHONE_ID,
-            super::super::RESTORE_PHONE_ID,
-        ] {
-            let pressed = press_in_journey(&home, target);
-            assert!(
-                matches!(pressed.as_slice(), [ViewMessage::ShowRestorePhone]),
-                "{} {:?}",
-                target,
-                pressed
-            );
-        }
+        // The Overview has no phone row; the path list opens the path.
+        let pressed = press_in_journey(&home, super::super::RESTORE_PHONE_ID);
+        assert!(
+            matches!(pressed.as_slice(), [ViewMessage::ShowRestorePhone]),
+            "{:?}",
+            pressed
+        );
         let _ = home.update(Message::View(ViewMessage::ShowRestorePhone));
         assert!(home.restore_hub && home.restore_phone);
         let pressed = press_in_journey(&home, "tenshu.restore:phone:phone");

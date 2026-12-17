@@ -8,9 +8,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Evidence supplied only from Connect's authenticated, fork-verified anchor contract.
-/// The successful contract verifies the actual version-2 post-fork RPC header;
-/// this is a trusted-service boundary, not SPV verification of a malicious provider.
+/// Fresh chain evidence from Connect or the explicitly supported public BTCB2 wallet source.
+/// Connect verifies a post-fork RPC header; the public source checks its pinned
+/// post-fork checkpoint and an extended tip header. Both are trusted-service
+/// observations, not SPV/consensus verification or split/claim spend permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedChainAnchor {
     pub chain: ChainId,
@@ -21,12 +22,14 @@ pub struct TrustedChainAnchor {
     pub observed_at: SystemTime,
 }
 
-/// Implementations must bind their authenticated client to the requested chain.
+/// Implementations must bind their trusted source to the requested chain.
 /// They may cache successful responses for at most MAX_ANCHOR_AGE, never errors.
 /// Calls occur at operation boundaries, not per transaction within a BDK scan.
 pub trait ConnectAnchorAuthority: Send + Sync {
     fn fresh_anchor(&self) -> Result<TrustedChainAnchor, AdmissionError>;
 }
+
+pub const BTCB2_PUBLIC_ESPLORA: &str = "https://mempool.guide/api";
 
 pub const MAX_ANCHOR_AGE: Duration = Duration::from_secs(90);
 
@@ -50,11 +53,12 @@ impl fmt::Display for AdmissionError {
 }
 impl std::error::Error for AdmissionError {}
 
-/// One immutable anonymous proxy provider and authenticated anchor authority.
+/// An immutable wallet provider chain and its chain-verification authority.
 /// Replacing credentials/provider requires constructing and admitting a new context.
 pub struct ConnectBackend {
     chain: ChainId,
     endpoint: String,
+    public_fallback: Option<String>,
     authority: Arc<dyn ConnectAnchorAuthority>,
 }
 impl fmt::Debug for ConnectBackend {
@@ -83,8 +87,21 @@ impl ConnectBackend {
         Ok(Self {
             chain,
             endpoint,
+            public_fallback: None,
             authority,
         })
+    }
+    /// Enable only the pinned public mainnet provider; never a Bitcoin/testnet fallback.
+    pub fn with_btcb2_public_fallback(mut self) -> Self {
+        if self.chain == ChainId::BitcoinBlake2b {
+            self.public_fallback = Some(BTCB2_PUBLIC_ESPLORA.to_owned());
+        }
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn with_test_fallback(mut self, endpoint: String) -> Self {
+        self.public_fallback = Some(endpoint);
+        self
     }
     pub(crate) fn config(&self) -> EsploraConfig {
         EsploraConfig {
@@ -92,7 +109,7 @@ impl ConnectBackend {
             // The authority owns authenticated anchor access. Proxy reads and
             // transaction submission must not link wallet activity to an account.
             token: None,
-            fallback_addr: None,
+            fallback_addr: self.public_fallback.clone(),
             fallback_token: None,
             secondary_fallback_addr: None,
             secondary_fallback_token: None,
@@ -278,6 +295,26 @@ mod tests {
         let current = backend.validate(|_| Ok(new_hash)).unwrap();
         assert!(backend.revalidate(&current, |_| Ok(new_hash)).is_ok());
     }
+    #[test]
+    fn public_fallback_is_mainnet_only_and_never_contains_tokens() {
+        let (backend, source, _) = fixture();
+        let config = backend.with_btcb2_public_fallback().config();
+        assert_eq!(config.fallback_addr.as_deref(), Some(BTCB2_PUBLIC_ESPLORA));
+        assert!(config.token.is_none() && config.fallback_token.is_none());
+        let testnet = ConnectBackend::new(
+            ChainId::BitcoinBlake2bTestnet4,
+            "https://fixture.invalid/testnet4".into(),
+            "test-token".into(),
+            source,
+        )
+        .unwrap();
+        assert!(testnet
+            .with_btcb2_public_fallback()
+            .config()
+            .fallback_addr
+            .is_none());
+    }
+
     #[test]
     fn runtime_auth_is_required_and_redacted() {
         let (backend, source, _) = fixture();

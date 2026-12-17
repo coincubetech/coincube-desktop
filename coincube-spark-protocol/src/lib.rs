@@ -197,6 +197,8 @@ pub enum Method {
     /// map contains it. Handles that have already been consumed or
     /// have expired return [`ErrorKind::BadRequest`].
     SendPayment(SendPaymentParams),
+    /// Pay only if the stored preparation is for this exact matched BOLT11 invoice.
+    SendMatchedBolt11(SendMatchedBolt11Params),
     /// Generate a BOLT11 Lightning invoice to receive funds.
     ReceiveBolt11(ReceiveBolt11Params),
     /// Generate an on-chain Bitcoin deposit address. Spark's on-chain
@@ -472,6 +474,23 @@ pub struct SendPaymentParams {
     /// gated by [`CrossChainQuote::retry_safe`] and the panel's retry policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+}
+
+pub const RECIPIENT_BINDING_MISMATCH: &str =
+    "This payment request’s address does not match its verification data. Do not send.";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SendMatchedBolt11Params {
+    #[serde(flatten)]
+    pub payment: SendPaymentParams,
+    pub invoice: String,
+}
+
+impl std::fmt::Debug for SendMatchedBolt11Params {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendMatchedBolt11Params")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

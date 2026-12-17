@@ -552,21 +552,6 @@ impl SparkSideshiftReceiveFlow {
 
     pub fn update(&mut self, msg: &Msg) -> Task<Message> {
         match msg {
-            Msg::SelectDeposit(key) => {
-                if let Some(option) = crate::services::sideshift::deposit_option_by_key(key) {
-                    // Changing chains invalidates the refund address — it was
-                    // for the *old* origin chain, and silently carrying it over
-                    // is exactly how a refund goes to the wrong network.
-                    if deposit_selection_clears_refund(self.selected, option) {
-                        self.refund_address.clear();
-                        self.refund_error = None;
-                    }
-                    self.selected = option;
-                    self.error = None;
-                }
-                Task::none()
-            }
-
             Msg::RefundAddressEdited(value) => {
                 self.refund_address = value.clone();
                 // Validate as they type, but don't nag on an empty field.
@@ -1035,10 +1020,6 @@ fn arrival_belongs_to_this_shift(
         )
 }
 
-fn deposit_selection_clears_refund(current: DepositOption, next: DepositOption) -> bool {
-    current.network != next.network
-}
-
 fn refund_address_edit_error(network: SideshiftNetwork, value: &str) -> Option<String> {
     if value.trim().is_empty() {
         None
@@ -1156,7 +1137,6 @@ mod tests {
         // spinner forever while SideShift waits on them to make contact.
         let review = ShiftStatusKind::Review;
         assert!(review.is_terminal());
-        assert!(review.needs_user_action());
     }
 
     #[test]
@@ -1176,22 +1156,6 @@ mod tests {
         // Carried over to Solana, the very same address is invalid — which is
         // why the flow drops it rather than leaving it in the box.
         assert!(validate_refund_address(solana.network, tron_address).is_err());
-    }
-
-    #[test]
-    fn deposit_selection_clears_refund_only_when_the_origin_chain_changes() {
-        let eth_usdt = deposit_option_by_key("usdt:ethereum").unwrap();
-        let eth_usdc = deposit_option_by_key("usdc:ethereum").unwrap();
-        let tron_usdt = deposit_option_by_key("usdt:tron").unwrap();
-
-        assert!(
-            !deposit_selection_clears_refund(eth_usdt, eth_usdc),
-            "same-chain asset changes can keep the refund address"
-        );
-        assert!(
-            deposit_selection_clears_refund(eth_usdt, tron_usdt),
-            "cross-chain changes must clear the refund address"
-        );
     }
 
     #[test]
@@ -1751,7 +1715,6 @@ mod tests {
         let _ = flow.update(&status("review", None));
         let kind = flow.shift_status().expect("a status");
         assert_eq!(kind, &ShiftStatusKind::Review);
-        assert!(kind.needs_user_action());
         assert!(!polling(&flow));
         assert!(!flow.awaiting_claim);
     }

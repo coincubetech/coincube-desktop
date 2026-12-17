@@ -27,7 +27,7 @@ const HOME_RELOAD_MIN_TTL: Duration = Duration::from_secs(3);
 use crate::app::state::vault::label::LabelsEdited;
 use crate::daemon::model::LabelsLoader;
 use crate::daemon::{
-    model::{Coin, HistoryTransaction, Payment},
+    model::{Coin, Payment},
     Daemon,
 };
 use crate::utils::now;
@@ -55,7 +55,6 @@ pub struct VaultOverview {
     psbts_waiting: usize,
     payments: Payments,
     processing: bool,
-    selected_event: Option<(HistoryTransaction, usize)>,
     labels_edited: LabelsEdited,
 
     warning: Option<Error>,
@@ -90,7 +89,6 @@ impl VaultOverview {
             remaining_sequence: remaining_seq,
             expiring_coins,
             psbts_waiting: 0,
-            selected_event: None,
             payments: Payments::default(),
             labels_edited: LabelsEdited::default(),
             warning: None,
@@ -114,9 +112,6 @@ impl VaultOverview {
         recent_activity: impl Fn(Option<&'static str>) -> Element<'a, view::Message> + 'a,
         detail: impl Fn() -> Option<Element<'a, view::Message>> + 'a,
     ) -> Element<'a, view::Message> {
-        if let Some(page) = self.full_page_view(menu, cache) {
-            return page;
-        }
         let unknown_history = self.unknown_history_note();
         view::dashboard_with_detail(
             menu,
@@ -147,24 +142,6 @@ impl VaultOverview {
             ),
             view::wallet_header::SyncState::Unknown { .. }
         )
-    }
-
-    /// A payment's own screen replaces the page. (A payment that arrives is
-    /// the App's dialog over whatever page is open.)
-    fn full_page_view<'a>(
-        &'a self,
-        menu: &'a Menu,
-        cache: &'a Cache,
-    ) -> Option<Element<'a, view::Message>> {
-        self.selected_event.as_ref().map(|(tx, output_index)| {
-            view::vault::overview::payment_view(
-                menu,
-                cache,
-                tx,
-                *output_index,
-                self.labels_edited.cache(),
-            )
-        })
     }
 
     /// The head: Transfer (when App supplies its state, as the Overview
@@ -389,14 +366,12 @@ impl State for VaultOverview {
     /// App renders this page through [`Self::view_with_recent_activity`];
     /// on its own it has no Activity rows to show.
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
-        self.full_page_view(menu, cache).unwrap_or_else(|| {
-            view::dashboard_headed(
-                menu,
-                cache,
-                Self::page_head(cache, None),
-                self.page_body(cache, None),
-            )
-        })
+        view::dashboard_headed(
+            menu,
+            cache,
+            Self::page_head(cache, None),
+            self.page_body(cache, None),
+        )
     }
 
     fn update(
@@ -409,11 +384,9 @@ impl State for VaultOverview {
         match message {
             Message::Tick => {
                 // we reload the page only when the user is not exploring the history
-                // looking at a selected event
                 // or when the last reload was less than the defined TTL.
                 if (self.payments.loaded_page_count == 1 || self.payments.last_error.is_some())
                     && !self.payments.refresh_in_flight
-                    && self.selected_event.is_none()
                     && Instant::now() > self.last_reload + HOME_RELOAD_MAX_TTL
                 {
                     return self.reload(Some(daemon.clone()), Some(self.wallet.clone()));
@@ -452,33 +425,8 @@ impl State for VaultOverview {
             Message::UpdatePanelCache(is_current) => {
                 return self.update_rescan_status(&daemon, cache, is_current);
             }
-            Message::Payment(res) => match res {
-                Ok(event) => {
-                    self.selected_event = Some(event);
-                }
-                Err(e) => {
-                    let err_msg = crate::user_error::report(&e);
-                    self.warning = Some(e);
-                    return Task::done(Message::View(view::Message::ShowError(err_msg)));
-                }
-            },
             Message::View(view::Message::HideRescanPrompt) => {
                 self.show_rescan_prompt = false;
-            }
-            Message::View(view::Message::SelectPayment(outpoint)) => {
-                return Task::perform(
-                    async move {
-                        let txs = daemon.get_history_txs(&[outpoint.txid]).await?;
-                        let tx = txs.into_iter().next().ok_or_else(|| {
-                            Error::Unexpected(format!(
-                                "Transaction {} not found in history",
-                                outpoint.txid
-                            ))
-                        })?;
-                        Ok((tx, outpoint.vout as usize))
-                    },
-                    Message::Payment,
-                );
             }
             Message::View(view::Message::Label(_, _)) | Message::LabelsUpdated(_) => {
                 match self.labels_edited.update(
@@ -487,12 +435,7 @@ impl State for VaultOverview {
                     self.payments
                         .list
                         .iter_mut()
-                        .map(|tx| tx as &mut dyn LabelsLoader)
-                        .chain(
-                            self.selected_event
-                                .iter_mut()
-                                .map(|(tx, _)| tx as &mut dyn LabelsLoader),
-                        ),
+                        .map(|tx| tx as &mut dyn LabelsLoader),
                 ) {
                     Ok(cmd) => {
                         return cmd;
@@ -506,9 +449,6 @@ impl State for VaultOverview {
             }
             Message::View(view::Message::Reload) => {
                 return self.reload(Some(daemon), Some(self.wallet.clone()));
-            }
-            Message::View(view::Message::Close) => {
-                self.selected_event = None;
             }
             Message::View(view::Message::Scroll(offset)) => {
                 if offset == 0.0
@@ -541,7 +481,6 @@ impl State for VaultOverview {
         if self.sync_status.wallet_is_syncing() {
             return Task::none();
         }
-        self.selected_event = None;
         self.wallet = wallet;
         self.payments.loaded_page_count = 0;
         self.payments.refresh_in_flight = true;

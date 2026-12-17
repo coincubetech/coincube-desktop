@@ -120,8 +120,8 @@ beside a clear label is usually enough.
 
 Keep the English and Spanish pairs together in
 [`coincube-ui/src/worldview_copy.rs`](../../coincube-ui/src/worldview_copy.rs).
-The launcher welcome, overview, creation, empty history, synchronization,
-payment success, and Appearance screens draw from that registry. The picker
+The overview, creation, empty history, synchronization, payment success,
+and Appearance screens draw from that registry. The picker
 lets Suitcoiner say “Consensus by market capitalization.” and Luke answer
 “Consensus is not a popularity contest.” A switch message follows an accepted
 device preference save. Rivalry Easter eggs are reserved for a later pass.

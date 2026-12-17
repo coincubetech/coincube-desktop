@@ -6,8 +6,6 @@ use coincube_core::miniscript::{
     descriptor::DescriptorPublicKey,
 };
 
-use crate::hw::is_compatible_with_tapminiscript;
-
 /// Identifies the owner of a Keychain key — either the current user
 /// or one of their contacts.  Carries `primary_owner_id` on every
 /// variant so duplicate-owner checks are self-contained and don't
@@ -141,14 +139,6 @@ impl KeySource {
             version.as_ref()
         } else {
             None
-        }
-    }
-
-    pub fn is_compatible_taproot(&self) -> bool {
-        if let KeySource::Device(ref device_kind, ref version) = self {
-            is_compatible_with_tapminiscript(device_kind, version.as_ref())
-        } else {
-            true
         }
     }
 

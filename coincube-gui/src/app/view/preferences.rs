@@ -230,8 +230,8 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
     let line = |voice: VoiceLine| voice.for_mode(selected).unwrap_or_default().to_owned();
     let examples: [(String, String); 4] = [
         (
-            coincube_ui::localized_format!("Welcome", "Bienvenida"),
-            line(VoiceLine::Welcome),
+            localized_copy("Overview").to_owned(),
+            line(VoiceLine::Overview),
         ),
         (
             coincube_ui::localized_format!("Empty Vault", "Vault vacío"),
@@ -324,7 +324,6 @@ fn worldview_panel_style(theme: &theme::Theme) -> container::Style {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Close,
     RetryLoad,
     OpenLogs,
     CopySupportSummary,
@@ -337,7 +336,6 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     FocusAction(Id),
-    SelectSection(Section),
     Change(PreferenceChange),
     ToggleComponentVersions,
     ToggleRegistrationRepair,
@@ -348,10 +346,9 @@ pub enum Message {
 }
 
 /// Values are populated from real owners. Missing fields render as unavailable;
-/// neither a stream connection nor a repair result is inferred by this view.
+/// no repair result is inferred by this view.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Diagnostics<'a> {
-    pub stream_status: Option<&'a str>,
     pub registration_status: Option<&'a str>,
     pub can_repair_registration: bool,
     pub can_open_logs: bool,
@@ -376,15 +373,24 @@ pub struct About<'a> {
     pub download_stats: DownloadStatsView<'a>,
 }
 
-/// The public download counts About › Download Stats draws.
+/// Installer downloads and registered accounts displayed in App Preferences › About.
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadStatsView<'a> {
     pub stats: Option<&'a DownloadStats>,
     pub today: Option<u32>,
     pub timeseries: Option<&'a [TimeseriesPoint]>,
+    pub registered_accounts: RegisteredAccountsView<'a>,
     pub period: StatsPeriod,
     pub loading: bool,
     pub error: Option<&'a str>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub enum RegisteredAccountsView<'a> {
+    Loading,
+    #[default]
+    Unavailable,
+    Loaded(&'a [TimeseriesPoint]),
 }
 
 impl Default for DownloadStatsView<'_> {
@@ -393,6 +399,7 @@ impl Default for DownloadStatsView<'_> {
             stats: None,
             today: None,
             timeseries: None,
+            registered_accounts: RegisteredAccountsView::default(),
             period: StatsPeriod::Year,
             loading: false,
             error: None,
@@ -436,141 +443,11 @@ pub struct ViewModel<'a> {
     pub max_zoom: Option<Zoom>,
 }
 
-pub const CONTENT_SCROLL_ID: &str = "tenshu.preferences.content-scroll";
-
-/// Where every App preferences setting is stored (`.scope`).
 /// Width of the trailing tag column (`.row` third column).
 const TAG_COLUMN: f32 = 92.0;
-/// Reading width of a section (`.sec`).
-const READING_WIDTH: f32 = 700.0;
 
-pub fn view<'a>(page: &'a PreferencesPageState, model: ViewModel<'a>) -> Element<'a, Message> {
-    // `.shead`: 24px title over a 13px muted line, the 36px Close on the right.
-    let header = container(
-        Row::new()
-            .push(
-                Column::new()
-                    .push(
-                        iced::widget::text(CopyText::AppPreferences.get())
-                            .size(24)
-                            .line_height(iced::widget::text::LineHeight::Relative(1.25))
-                            .font(font::SEMIBOLD)
-                            .style(theme::design::text::ink),
-                    )
-                    .push(
-                        design_text::body(CopyText::PreferencesScopeDescription.get())
-                            .size(13)
-                            .style(theme::design::text::muted),
-                    )
-                    .spacing(2)
-                    .width(Length::Fill),
-            )
-            .push(
-                FocusableAction::new(
-                    "tenshu.preferences.close",
-                    centred(
-                        Row::new()
-                            .push(cross_icon().size(14).style(theme::design::text::ink))
-                            .push(design_text::label(CopyText::Close.get()))
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                    ),
-                    Message::FocusAction,
-                )
-                .height(Length::Fixed(36.0))
-                .padding(iced::Padding {
-                    left: 10.0,
-                    right: 12.0,
-                    ..iced::Padding::ZERO
-                })
-                .style(|theme, status| {
-                    theme::design::button::action(
-                        theme,
-                        status,
-                        ActionKind::Secondary,
-                        theme::design::button::ActionShape::Compact,
-                    )
-                })
-                .on_press(Message::Action(Action::Close)),
-            )
-            .spacing(16)
-            .align_y(Alignment::Center),
-    )
-    .padding(iced::Padding {
-        top: 18.0,
-        right: 24.0,
-        bottom: 18.0,
-        left: 28.0,
-    })
-    .width(Length::Fill);
-
-    // `.nav`: the six sections, then the note pinned to the bottom.
-    let sections = Section::ALL.map(|section| {
-        let icon = match section {
-            Section::Appearance => circle_half_icon(),
-            Section::Launcher => cube_outline_icon(),
-            Section::Balances => eye_outline_icon(),
-            Section::Developer => code_slash_icon(),
-            Section::Diagnostics => activity_icon(),
-            Section::About => tooltip_icon(),
-        };
-        segment(section.action_id(), section, section.label()).icon(icon)
-    });
-    let navigation = Column::new()
-        .push(
-            coincube_ui::component::design::nav_list(
-                sections,
-                Some(page.section),
-                Message::FocusAction,
-            )
-            .on_select(Message::SelectSection),
-        )
-        .push(iced::widget::Space::new().height(Length::Fill))
-        .push(
-            container(design_text::caption(CopyText::PreferencesScopeNote.get())).padding([0, 12]),
-        )
-        .height(Length::Fill);
-
-    let body = Row::new()
-        .push(
-            container(navigation)
-                .padding([16, 12])
-                .width(Length::Fixed(232.0))
-                .height(Length::Fill),
-        )
-        .push(vertical_rule())
-        .push(
-            iced::widget::scrollable(
-                container(container(section_content(page, model)).max_width(READING_WIDTH))
-                    .padding(iced::Padding {
-                        top: 28.0,
-                        right: 40.0,
-                        bottom: 40.0,
-                        left: 40.0,
-                    })
-                    .width(Length::Fill),
-            )
-            .id(CONTENT_SCROLL_ID)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .height(Length::Fill);
-
-    container(
-        Column::new()
-            .push(header)
-            .push(horizontal_rule())
-            .push(body)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true)
-    .style(sheet_style)
-    .into()
-}
-
-fn section_content<'a>(
+pub fn section_content_with_title<'a>(
+    title: &'a str,
     page: &'a PreferencesPageState,
     model: ViewModel<'a>,
 ) -> Element<'a, Message> {
@@ -579,8 +456,14 @@ fn section_content<'a>(
     }
     let mut content = Column::new()
         .push(
-            container(design_text::heading(page.section.label()))
-                .padding(iced::Padding::default().bottom(16)),
+            container(
+                iced::widget::text(title)
+                    .size(20)
+                    .line_height(iced::widget::text::LineHeight::Relative(1.3))
+                    .font(font::SEMIBOLD)
+                    .style(theme::design::text::ink),
+            )
+            .padding(iced::Padding::default().bottom(16)),
         )
         .width(Length::Fill);
     let mut notices = preference_notices(page.section, &model);
@@ -1106,18 +989,6 @@ fn diagnostics_rows<'a>(
             .push(iced::widget::Space::new().height(Length::Fixed(14.0)));
     }
     rows.push(repair.push(horizontal_rule()).into());
-
-    let stream: Element<'a, Message> = match diagnostics.stream_status {
-        Some(status) => status_text(status, Tone::Neutral).into(),
-        None => status_line(dash_circle_icon(), CopyText::Unavailable.get(), Tone::Muted),
-    };
-    rows.push(
-        setting_row(CopyText::StreamStatus.get(), stream)
-            .tag(CopyText::ThisDevice.get())
-            .trailing_tag()
-            .description(CopyText::LiveUpdatesFromConnectToThis.get())
-            .into(),
-    );
 }
 
 fn about_rows<'a>(
@@ -1165,20 +1036,16 @@ fn about_rows<'a>(
     }
     rows.push(
         setting_row(
-            CopyText::DownloadStats.get(),
+            CopyText::DownloadAndAccountStats.get(),
             link_action(
                 "tenshu.preferences.open-download-stats",
-                CopyText::ViewDownloadStats.get(),
+                CopyText::ViewDownloadAndAccountStats.get(),
                 about
                     .can_open_download_stats
                     .then_some(Message::Action(Action::OpenDownloadStats)),
             ),
         )
-        .tag(CopyText::ThisDevice.get())
-        .trailing_tag()
-        .description(localized_copy(
-            "Public download counts for COINCUBE Desktop releases",
-        ))
+        .description(CopyText::DownloadAndAccountStatsDescription.get())
         .into(),
     );
     rows.push(
@@ -1222,7 +1089,7 @@ fn about_page<'a>(page: AboutPage, about: About<'a>) -> Element<'a, Message> {
     .on_press(Message::BackToAbout);
     let (title, body): (&'static str, Element<'a, Message>) = match page {
         AboutPage::Main | AboutPage::DownloadStats => (
-            CopyText::DownloadStats.get(),
+            CopyText::DownloadAndAccountStats.get(),
             download_stats_page(about.download_stats),
         ),
         AboutPage::Licenses => (localized_copy("Open-source licenses"), licences_page()),
@@ -1239,7 +1106,11 @@ fn about_page<'a>(page: AboutPage, about: About<'a>) -> Element<'a, Message> {
 }
 
 fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message> {
-    use crate::app::view::settings::install_stats::{chart_card, downloads_card};
+    use crate::app::view::settings::install_stats::{
+        downloads_card, format_count, timeseries_period_buttons, timeseries_plot,
+    };
+    use coincube_ui::component::card;
+
     let refresh = ActionButton::new(
         "tenshu.preferences.download-stats-refresh",
         localized_copy("Refresh"),
@@ -1247,18 +1118,18 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
         Message::FocusAction,
     )
     .compact()
-    .on_press_maybe((!stats.loading).then_some(Message::Action(Action::RefreshDownloadStats)));
+    .on_press_maybe(
+        (!stats.loading && !matches!(stats.registered_accounts, RegisteredAccountsView::Loading))
+            .then_some(Message::Action(Action::RefreshDownloadStats)),
+    );
     let mut column = Column::new()
         .push(
             Row::new()
-                .push(
-                    design_text::body(localized_copy(
-                        "Public download counts for COINCUBE Desktop releases",
-                    ))
-                    .size(13)
-                    .style(theme::design::text::muted)
-                    .width(Length::Fill),
-                )
+                .push(timeseries_period_buttons(
+                    stats.period,
+                    Message::DownloadStatsPeriod,
+                ))
+                .push(iced::widget::Space::new().width(Length::Fill))
                 .push(refresh)
                 .spacing(16)
                 .align_y(Alignment::Center),
@@ -1271,14 +1142,36 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
             Tone::Bad,
         ));
     }
+
+    let mut accounts = Column::new().spacing(8).push(design_text::label(
+        CopyText::RegisteredConnectAccounts.get(),
+    ));
+    match stats.registered_accounts {
+        RegisteredAccountsView::Loading => {
+            accounts = accounts.push(timeseries_plot(None, true));
+        }
+        RegisteredAccountsView::Unavailable => {
+            accounts = accounts.push(status_text(CopyText::Unavailable.get(), Tone::Muted));
+        }
+        RegisteredAccountsView::Loaded(points) => {
+            if let Some(total) = points.last() {
+                accounts = accounts.push(design_text::heading(format_count(total.count)));
+            }
+            accounts = accounts
+                .push(
+                    design_text::body(CopyText::RegisteredConnectAccountsHistory.get())
+                        .size(13)
+                        .style(theme::design::text::muted),
+                )
+                .push(timeseries_plot(Some(points), false));
+        }
+    }
+
     column
+        .push(design_text::label(CopyText::InstallerDownloads.get()))
         .push(downloads_card(stats.stats, stats.today, stats.loading))
-        .push(chart_card(
-            stats.timeseries,
-            stats.period,
-            stats.loading,
-            Message::DownloadStatsPeriod,
-        ))
+        .push(card::outlined(timeseries_plot(stats.timeseries, stats.loading)).width(Length::Fill))
+        .push(card::outlined(accounts).width(Length::Fill))
         .into()
 }
 
@@ -1426,24 +1319,6 @@ fn status_text<'a>(
     design_text::body(line)
         .size(13)
         .style(move |t| theme::design::text::tone(t, tone))
-}
-
-/// A status with its glyph (`.stt` + tone).
-fn status_line<'a>(
-    icon: iced::widget::Text<'a, theme::Theme>,
-    label: &'a str,
-    tone: Tone,
-) -> Element<'a, Message> {
-    Row::new()
-        .push(
-            icon.size(16)
-                .width(Length::Fixed(16.0))
-                .style(move |t| theme::design::text::tone(t, tone)),
-        )
-        .push(status_text(label, tone))
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
 }
 
 fn bullet<'a>(line: &'a str) -> Element<'a, Message> {
@@ -1652,11 +1527,6 @@ fn retry_hide_controls(enabled: bool) -> Element<'static, Message> {
         .into()
 }
 
-/// Centres a control's content on its fixed height.
-fn centred<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content).center_y(Length::Fill).into()
-}
-
 fn horizontal_rule<'a>() -> Element<'a, Message> {
     container(iced::widget::Space::new())
         .width(Length::Fill)
@@ -1671,26 +1541,6 @@ fn vertical_rule<'a>() -> Element<'a, Message> {
         .height(Length::Fill)
         .style(theme::design::control::divider)
         .into()
-}
-
-/// The sheet surface (`.sheet`): panel fill, 12px radius and the drop
-/// shadow; it floats, so it has no outline (`.sheet{border:0}`).
-fn sheet_style(theme: &theme::Theme) -> container::Style {
-    let shell = &theme.colors.shell;
-    container::Style {
-        text_color: Some(shell.ink),
-        background: Some(iced::Background::Color(shell.panel)),
-        border: iced::Border {
-            radius: 12.0.into(),
-            ..Default::default()
-        },
-        shadow: iced::Shadow {
-            color: shell.shadow,
-            offset: iced::Vector::new(0.0, 24.0),
-            blur_radius: 48.0,
-        },
-        ..Default::default()
-    }
 }
 
 /// The repair review and summary preview (`.review`): selected fill, 8px radius.
@@ -1717,14 +1567,70 @@ mod tests {
     };
     use iced::{keyboard, mouse, Event, Rectangle, Size};
 
-    /// `.sheet{border:0}`: the sheet floats on its shadow, without an outline.
+    fn test_section_view<'a>(
+        page: &'a PreferencesPageState,
+        model: ViewModel<'a>,
+    ) -> Element<'a, Message> {
+        let title = match page.section {
+            Section::Appearance => CopyText::Appearance.get(),
+            Section::Launcher => CopyText::Launcher.get(),
+            Section::Balances => CopyText::Balances.get(),
+            Section::Developer => CopyText::Developer.get(),
+            Section::Diagnostics => CopyText::Diagnostics.get(),
+            Section::About => CopyText::About.get(),
+        };
+        section_content_with_title(title, page, model)
+    }
+
     #[test]
-    fn the_sheet_has_a_shadow_and_no_outline() {
-        for theme in [theme::Theme::dark(), theme::Theme::light()] {
-            let style = sheet_style(&theme);
-            assert_eq!(style.border.width, 0.0);
-            assert!(style.shadow.color.a > 0.0 && style.shadow.blur_radius > 0.0);
-        }
+    fn about_renders_separate_installer_and_registered_account_charts() {
+        use crate::app::view::shared::landing::capture;
+
+        let stats = DownloadStats {
+            total: 102,
+            breakdown: Default::default(),
+            last_updated: String::new(),
+        };
+        let points =
+            [("2026-11-16", 93), ("2026-11-30", 94), ("2026-12-16", 102)].map(|(date, count)| {
+                TimeseriesPoint {
+                    date: date.to_owned(),
+                    count,
+                }
+            });
+        let registrations = [
+            ("2026-11-16", 394),
+            ("2026-11-30", 403),
+            ("2026-12-16", 412),
+        ]
+        .map(|(date, count)| TimeseriesPoint {
+            date: date.to_owned(),
+            count,
+        });
+        let about = About {
+            download_stats: DownloadStatsView {
+                stats: Some(&stats),
+                today: Some(0),
+                timeseries: Some(&points),
+                registered_accounts: RegisteredAccountsView::Loaded(&registrations),
+                ..DownloadStatsView::default()
+            },
+            ..About::default()
+        };
+
+        let panel = about_page(AboutPage::DownloadStats, about);
+        let view = capture::inspect_rendered_full_window(
+            "download-and-account-stats",
+            iced::widget::container(panel).padding(24).into(),
+            (680, 1000),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(view.contains("Installer downloads (GitHub)"));
+        assert!(view.contains("TOTAL INSTALLER DOWNLOADS"));
+        assert!(view.contains("102"));
+        assert!(view.contains("Registered Connect accounts"));
+        assert!(view.contains("412"));
     }
 
     fn renderer() -> iced::Renderer {
@@ -1839,7 +1745,7 @@ mod tests {
             section,
             ..Default::default()
         };
-        let mut element = view(&page, model);
+        let mut element = test_section_view(&page, model);
         let mut tree = Tree::new(element.as_widget());
         let renderer = renderer();
         let size = Size::new(1024.0, 768.0);
@@ -1942,7 +1848,7 @@ mod tests {
             };
             let shown = capture::inspect_filled(
                 "worldview-voice-appearance",
-                view(&page, model),
+                test_section_view(&page, model),
                 (1024, 768),
                 "dark",
                 theme::Theme::dark(),
@@ -1970,7 +1876,7 @@ mod tests {
                 vec![
                     "Network names in Samurai",
                     "Tend to what is yours to control.",
-                    "Welcome. Begin when you are ready.",
+                    "Tend to what is yours.",
                     "Empty and ready. Fill it with patience.",
                     "Sent with intention.",
                     "Patience is part of the way.",
@@ -1983,7 +1889,7 @@ mod tests {
                 vec![
                     "Network names in Suitcoiner",
                     "LukeCoin (BTCB2)",
-                    "Welcome, institutional-grade HODLer.",
+                    "Your Bitcoin empire.",
                     "Time to stack some sats.",
                     "The free market thanks you.",
                 ],
@@ -2012,7 +1918,7 @@ mod tests {
             };
             let shown = capture::inspect_filled(
                 &format!("worldview-panel-{mode:?}"),
-                view(&page, model),
+                test_section_view(&page, model),
                 (1024, 1100),
                 "dark",
                 theme::Theme::dark(),
@@ -2036,7 +1942,7 @@ mod tests {
         };
         let shown = capture::inspect_filled(
             "worldview-panel-no-blake2b",
-            view(&page, model),
+            test_section_view(&page, model),
             (1024, 1100),
             "dark",
             theme::Theme::dark(),
@@ -2073,14 +1979,14 @@ mod tests {
                 let result = coincube_ui::locale::render_in(Language::Spanish, || {
                     capture::inspect_filled(
                         &format!("spanish-preferences-{worldview:?}"),
-                        view(&page, model),
+                        test_section_view(&page, model),
                         (1024, 768),
                         appearance,
                         theme,
                         (1024, 768),
                     )
                 });
-                assert!(result.contains("Preferencias de la aplicación"));
+                assert!(result.contains("Apariencia"));
                 assert!(result.contains("Idioma"));
                 assert!(result.contains("Español"));
                 assert!(result.contains(tagline));
@@ -2113,7 +2019,7 @@ mod tests {
             for (appearance, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
                 let mounted = capture::inspect_filled(
                     &format!("appearance-no-artwork-{worldview:?}"),
-                    view(&page, model),
+                    test_section_view(&page, model),
                     (1024, 768),
                     appearance,
                     theme.with_worldview(worldview),
@@ -2553,7 +2459,7 @@ mod tests {
         ] {
             let mounted = crate::app::view::shared::landing::capture::inspect(
                 scenario,
-                view(&page, presented),
+                test_section_view(&page, presented),
                 (1440, 900),
                 "dark",
                 coincube_ui::theme::Theme::dark(),
@@ -2565,22 +2471,12 @@ mod tests {
     }
 
     #[test]
-    fn close_section_and_disclosure_actions_are_keyboard_targets() {
+    fn disclosure_actions_are_keyboard_targets() {
         let model = ViewModel {
             saved: Some(DevicePreferences::default()),
             ..Default::default()
         };
         for (section, id, expected) in [
-            (
-                Section::Appearance,
-                "tenshu.preferences.close",
-                Message::Action(Action::Close),
-            ),
-            (
-                Section::Appearance,
-                Section::About.action_id(),
-                Message::SelectSection(Section::About),
-            ),
             (
                 Section::Diagnostics,
                 "tenshu.preferences.repair-details",
