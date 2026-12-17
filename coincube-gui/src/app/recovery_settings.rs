@@ -42,6 +42,9 @@ impl App {
                     },
                 )
             });
+        // The Connect copy's slot check reads the plan as it is now.
+        self.panels.global_settings.recovery_kit.plan_kit_limit =
+            self.panels.connect.account.connect_kit_limit();
         crate::app::state::settings::recovery_kit::update_with_imported(
             &mut self.panels.global_settings.recovery_kit,
             msg,
