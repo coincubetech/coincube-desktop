@@ -78,17 +78,22 @@ pub enum Hygiene {
 pub struct OffChainMetadata {
     /// The Vault has Connect / Inheritance metadata.
     pub connect_inheritance: bool,
-    /// The Vault has keys from COINCUBE Mobile.
+    /// The Vault has, or may have, keys from COINCUBE Mobile.
     pub coincube_mobile: bool,
 }
 
 impl OffChainMetadata {
     /// The metadata a loaded Vault records. Connect / Inheritance registration
     /// is known to the caller (the Connect session), not to the wallet.
+    ///
+    /// The Vault's Mobile key ids are complete only once
+    /// `keychain_keys_recorded` is set; an unrecorded Vault (older Vaults,
+    /// restores) may still hold Mobile keys, so it keeps the off-chain row.
+    /// Only a Vault known to hold none (or an imported wallet) omits it.
     pub fn for_wallet(wallet: &Wallet, connect_inheritance: bool) -> Self {
         Self {
             connect_inheritance,
-            coincube_mobile: !wallet.keychain_key_ids.is_empty(),
+            coincube_mobile: !wallet.lacks_keychain_key(),
         }
     }
 
@@ -663,6 +668,39 @@ mod tests {
         if !QUANTUM_HARDENING_ENABLED {
             assert_eq!(daemon.calls(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn quantum_readiness_unrecorded_vault_keeps_mobile_offchain_row() {
+        let descriptor = || CoincubeDescriptor::from_str(P2WSH_DESC).unwrap();
+        let phone =
+            coincube_core::miniscript::bitcoin::bip32::Fingerprint::from_str("f5acc2fd").unwrap();
+
+        // Unrecorded provenance (older Vaults, restores): an empty id map does
+        // not mean "no Mobile keys", so the off-chain row stays.
+        let unrecorded = Wallet::new(descriptor());
+        assert!(!unrecorded.keychain_keys_recorded);
+        let offchain = OffChainMetadata::for_wallet(&unrecorded, false);
+        assert!(offchain.coincube_mobile);
+        let state = build(&FakeDaemon::p2wsh(ExposureStatus::Clean), offchain).await;
+        let rows = state.rows();
+        let off = row(&rows, OFFCHAIN_LABEL).expect("unrecorded Vault keeps the row");
+        assert!(off.detail.as_deref().unwrap().contains("COINCUBE Mobile"));
+
+        // Recorded with a Mobile key: the row is shown.
+        let with_mobile =
+            Wallet::new(descriptor()).with_keychain_keys(HashMap::from([(phone, 42)]), true);
+        assert!(OffChainMetadata::for_wallet(&with_mobile, false).coincube_mobile);
+
+        // Recorded with no Mobile key and no Connect / Inheritance: omitted.
+        let recorded_none = Wallet::new(descriptor()).with_keychain_keys(HashMap::new(), true);
+        let offchain = OffChainMetadata::for_wallet(&recorded_none, false);
+        assert!(!offchain.any());
+        let state = build(&FakeDaemon::p2wsh(ExposureStatus::Clean), offchain).await;
+        assert!(row(&state.rows(), OFFCHAIN_LABEL).is_none());
+
+        // Connect / Inheritance alone still shows the row.
+        assert!(OffChainMetadata::for_wallet(&recorded_none, true).any());
     }
 
     #[tokio::test]
