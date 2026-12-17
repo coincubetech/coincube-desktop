@@ -2613,22 +2613,33 @@ fn append_catalog_feature_rows(
             let Some((name, value)) = launch_feature_copy(feature) else {
                 continue;
             };
+            let is_kit = is_recovery_kit_feature(&name);
             let (name, value) = if value == FeatureValue::ComingSoon {
                 (name, value)
             } else {
                 recovery_kit_copy(&name, kit_limit).unwrap_or((name, value))
             };
-            if rows
-                .iter()
-                .chain(coming_soon.iter())
-                .any(|(n, _)| n == &name)
-            {
+            let same_feature = |existing: &str| {
+                if is_kit {
+                    is_recovery_kit_feature(existing)
+                } else {
+                    existing == name
+                }
+            };
+            if coming_soon.iter().any(|(n, _)| same_feature(n)) {
                 continue;
             }
-            match value {
-                FeatureValue::ComingSoon => coming_soon.push((name, value)),
-                value => rows.push((name, value)),
+            if value == FeatureValue::ComingSoon {
+                // Preserve an explicit ComingSoon status even if an earlier
+                // catalog bullet already added this feature as included/muted.
+                rows.retain(|(n, _)| !same_feature(n));
+                coming_soon.push((name, value));
+                continue;
             }
+            if rows.iter().any(|(n, _)| same_feature(n)) {
+                continue;
+            }
+            rows.push((name, value));
         }
     }
 }
@@ -4086,6 +4097,68 @@ mod tests {
             );
             // Appears in the trailing Coming soon section rather than among
             // included features.
+            let kit_pos = rows
+                .iter()
+                .position(|(n, _)| is_recovery_kit_feature(n))
+                .expect("kit row");
+            let esplora_pos = rows
+                .iter()
+                .position(|(n, _)| n == "Esplora access")
+                .expect("esplora row");
+            assert!(kit_pos > esplora_pos);
+        }
+    }
+
+    #[test]
+    fn duplicate_coming_soon_and_included_kit_bullets_deduplicate_to_coming_soon() {
+        let cases = [
+            (
+                vec![
+                    "Cube Recovery Kit (coming soon)",
+                    "Cube Recovery Kit (up to 3 per network)",
+                    "Esplora access",
+                ],
+                "Cube Recovery Kit",
+            ),
+            (
+                vec![
+                    "Cube Recovery Kit (up to 3 per network)",
+                    "Esplora access",
+                    "Cube Recovery Kit (coming soon)",
+                ],
+                "Cube Recovery Kit",
+            ),
+            (
+                vec![
+                    "Cube Recovery Kit (up to 3 per network)",
+                    "Cube Recovery Kit (up to 3 per network) (coming soon)",
+                    "Esplora access",
+                ],
+                "Cube Recovery Kit (up to 3 per network)",
+            ),
+            (
+                vec![
+                    "Cube Recovery Kit (coming soon)",
+                    "Cube Recovery Kit (up to 3 per network) (coming soon)",
+                    "Esplora access",
+                ],
+                "Cube Recovery Kit",
+            ),
+        ];
+
+        for (bullets, expected_label) in cases {
+            let mut state = panel("pro", Some(3), Some(3));
+            state.features.as_mut().unwrap().plans[0].features =
+                bullets.into_iter().map(str::to_string).collect();
+            let rows = account_feature_rows(&state);
+            let kit_rows: Vec<_> = rows
+                .iter()
+                .filter(|(n, _)| is_recovery_kit_feature(n))
+                .collect();
+            assert_eq!(
+                kit_rows,
+                vec![&(expected_label.to_string(), FeatureValue::ComingSoon)]
+            );
             let kit_pos = rows
                 .iter()
                 .position(|(n, _)| is_recovery_kit_feature(n))
