@@ -825,10 +825,18 @@ jobs:
         with:
           toolchain: 1.97.1
 
-      - name: Install common tooling
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
-        with:
-          tool: cargo-wix@0.3.9
+      # Built from crates.io with its own lockfile rather than downloaded:
+      # the pinned install-action has no cargo-wix entry, and its
+      # cargo-binstall fallback (a third-party prebuilt) needs `unzip`,
+      # which the windows-latest image stopped shipping in December 2026.
+      # The key is emptied here so no dependency's build script sees it.
+      - name: Install cargo-wix
+        shell: bash
+        env:
+          BREEZ_API_KEY: ""
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo install --locked cargo-wix --version 0.3.9
 
       # main.wxs sources all three binaries from $(var.CargoTargetBinDir)
       # (target\minimal), and `cargo wix --no-build` only packages files that
