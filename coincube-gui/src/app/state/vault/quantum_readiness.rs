@@ -84,7 +84,11 @@ impl OffChainScope {
             },
             inheritance_on_connect: wallet.supports_inheritance()
                 && (cache.connect_registered || cache.vault_via_connect || cache.connect_served),
-            mobile_signing: !wallet.keychain_key_ids.is_empty(),
+            // `keychain_key_ids` is only complete once `keychain_keys_recorded`
+            // is set; older and restored Vaults without that record may still
+            // hold COINCUBE Mobile keys, so keep the off-chain row unless the
+            // wallet is known to lack them (or is an imported wallet).
+            mobile_signing: !wallet.lacks_keychain_key(),
         }
     }
 
@@ -962,14 +966,30 @@ pub(crate) mod tests {
 
     #[test]
     fn quantum_readiness_off_chain_scope_follows_metadata() {
-        let wallet = vault(false);
         let mut cache = Cache::default();
-        assert_eq!(OffChainScope::of(&wallet, &cache), OffChainScope::default());
+        // Unrecorded provenance (older Vaults, restores): an empty id map does
+        // not mean "no Mobile keys", so the off-chain row stays.
+        let unrecorded = vault(false);
+        assert!(!unrecorded.keychain_keys_recorded);
+        assert_eq!(
+            OffChainScope::of(&unrecorded, &cache),
+            OffChainScope {
+                mobile_signing: true,
+                ..OffChainScope::default()
+            }
+        );
+
+        // Recorded with no Mobile keys and no Connect/Recovery Kit: all false.
+        let recorded_none = vault(false).with_keychain_keys(HashMap::new(), true);
+        assert_eq!(
+            OffChainScope::of(&recorded_none, &cache),
+            OffChainScope::default()
+        );
+
+        // Recorded with a Mobile key and Connect registration: both set.
         cache.connect_registered = true;
-        let mut with_mobile = wallet.clone();
-        with_mobile
-            .keychain_key_ids
-            .insert(Fingerprint::from([1, 2, 3, 4]), 7);
+        let with_mobile = vault(false)
+            .with_keychain_keys(HashMap::from([(Fingerprint::from([1, 2, 3, 4]), 7)]), true);
         let scope = OffChainScope::of(&with_mobile, &cache);
         assert!(scope.inheritance_on_connect && scope.mobile_signing);
         assert!(!scope.recovery_kit_on_connect);

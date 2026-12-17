@@ -631,10 +631,6 @@ impl DefineSpend {
                     .expect("validated recovery address"),
             )
         });
-        let fresh_receive = crate::feature_flags::quantum_hardening_enabled()
-            && self.wallet.supports_inheritance()
-            && self.recipients.is_empty()
-            && recovery.is_none();
         Task::perform(
             async move {
                 let prepare = async {
@@ -645,13 +641,14 @@ impl DefineSpend {
                             .map(|psbt| (psbt, vec![]))
                             .map_err(Error::from)
                     } else {
-                        let destination = if fresh_receive {
-                            Some(daemon.get_new_address().await?.address.into_unchecked())
-                        } else {
-                            None
-                        };
+                        // Pass `None` so `coincubed` peeks an unexposed fresh
+                        // address (`next_change_addr`) and commits its index
+                        // only after the spend build succeeds. Calling
+                        // `get_new_address` upfront would burn receive indices
+                        // on failed prepares, discarded reviews, or
+                        // "Add these coins too" rebuilds.
                         daemon
-                            .create_spend_tx(&inputs, &outputs, feerate_vb, destination)
+                            .create_spend_tx(&inputs, &outputs, feerate_vb, None)
                             .await
                             .map_err(Error::from)
                             .and_then(|result| match result {
@@ -4755,18 +4752,21 @@ mod tests {
         let (mut review, _, _) = residual_review(true);
         let cache = Cache::default();
         let menu = Menu::Vault(crate::app::menu::VaultSubMenu::Send);
+        // Use a viewport tall enough that the bottom Save button is inside
+        // the scrollable clip region for both blocked and confirmed clicks.
+        let viewport = (1440, 2400);
         let draw = |review: &SaveSpend| {
             capture::inspect(
                 "residual-review",
                 review.view(&menu, &cache),
-                (1440, 1200),
+                viewport,
                 "dark",
                 coincube_ui::theme::Theme::dark(),
             )
         };
         let blocked = draw(&review);
         assert!(blocked.contains("Confirm the warning above to save."));
-        let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, (1440, 1200));
+        let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, viewport);
         assert!(!messages
             .iter()
             .any(|m| matches!(m, view::Message::Spend(view::SpendTxMessage::Save))));
@@ -4774,7 +4774,7 @@ mod tests {
             view::SpendTxMessage::ConfirmResidualExposed(true),
         )));
         assert!(!draw(&review).contains("Confirm the warning above to save."));
-        let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, (1440, 1200));
+        let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, viewport);
         assert!(messages
             .iter()
             .any(|m| matches!(m, view::Message::Spend(view::SpendTxMessage::Save))));
@@ -4783,26 +4783,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quantum_readiness_sweep_prepares_to_fresh_receive_address() {
+    async fn quantum_readiness_sweep_prepares_self_send_without_burning_receive_index() {
         use iced::futures::StreamExt;
         use serde_json::json;
         let _on = crate::feature_flags::test_override::quantum_hardening(true);
         let wallet = wallet();
         let coins = vec![coin(1, 50_000, Some(90)), coin(2, 20_000, Some(90))];
-        let address = wallet
+        let change_addr = wallet
             .main_descriptor
-            .receive_descriptor()
-            .derive(42)
+            .change_descriptor()
+            .derive(1)
             .unwrap()
             .address(Network::Bitcoin)
             .unwrap();
         let mut prepared = prepared_outputs(&[49_000]);
-        prepared.unsigned_tx.output[0].script_pubkey = address.script_pubkey();
-        let client = crate::utils::mock::Daemon::new(vec![
-            (Some(json!({"method": "getnewaddress", "params": null})), Ok(json!({"address": address, "derivation_index": 42}))),
-            (Some(json!({"method": "createspend", "params": [{}, [coins[0].outpoint], 1, address]})),
-             Ok(json!({"psbt": prepared.to_string(), "warnings": []}))),
-        ]).run();
+        prepared.unsigned_tx.output[0].script_pubkey = change_addr.script_pubkey();
+        // `createspend` receives `None` for change_address (omitted in RPC params
+        // when None, serialized as `[outputs, outpoints, feerate]`) and NEVER
+        // calls `getnewaddress` before the spend succeeds.
+        let client = crate::utils::mock::Daemon::new(vec![(
+            Some(json!({"method": "createspend", "params": [{}, [coins[0].outpoint], 1]})),
+            Ok(json!({"psbt": prepared.to_string(), "warnings": []})),
+        )])
+        .run();
         let daemon = Arc::new(crate::daemon::client::Coincubed::new(client));
         let mut state = DefineSpend::new(
             Network::Bitcoin,
@@ -4832,7 +4835,7 @@ mod tests {
         let (psbt, _) = result.unwrap();
         assert_eq!(
             psbt.unsigned_tx.output[0].script_pubkey,
-            address.script_pubkey()
+            change_addr.script_pubkey()
         );
     }
 
