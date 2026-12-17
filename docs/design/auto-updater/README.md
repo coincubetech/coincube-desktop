@@ -125,7 +125,7 @@ first state id with what the mock renders.
 | --- | --- | --- | --- | --- | --- | --- |
 | `idle` | Up to date | — | — | COINCUBE is up to date. Checked today at 09:41. | Check for updates | `manual`: the status line shows a spinner and the button reads “Checking…”. |
 | `manual` | Checking, by hand | — | — | Checking for updates… | Checking… (disabled) | `available` when a newer signed release is found (the chip appears, polite “Update available”); `idle` when there is none; `offline` when the server can’t be reached within 20 seconds. |
-| `background` | Checking, automatically | — | — | Checking for updates… | Checking… (disabled) | `available` when a release is found (the chip appears, its panel stays closed); otherwise `idle` with nothing shown, including when the check fails. |
+| `background` | Checking, automatically | — | — | Checking for updates… | Checking… (disabled) | `available` when a release is found (the chip appears, its panel stays closed); `idle` (or `updated` if started from `updated`) when there is none; on failure, returns quietly to the prior status (`idle`, `offline`, or `updated`). |
 | `autooff` | Automatic checks off | — | — | Automatic checks are off. Last checked 2 December 2026. | Check for updates | `manual`: one check on request. With nothing newer it returns to `autooff`. |
 | `available.shown` | Update available | Update available | COINCUBE 1.1.0 is available | COINCUBE 1.1.0 is available. You have 1.0.0. | Download update | `downloading`: the download starts in the background. “Not now” gives `available.dismissed`. |
 | `available.dismissed` | Update available | — | — | COINCUBE 1.1.0 is available. You have 1.0.0. | Download update | `downloading`: the chip comes back with progress. Left alone, the chip returns on the next launch, after 24 hours, or when the daily check finds a newer version. |
@@ -586,8 +586,9 @@ Restart is refused while any of these is running:
 - A manual check shows its progress and result in About, where the button was
   pressed. It gives up after 20 seconds and shows `offline` with "Try again".
 - A background check draws nothing while it runs. If it finds a release, the
-  chip appears with its panel closed. If it fails, nothing is shown; only the
-  last-check date in About tells.
+  chip appears with its panel closed. If it fails, nothing is shown: an
+  existing `offline` or `updated` status (and any visible Updated toast) stays
+  in place, and from `idle` only the last-check date in About tells.
 - With automatic checks off, COINCUBE never contacts the update server on its
   own. Manual checks still work.
 - A check never downloads anything.

@@ -271,6 +271,62 @@ check('failed background check is silent: no chip, no offline state, only the st
   same(ui.state, 'idle', 'state'); same(d(ui).chip, null, 'chip'); same(ui.announce.text, 'Showing state: Up to date', 'no new announcement');
   assert.ok(d(ui).status.includes(fixtures.clock.checkedBefore), 'stale date shown');
 });
+check('failed background check from offline or updated preserves that status and the Updated toast', () => {
+  const off = at('offline');
+  const offN = off.announce.n;
+  go(off, 'backgroundCheck');
+  same(off.state, 'background', 'offline starts background check'); same(d(off).chip, null, 'no chip');
+  go(off, 'advance');
+  same(off.state, 'offline', 'failed background check keeps offline state');
+  same(d(off).status, `Couldn’t reach the update server. Last checked ${fixtures.clock.checkedBefore}.`, 'offline status preserved');
+  same(d(off).primary.label, 'Try again', 'Try again preserved');
+  same(d(off).chip, null, 'no chip'); same(off.announce.n, offN, 'silent');
+  env(off, 'network', 'online'); env(off, 'release', 'none');
+  go(off, 'backgroundCheck'); go(off, 'advance');
+  same(off.state, 'idle', 'successful background check clears offline to idle');
+  same(d(off).status, `COINCUBE is up to date. Checked ${fixtures.clock.checkedNow}.`, 'fresh check time');
+  const offAuto = at('offline');
+  go(offAuto, 'backgroundCheck'); go(offAuto, 'toggleAuto', { on: false });
+  same(offAuto.state, 'offline', 'turning auto off during background check restores offline'); same(offAuto.auto, false, 'auto off');
+
+  const upd = at('updated', { network: 'offline' });
+  const updN = upd.announce.n;
+  go(upd, 'backgroundCheck');
+  same(upd.state, 'background', 'updated starts background check');
+  same(d(upd).toast, true, 'background check does not clear the Updated toast');
+  go(upd, 'advance');
+  same(upd.state, 'updated', 'failed background check keeps updated state');
+  same(d(upd).status, `Updated to ${NEW} ${fixtures.clock.updatedAt}. COINCUBE is up to date.`, 'Updated status preserved');
+  same(d(upd).toast, true, 'Updated toast preserved after failed background check');
+  same(d(upd).chip, null, 'no chip'); same(upd.announce.n, updN, 'silent');
+
+  const updQuiet = at('updated', { network: 'offline' });
+  go(updQuiet, 'dismissToast');
+  go(updQuiet, 'backgroundCheck'); go(updQuiet, 'advance');
+  same(updQuiet.state, 'updated', 'failed background check keeps updated state when toast already hidden');
+  same(d(updQuiet).toast, false, 'dismissed toast stays hidden');
+
+  const updNone = at('updated', { network: 'online', release: 'none' });
+  go(updNone, 'backgroundCheck'); go(updNone, 'advance');
+  same(updNone.state, 'updated', 'online background check with nothing newer keeps updated state');
+  same(d(updNone).status, `Updated to ${NEW} ${fixtures.clock.updatedAt}. COINCUBE is up to date.`, 'Updated status kept');
+  same(d(updNone).toast, true, 'toast kept until dismissed or expired');
+
+  const updLater = at('updated', { network: 'online', release: 'later' });
+  go(updLater, 'backgroundCheck'); go(updLater, 'advance');
+  same(updLater.state, 'available', 'background check from updated surfaces a newer release');
+  same(d(updLater).toast, false, 'Updated toast cleared when newer release is offered');
+  same(d(updLater).panelTitle, `COINCUBE ${fixtures.app.later.version} is available`, 'panel title names newer release');
+  assert.ok(!M.html.launcher(updLater).includes('data-pop=') && !M.html.cube(updLater).includes('data-pop='), 'panel stays closed');
+
+  const updAuto = at('updated');
+  go(updAuto, 'backgroundCheck'); go(updAuto, 'toggleAuto', { on: false });
+  same(updAuto.state, 'updated', 'turning auto off during background check restores updated'); same(d(updAuto).toast, true, 'toast preserved');
+
+  const updQuit = at('updated');
+  go(updQuit, 'backgroundCheck'); go(updQuit, 'relaunch');
+  same(updQuit.state, 'idle', 'relaunch during background check from updated returns to idle'); same(d(updQuit).toast, false, 'toast cleared on relaunch');
+});
 check('automatic checks off: no background check runs; manual check still works; toggle returns to idle', () => {
   const ui = at('idle');
   go(ui, 'toggleAuto', { on: false });
@@ -369,6 +425,19 @@ check('download runs in the background with progress on the chip and in About', 
   assert.ok(/role="progressbar"[^>]*aria-valuenow="42"/.test(M.html.launcher(ui)), 'panel progress bar');
   assert.ok(/role="progressbar"[^>]*aria-valuenow="42"/.test(M.html.about(ui)), 'About progress bar');
   same(v.version, CUR, 'installed version unchanged');
+});
+check('downloading chip accessible name omits percentages; progress bars carry aria-valuenow', () => {
+  ['desktop', 'narrow'].forEach(win => {
+    const ui = at('downloading', { win });
+    same(d(ui).chip.name, `Downloading COINCUBE ${NEW}`, `${win} chip accessible name`);
+    [M.html.launcher(ui), M.html.cube(ui)].forEach((board, idx) => {
+      const chip = chipIn(board);
+      const label = /aria-label="([^"]+)"/.exec(chip);
+      assert.ok(label, `${win} board ${idx} chip aria-label`);
+      same(label[1], `Downloading COINCUBE ${NEW}`, `${win} board ${idx} aria-label`);
+      assert.ok(!/%|percent/i.test(label[1]) && !label[1].includes(String(fixtures.download.percent)), `${win} board ${idx} aria-label must not announce percentages`);
+    });
+  });
 });
 check('Cancel download: one click, no confirmation, partial file deleted, back to available', () => {
   const ui = at('downloading');
