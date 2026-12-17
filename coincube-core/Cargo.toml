@@ -42,6 +42,31 @@ blake2 = "0.10"
 
 [dev-dependencies]
 serde_json = "1.0"
+# CDSK-78 opt-in KAT/benchmark targets only (HMAC-SHA-512 for SLH-DSA PRF_msg
+# and PSK confirmations). Already in the graph through `hkdf`; dev-only, so it
+# adds nothing to the library or the Mobile FFI build.
+hmac = "0.12"
+
+[features]
+# CDSK-78: opt-in post-quantum envelope v2 known-answer vectors and benchmark
+# harness. Gates test/example targets only; enables no library code and no
+# dependency. Never enable it in a production or FFI build.
+pq-kat = []
+
+[[test]]
+name = "pq_kat"
+path = "tests/pq_kat.rs"
+required-features = ["pq-kat"]
+
+[[example]]
+name = "pq_kat_gen"
+path = "examples/pq_kat_gen.rs"
+required-features = ["pq-kat"]
+
+[[example]]
+name = "pq_bench"
+path = "examples/pq_bench.rs"
+required-features = ["pq-kat"]
 
 [lints.clippy]
 uninlined_format_args = "allow"
