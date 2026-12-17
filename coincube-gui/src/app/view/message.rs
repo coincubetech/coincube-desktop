@@ -1208,6 +1208,19 @@ pub enum RecoveryKitMessage {
     /// handler can tell whether the password kit was already torn down before
     /// the failure and drop the now-stale local fingerprint slot accordingly.
     RemoveResult(Result<(), RemoveFailure>),
+    /// "Save to Connect…" on the Recovery Kit row (CDSK-13). Re-reads the
+    /// account's Cubes and re-checks the plan's Connect kit slot before the
+    /// wizard opens in the given mode.
+    StartConnectCopy(RecoveryKitMode),
+    /// Async result of `list_cubes()`, reduced to what the Connect kit slot
+    /// check reads. The generation drops answers a newer load replaced.
+    ConnectCubesLoaded(
+        Result<Vec<crate::app::state::settings::recovery_kit::ConnectCubeKit>, String>,
+        u64,
+    ),
+    /// Connect refused the upload with 403 `RECOVERY_KIT_LIMIT_REACHED`: no
+    /// Connect kit slot is free on this network for the plan.
+    UploadLimitReached,
 }
 
 /// Failure payload from the removal flow ([`remove_backups`]). The password
@@ -1356,6 +1369,13 @@ impl std::fmt::Debug for RecoveryKitMessage {
             Self::Remove => write!(f, "Remove"),
             Self::ConfirmRemove => write!(f, "ConfirmRemove"),
             Self::RemoveResult(r) => f.debug_tuple("RemoveResult").field(r).finish(),
+            Self::StartConnectCopy(m) => f.debug_tuple("StartConnectCopy").field(m).finish(),
+            Self::ConnectCubesLoaded(r, generation) => f
+                .debug_tuple("ConnectCubesLoaded")
+                .field(r)
+                .field(generation)
+                .finish(),
+            Self::UploadLimitReached => write!(f, "UploadLimitReached"),
         }
     }
 }

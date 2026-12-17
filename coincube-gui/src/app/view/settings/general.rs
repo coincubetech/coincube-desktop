@@ -6,7 +6,7 @@ use iced::{Alignment, Length};
 
 use coincube_ui::component::cube_mark::{self, CubeMarkStyle};
 use coincube_ui::component::design::{
-    segment, segmented, select, setting_row, toggle, SegmentSize, Tone,
+    segment, segmented, select, setting_row, toggle, ActionButton, ActionKind, SegmentSize, Tone,
 };
 use coincube_ui::component::text::*;
 use coincube_ui::theme;
@@ -23,11 +23,14 @@ use crate::app::settings::{
 };
 use crate::app::state::settings::general::SettingsSection;
 use crate::app::state::settings::recovery_alerts::RecoveryAlerts;
-use crate::app::state::settings::recovery_kit::RecoveryKit;
+use crate::app::state::settings::recovery_kit::{
+    connect_refusal_line, ConnectCopyControl, RecoveryKit,
+};
 use crate::app::view::dashboard;
 use crate::app::view::message::*;
 use crate::app::view::settings::page;
 use crate::app::view::shared::kit_badge as kit_badge_view;
+use crate::chain::ChainId;
 use crate::services::coincube::{RecoveryKitStatus, VaultMemberRole};
 use crate::services::fiat::{Currency, ALL_PRICE_SOURCES};
 use crate::services::inheritance::EscrowTier;
@@ -590,6 +593,7 @@ fn recovery_overview<'a>(
 
 pub const KIT_PRIMARY_ID: &str = "tenshu.settings.backup.kit";
 pub const KIT_REMOVE_ID: &str = "tenshu.settings.backup.kit-remove";
+pub const KIT_CONNECT_ID: &str = "tenshu.settings.backup.kit-connect";
 pub const RECOVERY_TOOLS_ID: &str = "tenshu.settings.backup.recovery-tools";
 pub const ALERTS_MANAGE_ID: &str = "tenshu.settings.backup.alerts";
 
@@ -621,7 +625,7 @@ pub(crate) fn device_kit_record(cache: &cache::Cache) -> DeviceKitRecord<'_> {
 /// The Recovery Kit row (`#recovery-kit`): the badge and its (i) beside the
 /// label, one line under it, what protects the kit below, and the action for
 /// its state. Also returns whether that action is drawn as the accent button.
-fn recovery_kit_row<'a>(
+pub(crate) fn recovery_kit_row<'a>(
     cache: &'a cache::Cache,
     rk: &'a RecoveryKit,
 ) -> (Element<'a, Message>, bool) {
@@ -680,8 +684,29 @@ fn recovery_kit_row<'a>(
         drift,
         cache.has_imported_bitcoin && live.is_none(),
         kit_badge(facts),
+        rk.connect_copy_control(&crate::app::settings::network_to_api_string(cache.chain())),
+        cache.chain(),
         row,
     )
+}
+
+/// The Connect copy's refused line (`.st.refusal`): the Off glyph and muted
+/// text that wraps inside the label column, the glyph on its first line.
+fn refusal_line<'a>(line: String) -> Element<'a, Message> {
+    let (_, tone) = page::status_glyph(page::Status::Off);
+    let style = move |t: &theme::Theme| theme::design::text::tone(t, tone);
+    Row::new()
+        .spacing(6)
+        .align_y(Alignment::Start)
+        .push(coincube_ui::icon::dash_circle_icon().size(16).style(style))
+        .push(
+            iced::widget::text(line)
+                .size(13)
+                .font(coincube_ui::font::MEDIUM)
+                .width(Length::Fill)
+                .style(style),
+        )
+        .into()
 }
 
 /// The badge facts for Settings › Cube › Backup & protection.
@@ -1560,6 +1585,8 @@ fn recovery_kit_card<'a>(
     drift: DescriptorDrift,
     imported_state_unknown: bool,
     badge: KitBadge,
+    connect: ConnectCopyControl,
+    chain: ChainId,
     mut row: page::PageRow<'a, Message>,
 ) -> (Element<'a, Message>, bool) {
     // One source of truth for what's backed up, by which method (master
@@ -1598,6 +1625,12 @@ fn recovery_kit_card<'a>(
         );
     }
 
+    // Refused: one muted Off line in the label column, in place of the
+    // Connect copy button.
+    if let ConnectCopyControl::Refused { limit } = connect {
+        row = row.line(refusal_line(connect_refusal_line(limit, chain)));
+    }
+
     let mut accent = false;
     if status.is_none() || stale {
         row = row.control(page::button(
@@ -1625,6 +1658,33 @@ fn recovery_kit_card<'a>(
                 page::button(KIT_PRIMARY_ID, localized_copy(label), press)
             }
         });
+        // The Connect copy sits after the kit file action and before
+        // Remove…. It is never the accent button.
+        match connect {
+            ConnectCopyControl::Offer => {
+                let press = (!imported_state_unknown && !loading).then_some(
+                    SettingsMessage::RecoveryKit(RecoveryKitMessage::StartConnectCopy(mode)).into(),
+                );
+                row = row.control(page::button(
+                    KIT_CONNECT_ID,
+                    CopyText::KitConnectCopyAction.get(),
+                    press,
+                ));
+            }
+            ConnectCopyControl::Checking => {
+                row = row.control(
+                    ActionButton::new(
+                        KIT_CONNECT_ID,
+                        CopyText::KitConnectChecking.get(),
+                        ActionKind::Secondary,
+                        Message::FocusAction,
+                    )
+                    .compact()
+                    .icon(coincube_ui::icon::dot_icon()),
+                );
+            }
+            ConnectCopyControl::Hidden | ConnectCopyControl::Refused { .. } => {}
+        }
     }
     if has_kit && !stale && !loading {
         row = row.control(page::button(
@@ -4140,6 +4200,8 @@ mod tests {
                     case.drift,
                     case.imported_unknown,
                     badge,
+                    ConnectCopyControl::Hidden,
+                    ChainId::Bitcoin,
                     kit_row_head(&facts),
                 );
                 let inspection = capture::inspect(case.name, card, (1024, 768), appearance, theme);
@@ -4634,6 +4696,8 @@ mod tests {
                         drift,
                         false,
                         kit_badge(facts),
+                        ConnectCopyControl::Hidden,
+                        ChainId::Bitcoin,
                         kit_row_head(&facts),
                     )
                     .0,

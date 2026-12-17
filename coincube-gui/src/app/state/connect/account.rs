@@ -2068,6 +2068,22 @@ impl ConnectAccountPanel {
             .unwrap_or(false)
     }
 
+    /// The plan's Connect kit limit per network for a new kit (CDSK-13),
+    /// `None` until the plan loads. A lapsed plan counts as Free (0). A paid
+    /// tier whose entitlements omit the limit reads its published one (Pro
+    /// 3, Estate 10), as Billing does. Connect still decides each upload.
+    pub fn connect_kit_limit(&self) -> Option<u32> {
+        let plan = self.plan.as_ref()?;
+        if matches!(self.plan_lifecycle(), PlanLifecycle::Expired) {
+            return Some(0);
+        }
+        Some(match (plan.entitlements.recovery_kit_limit, plan.tier()) {
+            (0, PlanTier::Pro) => 3,
+            (0, PlanTier::Estate) => 10,
+            (limit, _) => limit,
+        })
+    }
+
     /// True when the account carries the Estate-only `inheritanceEscrow`
     /// entitlement — the server-blind ECIES recovery kit sealed to keyholders.
     /// Gates the "What keyholders can recover" tier selector on the Recovery
@@ -19153,6 +19169,63 @@ mod logout_revocation_tests {
         assert!(
             !matches!(panel.step, ConnectFlowStep::DuressRecovery { .. }),
             "enter_recovery_for_active_duress must NEVER enter DuressRecovery during Decoy Session"
+        );
+    }
+}
+
+#[cfg(test)]
+mod connect_kit_limit_tests {
+    use super::*;
+    use crate::services::coincube::PlanEntitlements;
+
+    fn panel(tier: PlanTier, status: PlanStatus, recovery_kit_limit: u32) -> ConnectAccountPanel {
+        let mut panel = ConnectAccountPanel::new();
+        panel.plan = Some(ConnectPlan {
+            plan: tier,
+            status,
+            renewal_at: None,
+            entitlements: PlanEntitlements {
+                recovery_kit_limit,
+                ..PlanEntitlements::default()
+            },
+            billing_cycle: None,
+            plan_provenance: None,
+            pending_plan: None,
+            pending_plan_at: None,
+            pending_billing_cycle: None,
+            payment_method: None,
+            auto_renew: None,
+            next_charge_at: None,
+            next_charge_amount: None,
+            grace_ends_at: None,
+        });
+        panel
+    }
+
+    #[test]
+    fn connect_kit_limit_reads_the_plan_and_counts_lapsed_as_free() {
+        assert_eq!(ConnectAccountPanel::new().connect_kit_limit(), None);
+        assert_eq!(
+            panel(PlanTier::Free, PlanStatus::Active, 0).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, 3).connect_kit_limit(),
+            Some(3)
+        );
+        assert_eq!(
+            panel(PlanTier::Estate, PlanStatus::Active, 10).connect_kit_limit(),
+            Some(10)
+        );
+        // Entitlements that omit the limit read the tier's published one.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, 0).connect_kit_limit(),
+            Some(3)
+        );
+        // Past due with no grace: the plan lapsed, so new kits get Free's 0.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::PastDue, 3).connect_kit_limit(),
+            Some(0)
         );
     }
 }
