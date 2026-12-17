@@ -109,13 +109,16 @@ impl SparkBackend {
             .await
     }
 
-    pub async fn send_matched_bolt11(
+    pub async fn send_matched_invoice(
         &self,
         handle: String,
         key: Option<String>,
         invoice: String,
+        native_spark_asset: Option<coincube_spark_protocol::WalletAsset>,
     ) -> Result<SendPaymentOk, SparkClientError> {
-        self.client.send_matched_bolt11(handle, key, invoice).await
+        self.client
+            .send_matched_invoice(handle, key, invoice, native_spark_asset)
+            .await
     }
 
     /// Classify a destination and list the cross-chain routes reaching it.

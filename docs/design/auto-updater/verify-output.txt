@@ -1,0 +1,131 @@
+Desktop auto-updater design: spec and mock verification (CDSK-70)
+
+Spec and mock declare the same states
+  ok    README lists the 16 state ids the mock declares, in the same order
+  ok    every declared state has a view in the mock, and no view is undeclared
+  ok    README state matrix has one row per fixture (23 with variants)
+  ok    the states the issue names all map to declared ids
+
+Spec copy, primary action and result match what the mock renders
+  ok    idle: chip, panel title, status line, primary action, result
+  ok    manual: chip, panel title, status line, primary action, result
+  ok    background: chip, panel title, status line, primary action, result
+  ok    autooff: chip, panel title, status line, primary action, result
+  ok    available.shown: chip, panel title, status line, primary action, result
+  ok    available.dismissed: chip, panel title, status line, primary action, result
+  ok    downloading: chip, panel title, status line, primary action, result
+  ok    verifying: chip, panel title, status line, primary action, result
+  ok    ready: chip, panel title, status line, primary action, result
+  ok    restarting: chip, panel title, status line, primary action, result
+  ok    blocked.psbt: chip, panel title, status line, primary action, result
+  ok    blocked.send: chip, panel title, status line, primary action, result
+  ok    blocked.kit: chip, panel title, status line, primary action, result
+  ok    updated: chip, panel title, status line, primary action, result
+  ok    offline: chip, panel title, status line, primary action, result
+  ok    paused: chip, panel title, status line, primary action, result
+  ok    verifyfail.signature: chip, panel title, status line, primary action, result
+  ok    verifyfail.checksum: chip, panel title, status line, primary action, result
+  ok    readonly.mac-dmg: chip, panel title, status line, primary action, result
+  ok    readonly.mac-perm: chip, panel title, status line, primary action, result
+  ok    readonly.linux-nix: chip, panel title, status line, primary action, result
+  ok    readonly.linux-pkg: chip, panel title, status line, primary action, result
+  ok    rolledback: chip, panel title, status line, primary action, result
+  ok    every line of body copy quoted in the spec is on the boards
+
+Mock surfaces
+  ok    mock.html is self-contained (no http or https reference anywhere)
+  ok    page has the state selector, both chrome boards and the About board
+  ok    selector (rail and narrow-page select) offers every fixture state
+  ok    one chrome slot: the chip sits left of the fixed controls in the Launcher and in a Cube
+  ok    chrome shows nothing when up to date, checking, offline or dismissed
+  ok    chip labels and tones match the design
+  ok    About: Software update and the automatic-check toggle sit above Build provenance, keeping Download Stats
+  ok    About: Component versions toggles and shows lockstep daemon, Spark bridge and coincube-mcp numbers after update
+  ok    narrow window: chip keeps icon, tooltip and accessible name, drops its words, keeps the progress line
+
+Checks: manual and silent background
+  ok    manual check that finds a release: Checking… in About only, then the chip appears
+  ok    manual check with nothing newer returns to up to date with a fresh time
+  ok    manual check offline: result stays in About with Try again; no chip; last-check date unchanged
+  ok    background check is silent while running and opens no panel when it finds a release
+  ok    failed background check is silent: no chip, no offline state, only the stale date
+  ok    failed background check from offline or updated preserves that status and the Updated toast
+  ok    automatic checks off: no background check runs; manual check still works; toggle returns to idle
+
+Update available and remind later
+  ok    available: highlights, release notes link, Download update and Not now
+  ok    Not now hides the chip in both contexts; About keeps the update, its dot and Download
+  ok    the chip returns on the next launch; downloading from About also brings it back
+  ok    24 hours after Not now the chip returns by itself in both contexts, with the panel closed
+  ok    daily check after Not now: the same release leaves the chip hidden; a newer release brings it back
+  ok    the newer release installs like any other, and is not offered again afterwards
+  ok    no daily check starts while an update is downloading, staged or installing, or with automatic checks off
+
+Download, cancel and offline retry
+  ok    download runs in the background with progress on the chip and in About
+  ok    downloading chip accessible name omits percentages; progress bars carry aria-valuenow
+  ok    Cancel download: one click, no confirmation, partial file deleted, back to available
+  ok    connection drops mid-download: paused in warn tone, file kept, resumes by itself or on request
+  ok    quitting during a download discards it; the next launch starts from available
+
+Verifying, staging and Restart to update
+  ok    download → verifying (no actions) → staged; nothing is installed yet
+  ok    quitting does not install a staged update; Later only closes the panel
+  ok    only Restart to update installs: restart → restarting → updated, toast once
+  ok    Updated toast hides after 10 seconds (Next event) or on close while keeping the Updated status
+  ok    Windows: the installer permission prompt is announced before and during restart, and nowhere on macOS
+  ok    install that does not complete: old version kept, Try again returns to ready
+
+Restart refusal during signing, send/broadcast and Recovery Kit changes
+  ok    PSBT signing: Restart to update is disabled, not hidden; pressing it is refused; it comes back without restarting
+  ok    Send / broadcast: Restart to update is disabled, not hidden; pressing it is refused; it comes back without restarting
+  ok    Recovery Kit change: Restart to update is disabled, not hidden; pressing it is refused; it comes back without restarting
+  ok    state is checked again at action time: an operation that starts as Restart is pressed still blocks it
+  ok    Try again after a failed install is held by the same guard
+  ok    verification finishing during a sensitive operation holds restart and does not announce ready
+
+Verification failure: no bypass
+  ok    signature failure: file deleted, assertive warning, no retry and no way to install
+  ok    checksum failure: one Download again, and a second failure removes it
+  ok    Try again after a failed install: a staged file that fails its signature check is deleted, and Restart to update is never reached
+  ok    Restart to update: a staged file that fails its signature check at the click is deleted and nothing installs
+  ok    Try again after a failed install: a staged file that fails its checksum check is deleted, and Restart to update is never reached
+  ok    Restart to update: a staged file that fails its checksum check at the click is deleted and nothing installs
+  ok    after a staged file is rejected: checksum allows one new download, signature none; only a download that passes is staged
+  ok    a retry that verifies is staged like any other download
+  ok    cancelling or quitting during Download again restores the retry budget for a later fresh download; resuming a paused retry keeps it used
+
+Verification failure: recovery through a fresh manifest only
+  ok    signature failure: the promised daily check runs, and a fresh manifest offers the release again with nothing on disk
+  ok    checksum failure with the retry used: the promised daily check runs, and a fresh manifest offers the release again with nothing on disk
+  ok    after a fresh manifest, only a new download that passes verification is staged
+  ok    a fresh check that cannot reach the server leaves the warning; a manifest with no release clears it
+  ok    the check after quitting and reopening recovers the same way
+  ok    on a read-only install the fresh check leads to guidance, not a download
+  ok    checksum failure while Download again is offered: backgroundCheck is refused until no retry is left
+  ok    automatic checks off: no promise of a daily check; Check for updates fetches the fresh manifest instead
+
+Read-only and package-managed installs: guidance instead of a download
+  ok    macOS: run from disk image: found before any download; panel explains; no Download action
+  ok    macOS: run from disk image: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
+  ok    macOS: /Applications not writable: found before any download; panel explains; no Download action
+  ok    macOS: /Applications not writable: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
+  ok    Linux: Nix: found before any download; panel explains; no Download action
+  ok    Linux: Nix: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
+  ok    Linux: package manager: found before any download; panel explains; no Download action
+  ok    Linux: package manager: after Not now, 24 hours and a daily check of the same release keep the chip hidden; a newer release brings it back
+  ok    package commands: no variant names a command or offers Copy; the guidance is to use the package manager
+  ok    Windows never shows the read-only state: it updates through its installer
+
+Page wiring, driven through stand-in DOM objects (no browser)
+  ok    page opens on the fixture named in the URL and paints the selector, three boards, notes and copy table
+  ok    clicks, the selector, the toggle and Esc reach the model and repaint
+  ok    simulation strip: Next event plays the 24-hour reminder, Background check a newer release, and Verification a failed re-check
+  ok    Checking fixture stays selected without auto-advancing; Check for updates uses a timer that select or Next event cancels
+  ok    page live region announces waiting status when verification finishes during an operation, and Next event hides the Updated toast
+
+Spec sections
+  ok    README records placement, platform guidance, proposals and open questions
+  ok    signature scheme is not hardcoded to Ed25519 outside Open questions
+
+All 102 checks passed.

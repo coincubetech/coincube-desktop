@@ -12,7 +12,6 @@ use coincube_ui::{
     theme,
     widget::*,
 };
-use iced::Length;
 
 pub struct ClaimOverview {
     /// The source Cube's name.
@@ -42,7 +41,7 @@ impl Step for ClaimOverview {
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
-        view::layout(
+        view::layout_with_actions(
             progress,
             "Bitcoin Blake2b copy",
             Column::new()
@@ -69,14 +68,16 @@ impl Step for ClaimOverview {
                         "You only need the copy to spend your Bitcoin Blake2b coins, or to split coins from the Bitcoin Blake2b side. Splitting from Bitcoin needs no copy.",
                     ))
                     .style(theme::text::secondary),
-                )
-                .push(
-                    button::primary(None, localized_copy("Create copy"))
-                        .on_press(Message::Next)
-                        .width(Length::Fixed(260.0)),
                 ),
             true,
             Some(Message::Previous),
+            {
+                let label = localized_copy("Create copy");
+                button::primary(None, label)
+                    .on_press(Message::Next)
+                    .width(view::footer_button_width(label))
+                    .into()
+            },
         )
     }
 }

@@ -16,17 +16,17 @@
  *
  * Build and run against a release dylib:
  *
- *   cargo build -p coincube-keychain-ffi --release
+ *   cargo build --manifest-path coincube-keychain-ffi/Cargo.toml --release
  *   clang -O1 -Icoincube-keychain-ffi/include \
  *       coincube-keychain-ffi/contrib/abi_smoke.c \
- *       -Ltarget/release -lcoincube_keychain_ffi -o /tmp/abi_smoke
- *   DYLD_LIBRARY_PATH=target/release /tmp/abi_smoke     # macOS
+ *       -Lcoincube-keychain-ffi/target/release -lcoincube_keychain_ffi -o /tmp/abi_smoke
+ *   DYLD_LIBRARY_PATH=coincube-keychain-ffi/target/release /tmp/abi_smoke     # macOS
  *
  * Or against the staticlib, which is the shape iOS links:
  *
  *   clang -O1 -Icoincube-keychain-ffi/include \
  *       coincube-keychain-ffi/contrib/abi_smoke.c \
- *       target/release/libcoincube_keychain_ffi.a \
+ *       coincube-keychain-ffi/target/release/libcoincube_keychain_ffi.a \
  *       -framework Security -framework CoreFoundation -o /tmp/abi_smoke_static
  *
  * Exits 0 and prints OK on success; prints FAIL and exits 1 otherwise.
