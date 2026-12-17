@@ -166,12 +166,16 @@ fn compile_time_api_key() -> Option<&'static str> {
     }
 }
 
-/// Reads the first key file that exists beside the running executable.
+/// Reads the first non-empty key file among `candidates`.
+fn read_first_api_key_file(candidates: &[PathBuf]) -> Option<String> {
+    candidates.iter().find_map(|path| read_api_key_file(path))
+}
+
+/// Reads the first non-empty key file that exists beside the running executable
+/// (or in `Contents/Resources` for a macOS bundle).
 fn api_key_from_file() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    api_key_file_candidates(&exe)
-        .iter()
-        .find_map(|path| read_api_key_file(path))
+    read_first_api_key_file(&api_key_file_candidates(&exe))
 }
 
 fn read_api_key_file(path: &Path) -> Option<String> {
@@ -219,10 +223,12 @@ fn read_api_key_file(path: &Path) -> Option<String> {
         }
     };
     // A byte-order mark (Windows editors add one) is not whitespace to trim().
-    Some(match content.strip_prefix('\u{feff}') {
-        Some(rest) => rest.to_string(),
-        None => content,
-    })
+    let trimmed = content.strip_prefix('\u{feff}').unwrap_or(&content).trim();
+    if trimmed.is_empty() {
+        tracing::warn!("ignoring {}: file is empty", path.display());
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Gathers the three inputs of [`resolve_api_key`] from this process.
@@ -390,10 +396,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join(API_KEY_FILE_NAME);
         std::fs::write(&good, "file-key\n").unwrap();
-        assert_eq!(read_api_key_file(&good).as_deref(), Some("file-key\n"));
+        assert_eq!(read_api_key_file(&good).as_deref(), Some("file-key"));
 
         let missing = dir.path().join("absent");
         assert_eq!(read_api_key_file(&missing), None);
+
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(read_api_key_file(&empty), None);
+
+        let blank = dir.path().join("blank");
+        std::fs::write(&blank, "  \r\n\t").unwrap();
+        assert_eq!(read_api_key_file(&blank), None);
+
+        let bom_only = dir.path().join("bom-only");
+        std::fs::write(&bom_only, "\u{feff} \n").unwrap();
+        assert_eq!(read_api_key_file(&bom_only), None);
 
         let big = dir.path().join("big");
         std::fs::write(&big, "k".repeat(MAX_API_KEY_FILE_BYTES as usize + 1)).unwrap();
@@ -401,7 +419,7 @@ mod tests {
 
         let bom = dir.path().join("bom");
         std::fs::write(&bom, "\u{feff}file-key\r\n").unwrap();
-        assert_eq!(read_api_key_file(&bom).as_deref(), Some("file-key\r\n"));
+        assert_eq!(read_api_key_file(&bom).as_deref(), Some("file-key"));
 
         let binary = dir.path().join("binary");
         std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
@@ -409,5 +427,37 @@ mod tests {
 
         // A directory of that name is not a key file.
         assert_eq!(read_api_key_file(dir.path()), None);
+    }
+
+    #[test]
+    fn blank_first_key_file_falls_through_to_macos_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("COINCUBE.app").join("Contents");
+        let macos_dir = contents.join("MacOS");
+        let resources_dir = contents.join("Resources");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&resources_dir).unwrap();
+
+        let exe = macos_dir.join("Coincube");
+        let macos_key = macos_dir.join(API_KEY_FILE_NAME);
+        let resources_key = resources_dir.join(API_KEY_FILE_NAME);
+        std::fs::write(&resources_key, "resources-key\n").unwrap();
+
+        // Empty, whitespace-only, and BOM-only files beside the executable must
+        // not hide Contents/Resources/breez-api-key.
+        for blank in ["", "  \n\t", "\u{feff}\r\n"] {
+            std::fs::write(&macos_key, blank).unwrap();
+            assert_eq!(
+                read_first_api_key_file(&api_key_file_candidates(&exe)).as_deref(),
+                Some("resources-key")
+            );
+        }
+
+        // A non-empty file beside the executable still takes precedence.
+        std::fs::write(&macos_key, "macos-key\n").unwrap();
+        assert_eq!(
+            read_first_api_key_file(&api_key_file_candidates(&exe)).as_deref(),
+            Some("macos-key")
+        );
     }
 }
