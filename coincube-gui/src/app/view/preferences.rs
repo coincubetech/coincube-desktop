@@ -373,15 +373,24 @@ pub struct About<'a> {
     pub download_stats: DownloadStatsView<'a>,
 }
 
-/// The public download counts About › Download Stats draws.
+/// Installer downloads and registered accounts displayed in App Preferences › About.
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadStatsView<'a> {
     pub stats: Option<&'a DownloadStats>,
     pub today: Option<u32>,
     pub timeseries: Option<&'a [TimeseriesPoint]>,
+    pub registered_accounts: RegisteredAccountsView<'a>,
     pub period: StatsPeriod,
     pub loading: bool,
     pub error: Option<&'a str>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub enum RegisteredAccountsView<'a> {
+    Loading,
+    #[default]
+    Unavailable,
+    Loaded(&'a [TimeseriesPoint]),
 }
 
 impl Default for DownloadStatsView<'_> {
@@ -390,6 +399,7 @@ impl Default for DownloadStatsView<'_> {
             stats: None,
             today: None,
             timeseries: None,
+            registered_accounts: RegisteredAccountsView::default(),
             period: StatsPeriod::Year,
             loading: false,
             error: None,
@@ -1026,20 +1036,16 @@ fn about_rows<'a>(
     }
     rows.push(
         setting_row(
-            CopyText::DownloadStats.get(),
+            CopyText::DownloadAndAccountStats.get(),
             link_action(
                 "tenshu.preferences.open-download-stats",
-                CopyText::ViewDownloadStats.get(),
+                CopyText::ViewDownloadAndAccountStats.get(),
                 about
                     .can_open_download_stats
                     .then_some(Message::Action(Action::OpenDownloadStats)),
             ),
         )
-        .tag(CopyText::ThisDevice.get())
-        .trailing_tag()
-        .description(localized_copy(
-            "Public download counts for COINCUBE Desktop releases",
-        ))
+        .description(CopyText::DownloadAndAccountStatsDescription.get())
         .into(),
     );
     rows.push(
@@ -1083,7 +1089,7 @@ fn about_page<'a>(page: AboutPage, about: About<'a>) -> Element<'a, Message> {
     .on_press(Message::BackToAbout);
     let (title, body): (&'static str, Element<'a, Message>) = match page {
         AboutPage::Main | AboutPage::DownloadStats => (
-            CopyText::DownloadStats.get(),
+            CopyText::DownloadAndAccountStats.get(),
             download_stats_page(about.download_stats),
         ),
         AboutPage::Licenses => (localized_copy("Open-source licenses"), licences_page()),
@@ -1100,7 +1106,11 @@ fn about_page<'a>(page: AboutPage, about: About<'a>) -> Element<'a, Message> {
 }
 
 fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message> {
-    use crate::app::view::settings::install_stats::{chart_card, downloads_card};
+    use crate::app::view::settings::install_stats::{
+        downloads_card, format_count, timeseries_period_buttons, timeseries_plot,
+    };
+    use coincube_ui::component::card;
+
     let refresh = ActionButton::new(
         "tenshu.preferences.download-stats-refresh",
         localized_copy("Refresh"),
@@ -1108,18 +1118,18 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
         Message::FocusAction,
     )
     .compact()
-    .on_press_maybe((!stats.loading).then_some(Message::Action(Action::RefreshDownloadStats)));
+    .on_press_maybe(
+        (!stats.loading && !matches!(stats.registered_accounts, RegisteredAccountsView::Loading))
+            .then_some(Message::Action(Action::RefreshDownloadStats)),
+    );
     let mut column = Column::new()
         .push(
             Row::new()
-                .push(
-                    design_text::body(localized_copy(
-                        "Public download counts for COINCUBE Desktop releases",
-                    ))
-                    .size(13)
-                    .style(theme::design::text::muted)
-                    .width(Length::Fill),
-                )
+                .push(timeseries_period_buttons(
+                    stats.period,
+                    Message::DownloadStatsPeriod,
+                ))
+                .push(iced::widget::Space::new().width(Length::Fill))
                 .push(refresh)
                 .spacing(16)
                 .align_y(Alignment::Center),
@@ -1132,14 +1142,36 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
             Tone::Bad,
         ));
     }
+
+    let mut accounts = Column::new().spacing(8).push(design_text::label(
+        CopyText::RegisteredConnectAccounts.get(),
+    ));
+    match stats.registered_accounts {
+        RegisteredAccountsView::Loading => {
+            accounts = accounts.push(timeseries_plot(None, true));
+        }
+        RegisteredAccountsView::Unavailable => {
+            accounts = accounts.push(status_text(CopyText::Unavailable.get(), Tone::Muted));
+        }
+        RegisteredAccountsView::Loaded(points) => {
+            if let Some(total) = points.last() {
+                accounts = accounts.push(design_text::heading(format_count(total.count)));
+            }
+            accounts = accounts
+                .push(
+                    design_text::body(CopyText::RegisteredConnectAccountsHistory.get())
+                        .size(13)
+                        .style(theme::design::text::muted),
+                )
+                .push(timeseries_plot(Some(points), false));
+        }
+    }
+
     column
+        .push(design_text::label(CopyText::InstallerDownloads.get()))
         .push(downloads_card(stats.stats, stats.today, stats.loading))
-        .push(chart_card(
-            stats.timeseries,
-            stats.period,
-            stats.loading,
-            Message::DownloadStatsPeriod,
-        ))
+        .push(card::outlined(timeseries_plot(stats.timeseries, stats.loading)).width(Length::Fill))
+        .push(card::outlined(accounts).width(Length::Fill))
         .into()
 }
 
@@ -1548,6 +1580,57 @@ mod tests {
             Section::About => CopyText::About.get(),
         };
         section_content_with_title(title, page, model)
+    }
+
+    #[test]
+    fn about_renders_separate_installer_and_registered_account_charts() {
+        use crate::app::view::shared::landing::capture;
+
+        let stats = DownloadStats {
+            total: 102,
+            breakdown: Default::default(),
+            last_updated: String::new(),
+        };
+        let points =
+            [("2026-11-16", 93), ("2026-11-30", 94), ("2026-12-16", 102)].map(|(date, count)| {
+                TimeseriesPoint {
+                    date: date.to_owned(),
+                    count,
+                }
+            });
+        let registrations = [
+            ("2026-11-16", 394),
+            ("2026-11-30", 403),
+            ("2026-12-16", 412),
+        ]
+        .map(|(date, count)| TimeseriesPoint {
+            date: date.to_owned(),
+            count,
+        });
+        let about = About {
+            download_stats: DownloadStatsView {
+                stats: Some(&stats),
+                today: Some(0),
+                timeseries: Some(&points),
+                registered_accounts: RegisteredAccountsView::Loaded(&registrations),
+                ..DownloadStatsView::default()
+            },
+            ..About::default()
+        };
+
+        let panel = about_page(AboutPage::DownloadStats, about);
+        let view = capture::inspect_rendered_full_window(
+            "download-and-account-stats",
+            iced::widget::container(panel).padding(24).into(),
+            (680, 1000),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(view.contains("Installer downloads (GitHub)"));
+        assert!(view.contains("TOTAL INSTALLER DOWNLOADS"));
+        assert!(view.contains("102"));
+        assert!(view.contains("Registered Connect accounts"));
+        assert!(view.contains("412"));
     }
 
     fn renderer() -> iced::Renderer {
