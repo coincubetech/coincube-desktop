@@ -3,12 +3,15 @@
 
   check_release_key_file.py <tarball> <stage-directory>
   check_release_key_file.py --dir <directory> <key-file-path>
+  check_release_key_file.py --check-env
 
 The first form checks a Linux release tarball, whose key file is
 <stage-directory>/breez-api-key. The second checks an unpacked package: a
 macOS bundle (key file Contents/Resources/breez-api-key) or an administrative
 install of the Windows MSI (key file beside coincube.exe); <key-file-path> is
-relative to <directory>.
+relative to <directory>. The third checks only that BREEZ_API_KEY is non-empty
+and not the debug placeholder, for workflow preflight checks before building or
+signing.
 
 The expected key is read from BREEZ_API_KEY and is never printed. The check
 fails unless the key file is a regular file whose trimmed content is
@@ -19,7 +22,9 @@ without the file ships a Spark wallet that reports "not configured"
 (docs/SPARK_WALLET.md#breez-api-key), and a binary that contains the key
 cannot be reproduced without it.
 """
+import errno
 import os
+import stat
 import sys
 import tarfile
 
@@ -43,7 +48,7 @@ def contains(stream, needle):
 def expected_key_problem(key):
     """A problem with the expected key itself, or None."""
     if not key:
-        return "BREEZ_API_KEY is empty, so there is nothing to check the key file against"
+        return "BREEZ_API_KEY is empty"
     if key == PLACEHOLDER:
         return f"BREEZ_API_KEY is the debug placeholder {PLACEHOLDER}, not a real key"
     return None
@@ -109,20 +114,30 @@ def check_dir(root, key_path, key):
         return [f"{key_path} is outside {root}"]
     problems = []
 
-    def unreadable(error):
-        raise error
+    def walk(directory, ancestors):
+        with os.scandir(directory) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            path = entry.path
+            try:
+                st = entry.stat(follow_symlinks=True)
+            except OSError as exc:
+                if entry.is_symlink() and exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                    continue
+                raise
+            if stat.S_ISDIR(st.st_mode):
+                real_dir = os.path.normcase(os.path.realpath(path))
+                if real_dir in ancestors:
+                    continue
+                walk(path, ancestors | {real_dir})
+            elif stat.S_ISREG(st.st_mode):
+                if os.path.normpath(path) == key_file:
+                    continue
+                with open(path, "rb") as stream:
+                    if contains(stream, needle):
+                        problems.append(f"{os.path.relpath(path, root)} contains the Breez API key")
 
-    for directory, dirs, files in os.walk(root, onerror=unreadable):
-        dirs.sort()
-        for name in sorted(files):
-            path = os.path.join(directory, name)
-            if os.path.islink(path) or not os.path.isfile(path):
-                continue
-            if os.path.normpath(path) == key_file:
-                continue
-            with open(path, "rb") as stream:
-                if contains(stream, needle):
-                    problems.append(f"{os.path.relpath(path, root)} contains the Breez API key")
+    walk(root, {os.path.normcase(root)})
     if os.path.islink(key_file) or not os.path.isfile(key_file):
         problems.insert(0, f"{key_path} is missing from {root}, or is not a regular file")
     else:
@@ -136,6 +151,13 @@ def check_dir(root, key_path, key):
 def main():
     args = sys.argv[1:]
     key = os.environ.get("BREEZ_API_KEY", "")
+    if args == ["--check-env"]:
+        problem = expected_key_problem(key.strip())
+        if problem:
+            print(f"::error::{problem}", file=sys.stderr)
+            return 1
+        print("BREEZ_API_KEY is set and not the debug placeholder")
+        return 0
     if len(args) == 3 and args[0] == "--dir":
         problems = check_dir(args[1], args[2], key)
         where = os.path.join(args[1], args[2])

@@ -19,9 +19,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_LTO: true
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-  # BREEZ_API_KEY is set only on the jobs that write or check the key file
-  # (release, windows_package, windows_verify): no binary is compiled with it,
-  # and the signing jobs never see it.
+  # BREEZ_API_KEY is set only on the jobs that check or write the key file
+  # (preflight_breez_key, release, windows_package, windows_verify): no binary
+  # is compiled with it, and the signing jobs never see it.
   # The API URL and passkey flags are compiled in (`env!`/`option_env!`), so
   # they come from the tracked contrib/release/build.env, loaded by the `Load
   # build settings` step of every job that compiles: anyone rebuilding a tag
@@ -46,8 +46,29 @@ jobs:
           echo "::error::Releases are built only from a pushed tag (git push origin vX.Y.Z). A manually started run would get no Breez API key, so it is refused before anything is built or signed."
           exit 1
 
+  # Fail before building or requesting Windows signing approval if BREEZ_API_KEY
+  # is missing, empty, or the debug placeholder.
+  preflight_breez_key:
+    name: Verify Breez API key secret is configured
+    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check Breez API key
+        run: python3 contrib/check_release_key_file.py --check-env
+
   release:
     name: Build & Stage
+    needs: preflight_breez_key
     # Only a tag push builds a release (refuse_manual_run above); a branch
     # build must never publish assets without the tag-bound verification
     # jobs below.
@@ -565,6 +586,7 @@ jobs:
 
   windows_build:
     name: Build unsigned Windows executables
+    needs: preflight_breez_key
     if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 120

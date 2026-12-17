@@ -219,9 +219,9 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   check.call(key_write.include?(%q(printf '%s\n' "$BREEZ_API_KEY" > target/minimal/breez-api-key)) && !key_write.include?('${{') &&
     key_write.include?('check_release_key_file.py --dir target/minimal breez-api-key'), prefix + 'key file written (from the shell variable) and checked')
 
-  # The secret is on the jobs that write or check the key file, and on no
+  # The secret is on the jobs that check or write the key file, and on no
   # other: never at workflow level, never in a signing job.
-  key_jobs = workflow == 'releases' ? %w[release windows_package windows_verify] : %w[build windows_package windows_verify]
+  key_jobs = workflow == 'releases' ? %w[preflight_breez_key release windows_package windows_verify] : %w[build windows_package windows_verify]
   check.call(!data.fetch('env', {}).key?('BREEZ_API_KEY'), prefix + 'BREEZ_API_KEY must not be set at workflow level')
   jobs.each do |name, job|
     has_key = job.fetch('env', {})['BREEZ_API_KEY'] == '${{ secrets.BREEZ_API_KEY }}'
@@ -238,6 +238,20 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
     refuse = jobs.fetch('refuse_manual_run')
     check.call(refuse['if'] == "github.event_name != 'push'" && refuse.fetch('steps').last['run'].include?('exit 1'),
       'releases: manual runs must be refused')
+
+    # A tag push with an empty or placeholder BREEZ_API_KEY must fail before
+    # building or reaching the Windows signing approval gate.
+    preflight = jobs.fetch('preflight_breez_key')
+    check.call(preflight['if'] == expected_guard, 'releases: preflight_breez_key must guard on a version tag push')
+    check.call(preflight.fetch('permissions') == { 'contents' => 'read' }, 'releases: preflight_breez_key must be read-only')
+    preflight_steps = preflight.fetch('steps')
+    check.call(preflight_steps.first.fetch('uses', '').start_with?('actions/checkout@') && preflight_steps.first['uses'].match?(PINNED),
+      'releases: preflight_breez_key must use pinned checkout')
+    preflight_run = preflight_steps.last.fetch('run')
+    check.call(preflight_run.include?('check_release_key_file.py --check-env') && !preflight_run.include?('${{'),
+      'releases: preflight_breez_key must validate BREEZ_API_KEY via check_release_key_file.py --check-env')
+    check.call(jobs.fetch('release')['needs'] == 'preflight_breez_key', 'releases: release must wait for preflight_breez_key')
+    check.call(jobs.fetch('windows_build')['needs'] == 'preflight_breez_key', 'releases: windows_build must wait for preflight_breez_key')
     push_only = ->(guard) {
       guard.end_with?(" && github.event_name == 'push'") && !guard.include?('||') && !guard.include?('workflow_dispatch')
     }

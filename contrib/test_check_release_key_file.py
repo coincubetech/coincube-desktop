@@ -151,6 +151,41 @@ class DirectoryTests(unittest.TestCase):
             (root / BUNDLE_KEY).symlink_to(real)
             self.assertIn("not a regular file", checker.check_dir(root, BUNDLE_KEY, KEY)[0])
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_file_symlink_holding_key_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "outside-key"
+            outside.write_bytes(KEY.encode())
+            root = tree(d, {"Contents/MacOS/Coincube": b"x", BUNDLE_KEY: KEY.encode()})
+            (root / "Contents/MacOS/leaked-outside").symlink_to(outside)
+            (root / "Contents/MacOS/leaked-alias").symlink_to(Path("../Resources/breez-api-key"))
+            problems = checker.check_dir(root, BUNDLE_KEY, KEY)
+            self.assertIn("Contents/MacOS/leaked-outside contains the Breez API key", problems)
+            self.assertIn("Contents/MacOS/leaked-alias contains the Breez API key", problems)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_directory_symlink_holding_key_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            outside_dir = Path(d) / "outside"
+            outside_dir.mkdir()
+            (outside_dir / "secret").write_bytes(KEY.encode())
+            root = tree(d, {"Contents/MacOS/Coincube": b"x", BUNDLE_KEY: KEY.encode()})
+            (root / "Contents/Extra").symlink_to(outside_dir)
+            self.assertEqual(
+                checker.check_dir(root, BUNDLE_KEY, KEY),
+                ["Contents/Extra/secret contains the Breez API key"],
+            )
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_symlink_cycle_and_broken_symlink_do_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = tree(d, {"Contents/MacOS/Coincube": b"x", BUNDLE_KEY: KEY.encode()})
+            (root / "Contents/loop").symlink_to("..")
+            (root / "Contents/self-loop").symlink_to("self-loop")
+            (root / "Contents/MacOS/broken").symlink_to("/nonexistent/coincube-test-target")
+            (root / "Contents/MacOS/not-dir").symlink_to("Coincube/child")
+            self.assertEqual(checker.check_dir(root, BUNDLE_KEY, KEY), [])
+
     def test_windows_layout(self):
         files = {"bin/coincube.exe": b"MZ...", "bin/breez-api-key": KEY.encode()}
         self.assertEqual(self.problems(files, key_path="bin/breez-api-key"), [])
@@ -158,6 +193,26 @@ class DirectoryTests(unittest.TestCase):
     def test_placeholder_and_empty_key_fail(self):
         self.assertIn("placeholder", self.problems({BUNDLE_KEY: b"x"}, key=checker.PLACEHOLDER)[0])
         self.assertIn("empty", self.problems({BUNDLE_KEY: b"x"}, key=" ")[0])
+
+    def test_check_env_cli(self):
+        ok = subprocess.run([sys.executable, str(SCRIPT), "--check-env"],
+                            env=dict(os.environ, BREEZ_API_KEY=KEY), capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0)
+        self.assertNotIn(KEY, ok.stdout + ok.stderr)
+
+        empty = subprocess.run([sys.executable, str(SCRIPT), "--check-env"],
+                               env=dict(os.environ, BREEZ_API_KEY="  \n"), capture_output=True, text=True)
+        self.assertEqual(empty.returncode, 1)
+        self.assertIn("empty", empty.stderr)
+
+        placeholder = subprocess.run([sys.executable, str(SCRIPT), "--check-env"],
+                                     env=dict(os.environ, BREEZ_API_KEY=checker.PLACEHOLDER), capture_output=True, text=True)
+        self.assertEqual(placeholder.returncode, 1)
+        self.assertIn("placeholder", placeholder.stderr)
+
+        usage = subprocess.run([sys.executable, str(SCRIPT), "--check-env", "extra"],
+                               env=dict(os.environ, BREEZ_API_KEY=KEY), capture_output=True, text=True)
+        self.assertEqual(usage.returncode, 2)
 
     def test_cli_never_prints_the_key(self):
         with tempfile.TemporaryDirectory() as d:
