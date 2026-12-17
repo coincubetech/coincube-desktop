@@ -112,7 +112,7 @@ coincube_unified_sighash_digest     coincube_unified_psbt_verify
                                     coincube_unified_psbt_verify_all
 ```
 
-Marginal cost added to the root `cargo test` that CI runs: **1.4 s** to compile
+Measured when this crate was still a root workspace member: **1.4 s** to compile
 this crate and its four test binaries with every shared dependency already
 cached, plus **2.7 s** to run the 22 PSBT-entry tests.
 
@@ -151,12 +151,16 @@ is Lane B3.1b. All three crate types export the same symbols, so the tests in
 ## Tests
 
 ```sh
-cargo test -p coincube-keychain-ffi         # 44 tests across five binaries
-cargo fmt -- --check
-cargo clippy -p coincube-keychain-ffi --all-targets -- -D warnings
+cargo test --locked --manifest-path coincube-keychain-ffi/Cargo.toml   # 45 tests across five binaries
+cargo fmt --manifest-path coincube-keychain-ffi/Cargo.toml -- --check
+cargo clippy --locked --manifest-path coincube-keychain-ffi/Cargo.toml --all-targets -- -D warnings
 ```
 
-The crate is in both `members` and `default-members` in the root `Cargo.toml`.
-That is deliberate: CI runs a bare `cargo test`, which builds `default-members`,
-so a crate listed only in `members` would have its KAT skipped in CI — passing
-locally and gating nothing.
+The crate is its own workspace with its own `Cargo.lock`, excluded from the
+root workspace, so the root `cargo test` does not reach it. CI runs the three
+commands above in the `keychain_ffi_tests` job of `.github/workflows/main.yml`.
+That keeps the phone build (COINCUBE Mobile's `tool/keychain_ffi.sh`) from
+resolving the desktop app's dependencies. When `coincube-core`'s dependencies
+change, update this lockfile in the same PR: copy the root `Cargo.lock` here and
+run `cargo metadata --manifest-path coincube-keychain-ffi/Cargo.toml`, which
+keeps the root's versions and drops what this crate does not use.

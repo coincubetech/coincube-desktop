@@ -153,6 +153,40 @@ jobs:
       - name: Test
         run: cargo test --manifest-path coincube-spark-bridge/Cargo.toml
 
+  # coincube-keychain-ffi is excluded from the root workspace too (see the root
+  # Cargo.toml), so the root rustfmt, clippy and bare `cargo test` no longer
+  # reach it. This job runs all three on its own workspace, which keeps its
+  # unified-sighash known-answer test and PSBT signing tests gating every PR.
+  # Its Cargo.lock is its own, hence the distinct cache key.
+  keychain_ffi_tests:
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base != null))) }}
+    needs: linter
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || '' }}
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+      - name: Cache Cargo (keychain FFI workspace)
+        uses: actions/cache@v5
+        with:
+          key: cargo-keychain-ffi-${{ runner.os }}-${{ hashFiles('coincube-keychain-ffi/Cargo.lock') }}
+          restore-keys: cargo-keychain-ffi-${{ runner.os }}-
+          path: coincube-keychain-ffi/target
+      - name: rustfmt
+        run: cargo fmt --manifest-path coincube-keychain-ffi/Cargo.toml -- --check
+      - name: clippy
+        run: cargo clippy --locked --manifest-path coincube-keychain-ffi/Cargo.toml --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --manifest-path coincube-keychain-ffi/Cargo.toml
+
   # vendor/branta is also excluded from the root workspace, so the bare
   # `cargo test` never runs the vendored Branta SDK's own suite or the Tenshu
   # client.rs patch tests. The wallet relies on that suite for decrypt-and-bind
