@@ -1041,7 +1041,7 @@ pub fn update_with_imported(
         RecoveryKitMessage::DismissCompleted => {
             rk.reset_flow();
             // Re-fetch status so the card shows the new state.
-            load_status(rk, client, server_cube_id)
+            reload_after_change(rk, client, server_cube_id)
         }
 
         RecoveryKitMessage::Remove => {
@@ -1472,7 +1472,7 @@ fn apply_phone_seal_result(
             let persist = update_cube_settings(cache, local_cube_id, move |cube| {
                 apply_phone_sealed(cube, outcome)
             });
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             let toast = Task::done(Message::View(view::Message::ShowToast(
                 log::Level::Info,
                 "Backed up to your phone. You can restore this Cube by approving in \
@@ -1489,7 +1489,7 @@ fn apply_phone_seal_result(
             // `rk.status`, not the `Error` flow) so the inline card reflects
             // the real server state once the user dismisses the error —
             // otherwise it keeps showing the pre-upload cache.
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             Task::batch([
                 Task::done(Message::View(view::Message::ShowError(kit_toast(
                     "Couldn't finish sealing your Recovery Kit",
@@ -1615,7 +1615,7 @@ fn confirm_kit_removal(
         // No-op guard: nothing enabled (e.g. status changed underneath
         // us). Return to the card rather than firing empty deletes.
         rk.reset_flow();
-        return load_status(rk, Some(client), server_cube_id);
+        return reload_after_change(rk, Some(client), server_cube_id);
     }
     rk.flow = RecoveryKitState::Removing;
     Task::perform(
@@ -1643,7 +1643,7 @@ fn apply_kit_removal_result(
             // fingerprint slots — Remove-all left nothing backed up, by
             // either method (per-method drift, PR 3).
             let persist = clear_recovery_kit_state(cache, local_cube_id);
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             Task::batch([persist, reload])
         }
         Err(RemoveFailure {
@@ -1664,7 +1664,7 @@ fn apply_kit_removal_result(
             // What the phone copy held when this device last saw the status,
             // read before the reload below can replace it.
             let remaining = holds_after_password_removal(rk.status.as_ref());
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             // `load_status` only fixes the in-memory `rk.status`; the
             // persisted per-method state drives `has_recovery_kit()` /
             // `connect_state()`. When the password kit was already torn
@@ -1701,6 +1701,23 @@ fn apply_phone_detection_result(rk: &mut RecoveryKit, outcome: PhoneKeyOutcome) 
     };
     set_phone_detection(rk, status);
     Task::none()
+}
+
+/// Reload after this Cube's backups on Connect changed (a kit saved, sealed
+/// or removed). The listed Cubes predate the change, and a count that still
+/// includes a kit this Cube no longer has would keep the Connect copy
+/// refused, so the list is dropped and asked for again with the status: the
+/// row shows Checking until Connect answers.
+fn reload_after_change(
+    rk: &mut RecoveryKit,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+) -> Task<Message> {
+    let status = load_status(rk, client.clone(), server_cube_id);
+    if client.is_some() {
+        rk.connect_cubes = None;
+    }
+    Task::batch([status, load_connect_cubes(rk, client)])
 }
 
 fn load_status(
@@ -6528,6 +6545,97 @@ mod connect_slot_tests {
     fn a_late_limit_answer_does_not_touch_an_idle_row() {
         let mut kit = kit(no_kit(), Some(3), Some(vec![]));
         let _ = run(&mut kit, RecoveryKitMessage::UploadLimitReached);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    // ── The Cube list after this Cube's kit changes ─────────────────────
+
+    /// A Pro plan at its limit, this Cube (7) holding one of the three kits.
+    fn at_limit_with_own_kit() -> RecoveryKit {
+        kit(
+            connect_kit(),
+            Some(3),
+            Some(vec![
+                cube(1, MAINNET, true),
+                cube(2, MAINNET, true),
+                cube(7, MAINNET, true),
+            ]),
+        )
+    }
+
+    #[test]
+    fn removing_this_cubes_kit_at_the_limit_frees_its_slot() {
+        let mut kit = at_limit_with_own_kit();
+        kit.flow = RecoveryKitState::Removing;
+        let listed = kit.connect_cubes_generation;
+
+        let _ = run(&mut kit, RecoveryKitMessage::RemoveResult(Ok(())));
+        let generation = kit.connect_cubes_generation;
+        assert_ne!(generation, listed, "list_cubes() asked again");
+
+        // The status answers first: the list that still counted this Cube's
+        // kit is gone, so the row checks instead of refusing.
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking
+        );
+        let page = row(&kit, "kit-connect-after-remove");
+        assert!(page.contains(CHECKING) && !page.contains(&slots_full(3)));
+
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(1, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(7, MAINNET, false),
+                ]),
+                generation,
+            ),
+        );
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        assert!(row(&kit, "kit-connect-after-remove-listed").contains(SAVE));
+    }
+
+    #[test]
+    fn a_partly_failed_removal_lists_the_cubes_again() {
+        let mut kit = at_limit_with_own_kit();
+        kit.flow = RecoveryKitState::Removing;
+        let listed = kit.connect_cubes_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::RemoveResult(Err(RemoveFailure {
+                message: "phone copy".into(),
+                password_kit_deleted: true,
+            })),
+        );
+        assert_ne!(kit.connect_cubes_generation, listed);
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        assert_eq!(
+            kit.connect_slot(MAINNET),
+            HostedKitSlot::Unknown,
+            "the old count is not trusted"
+        );
+    }
+
+    #[test]
+    fn dismissing_the_completed_screen_lists_the_cubes_again() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        kit.flow = RecoveryKitState::Completed {
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            now_has_seed: true,
+            now_has_descriptor: false,
+        };
+        let listed = kit.connect_cubes_generation;
+        let _ = run(&mut kit, RecoveryKitMessage::DismissCompleted);
+        assert_ne!(kit.connect_cubes_generation, listed);
+    }
+
+    #[test]
+    fn opening_the_tab_keeps_the_listed_cubes_while_they_refresh() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
         assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
     }
 
