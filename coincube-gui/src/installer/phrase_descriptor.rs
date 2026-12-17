@@ -482,6 +482,7 @@ pub(crate) enum ExistingSeedCheckError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DuplicateSeedRefusal {
     NamedCube(String),
+    HiddenCube,
     UnnamedSeed,
     Unreadable,
 }
@@ -490,6 +491,7 @@ impl std::fmt::Display for DuplicateSeedRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NamedCube(name) => write!(f, "{}", existing_cube_refusal_error(name)),
+            Self::HiddenCube => write!(f, "{}", existing_hidden_cube_error()),
             Self::UnnamedSeed => write!(f, "{}", existing_seed_unnamed_error()),
             Self::Unreadable => write!(f, "{}", existing_seed_unreadable_error()),
         }

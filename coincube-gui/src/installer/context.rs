@@ -140,6 +140,16 @@ pub struct Context {
     /// The installer was launched with a signed-in Connect session, which
     /// `CoincubeConnectStep` adopts without showing its sign-in form.
     pub connect_signed_in_at_launch: bool,
+    /// Whether a Connect account is signed in for local Cube visibility checks
+    /// ([`crate::app::settings::cube_hidden_from_account`]). Distinct from
+    /// [`Self::connect_signed_in_at_launch`] and [`Self::coincube_client`],
+    /// which local-only restore flows intentionally clear so no step can call
+    /// Connect.
+    pub connect_account_signed_in: bool,
+    /// Signed-in Connect account's user id when known (`None` when signed out,
+    /// or when signed in without a loaded profile — in which case
+    /// `cube_hidden_from_account` fails closed and hides owned Cubes).
+    pub connect_account_user_id: Option<u32>,
     pub install_node_alongside_connect: bool,
     /// Managed-node flavour chosen on the node-management step. Connect-first
     /// installs persist it for background provisioning after the Vault opens;
@@ -272,6 +282,18 @@ impl Context {
     /// without Connect: only a Vault for an open Cube.
     pub fn fork_local_vault_allowed(&self) -> bool {
         self.in_cube_fork_vault
+    }
+
+    /// Effective Connect sign-in state for local Cube visibility checks
+    /// ([`crate::app::settings::cube_hidden_from_account`]).
+    pub fn connect_account_signed_in(&self) -> bool {
+        self.connect_account_signed_in
+            || self.connect_jwt.is_some()
+            || self
+                .coincube_client
+                .as_ref()
+                .and_then(|client| client.token())
+                .is_some()
     }
 
     /// The password to encrypt seed material under, preferring the restore PIN
@@ -412,6 +434,8 @@ impl Context {
             use_coincube_connect: false,
             connect_jwt: None,
             connect_signed_in_at_launch: false,
+            connect_account_signed_in: false,
+            connect_account_user_id: None,
             install_node_alongside_connect: false,
             node_flavor: if chain.is_blake2b() {
                 NodeFlavor::KnotsBlake2b

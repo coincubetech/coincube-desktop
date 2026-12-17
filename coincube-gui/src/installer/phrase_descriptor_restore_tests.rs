@@ -1764,17 +1764,24 @@ fn same_cube_seed_file_rejects_unbound_v2_v1_and_wrong_pin() {
 
     // 1. Unbound legacy v2 file (`cube_id == ""`) with no matching Cube record
     // must be rejected even when the PIN matches.
+    let unnamed = phrase_descriptor::DuplicateSeedRefusal::UnnamedSeed;
     let unbound_v2 = dir.path().join("unbound-v2.txt");
     let blob = coincube_core::seed_crypt::encrypt(plaintext.as_bytes(), PIN, "", None).unwrap();
     std::fs::write(&unbound_v2, blob).unwrap();
-    assert!(verify_same_cube_seed_file(&unbound_v2, &signer, PIN, &cube_id, None, None).is_err());
+    assert!(
+        verify_same_cube_seed_file(&unbound_v2, &signer, PIN, &cube_id, None, false, &unnamed)
+            .is_err()
+    );
 
     // 2. Legacy v1 file must be rejected.
     let v1_path = dir.path().join("legacy-v1.txt");
     let mut v1_bytes = coincube_core::seed_crypt::ENCRYPTED_V1_MARKER.to_vec();
     v1_bytes.extend_from_slice(&[0u8; 64]);
     std::fs::write(&v1_path, v1_bytes).unwrap();
-    assert!(verify_same_cube_seed_file(&v1_path, &signer, PIN, &cube_id, None, None).is_err());
+    assert!(
+        verify_same_cube_seed_file(&v1_path, &signer, PIN, &cube_id, None, false, &unnamed)
+            .is_err()
+    );
 
     // 3. Bound v2 file with wrong PIN or wrong Cube id must be rejected, and
     // right (PIN, cube_id) must be accepted.
@@ -1782,11 +1789,24 @@ fn same_cube_seed_file_rejects_unbound_v2_v1_and_wrong_pin() {
     let blob =
         coincube_core::seed_crypt::encrypt(plaintext.as_bytes(), PIN, &cube_id, None).unwrap();
     std::fs::write(&bound_v2, blob).unwrap();
-    assert!(verify_same_cube_seed_file(&bound_v2, &signer, "9999", &cube_id, None, None).is_err());
+    assert!(verify_same_cube_seed_file(
+        &bound_v2, &signer, "9999", &cube_id, None, false, &unnamed
+    )
+    .is_err());
+    assert!(verify_same_cube_seed_file(
+        &bound_v2,
+        &signer,
+        PIN,
+        "other-cube-id",
+        None,
+        false,
+        &unnamed
+    )
+    .is_err());
     assert!(
-        verify_same_cube_seed_file(&bound_v2, &signer, PIN, "other-cube-id", None, None).is_err()
+        verify_same_cube_seed_file(&bound_v2, &signer, PIN, &cube_id, None, false, &unnamed)
+            .is_ok()
     );
-    assert!(verify_same_cube_seed_file(&bound_v2, &signer, PIN, &cube_id, None, None).is_ok());
 }
 
 #[tokio::test]
@@ -1877,4 +1897,314 @@ fn persist_no_descriptor_install_refuses_existing_descriptor_seed_under_other_cu
         &existing_id,
     )
     .is_ok());
+}
+
+#[tokio::test]
+async fn late_foreign_connect_cube_refused_at_final_without_name_or_open_that_cube() {
+    let _guard = crate::app::session::test_guard();
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+
+    // Account B (user_id 99) is signed in and passes the phrase step while the
+    // datadir is empty.
+    let (mut inst, _) = Installer::try_new_for_chain(
+        root.clone(),
+        chain,
+        UserFlow::RestoreFromPhraseAndDescriptor {
+            signed_in: true,
+            user_id: Some(99),
+        },
+        false,
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 1);
+    enter_descriptor(&mut inst, &fixture.to_string());
+    assert_eq!(inst.current, 2);
+    enter_pin(&mut inst);
+    inst.context.bitcoin_backend =
+        Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+            addr: esplora.base_url(),
+            token: None,
+            fallback_addr: None,
+            fallback_token: None,
+            secondary_fallback_addr: None,
+            secondary_fallback_token: None,
+        }));
+    let name_step = inst.steps.len() - 2;
+    inst.current = name_step;
+    inst.steps[name_step].load_context(&inst.context);
+    drop(inst.update(Message::WalletAliasEdited(CUBE_NAME.into())));
+
+    // After the phrase step and before Final, another window writes Alice's
+    // Cube (user_id 42) using the same recovery phrase.
+    let existing_signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = existing_signer.fingerprint();
+    let foreign_pin = "1111";
+    let mut foreign =
+        crate::app::settings::CubeSettings::new("Secret Foreign Cube".to_owned(), chain)
+            .with_master_signer(fp);
+    foreign.connect_owner = Some(crate::app::settings::ConnectOwner {
+        user_id: 42,
+        email: "alice@example.com".to_owned(),
+    });
+    let network_dir = root.network_directory(chain);
+    network_dir.init().unwrap();
+    existing_signer
+        .store_encrypted_seed_only_for_chain(&root, chain, foreign_pin, &foreign.id, None)
+        .unwrap();
+    let foreign_to_save = foreign.clone();
+    crate::app::settings::update_settings_file(&network_dir, move |mut settings| {
+        settings.cubes.push(foreign_to_save);
+        Some(settings)
+    })
+    .await
+    .unwrap();
+    let seed_path = MasterSigner::mnemonics_folder_for_chain(root.path(), chain)
+        .join(format!("mnemonic-{fp}.txt"));
+    let original_seed_bytes = std::fs::read(&seed_path).unwrap();
+    let settings_path = network_dir
+        .path()
+        .join(crate::app::settings::SETTINGS_FILE_NAME);
+    let original_settings_bytes = std::fs::read(&settings_path).unwrap();
+
+    // Drive the real Installer into Final.
+    let mut queue: VecDeque<Message> = output(inst.update(Message::Next)).await.into();
+    let mut saw_hidden_refusal = false;
+    while let Some(message) = queue.pop_front() {
+        if let Message::Installed(_, Err(ref e)) = message {
+            assert!(
+                matches!(
+                    e,
+                    Error::DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal::HiddenCube)
+                ),
+                "expected HiddenCube refusal for foreign-owned Cube, got: {:?}",
+                e
+            );
+            saw_hidden_refusal = true;
+        }
+        queue.extend(output(inst.update(message)).await);
+    }
+    assert!(saw_hidden_refusal, "install must fail with HiddenCube");
+
+    // Final view uses the phrase step's hidden sentence and leaks neither the
+    // foreign Cube's name nor "Open that Cube".
+    let labels = crate::home::restore_frame::rendered_labels(inst.view()).await;
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains(&phrase_descriptor::existing_hidden_cube_error())),
+        "{:?}",
+        labels
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("Secret Foreign Cube")
+            || l.contains("Open that Cube")
+            || l.contains("Unexpected:")),
+        "foreign Connect Cube name and Open that Cube must stay hidden: {:?}",
+        labels
+    );
+
+    // Spanish formatting on the UI thread matches the phrase step's Spanish
+    // hidden sentence and omits the name and "Abre ese Cube".
+    let es_msg = coincube_ui::locale::render_in(coincube_ui::locale::Language::Spanish, || {
+        Error::DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal::HiddenCube).to_string()
+    });
+    assert!(es_msg.contains("otra cuenta de Connect"), "{}", es_msg);
+    assert!(
+        !es_msg.contains("Secret Foreign Cube") && !es_msg.contains("Abre ese Cube"),
+        "{}",
+        es_msg
+    );
+
+    // Pre-write refusal leaves the foreign Cube's seed file and settings.json
+    // byte-for-byte untouched and still unlockable.
+    assert_eq!(mnemonic_entries(&root, chain), vec![seed_path.clone()]);
+    assert_eq!(std::fs::read(&seed_path).unwrap(), original_seed_bytes);
+    assert_eq!(
+        std::fs::read(&settings_path).unwrap(),
+        original_settings_bytes
+    );
+    assert!(matches!(
+        unlock_cube_with_pin(&root, &foreign, foreign_pin),
+        crate::services::unlock::PinOutcome::Unlock(_)
+    ));
+}
+
+#[tokio::test]
+async fn write_boundary_duplicate_refusal_respects_connect_account_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let existing_signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = existing_signer.fingerprint();
+
+    let mut foreign =
+        crate::app::settings::CubeSettings::new("Secret Foreign Cube".to_owned(), chain)
+            .with_master_signer(fp);
+    foreign.connect_owner = Some(crate::app::settings::ConnectOwner {
+        user_id: 42,
+        email: "alice@example.com".to_owned(),
+    });
+    let network_dir = root.network_directory(chain);
+    network_dir.init().unwrap();
+    existing_signer
+        .store_encrypted_seed_only_for_chain(&root, chain, "1111", &foreign.id, None)
+        .unwrap();
+    let foreign_to_save = foreign.clone();
+    crate::app::settings::update_settings_file(&network_dir, move |mut settings| {
+        settings.cubes.push(foreign_to_save);
+        Some(settings)
+    })
+    .await
+    .unwrap();
+
+    let make_ctx = |signed_in: bool, user_id: Option<u32>, cube_id: String| {
+        let mut ctx = Context::new_for_chain(chain, root.clone(), None, None);
+        ctx.cube_id = Some(cube_id);
+        ctx.restore_source = Some(RestoreSource::PasswordKit);
+        ctx.recovered_signer = Some(Arc::new(signer_from(&phrase(), Network::Bitcoin)));
+        ctx.restore_pin = Some(zeroize::Zeroizing::new(PIN.to_owned()));
+        ctx.connect_account_signed_in = signed_in;
+        ctx.connect_account_user_id = user_id;
+        ctx
+    };
+
+    // 1. Different signed-in user: hidden (both different Cube id and same
+    // Cube id via seed-only password-kit install).
+    let diff_user_ctx = make_ctx(true, Some(99), uuid::Uuid::new_v4().to_string());
+    assert!(matches!(
+        persist_no_descriptor_install(&diff_user_ctx),
+        Err(Error::DuplicateSeed(
+            phrase_descriptor::DuplicateSeedRefusal::HiddenCube
+        ))
+    ));
+    let same_id_foreign_ctx = make_ctx(true, Some(99), foreign.id.clone());
+    assert!(matches!(
+        persist_no_descriptor_install(&same_id_foreign_ctx),
+        Err(Error::DuplicateSeed(
+            phrase_descriptor::DuplicateSeedRefusal::HiddenCube
+        ))
+    ));
+
+    // 2. Signed in with profile not loaded yet (user_id == None): fail closed.
+    let unknown_user_ctx = make_ctx(true, None, uuid::Uuid::new_v4().to_string());
+    assert!(matches!(
+        persist_no_descriptor_install(&unknown_user_ctx),
+        Err(Error::DuplicateSeed(
+            phrase_descriptor::DuplicateSeedRefusal::HiddenCube
+        ))
+    ));
+
+    // 3. Same Connect owner: visible and named.
+    let same_owner_ctx = make_ctx(true, Some(42), uuid::Uuid::new_v4().to_string());
+    assert!(matches!(
+        persist_no_descriptor_install(&same_owner_ctx),
+        Err(Error::DuplicateSeed(
+            phrase_descriptor::DuplicateSeedRefusal::NamedCube(name)
+        )) if name == "Secret Foreign Cube"
+    ));
+
+    // 4. Signed out: offline Cubes stay named.
+    let signed_out_ctx = make_ctx(false, None, uuid::Uuid::new_v4().to_string());
+    assert!(matches!(
+        persist_no_descriptor_install(&signed_out_ctx),
+        Err(Error::DuplicateSeed(
+            phrase_descriptor::DuplicateSeedRefusal::NamedCube(name)
+        )) if name == "Secret Foreign Cube"
+    ));
+
+    // 5. Kit-file flow propagates signed_in + user_id from KitFileCubeLimit
+    // into Context.
+    let mut limit = crate::installer::step::recovery_kit_file_restore::tests::roomy_limit();
+    limit.signed_in = true;
+    limit.user_id = Some(99);
+    let (kit_inst, _) = Installer::try_new_for_chain(
+        root.clone(),
+        chain,
+        UserFlow::RestoreFromRecoveryKitFile {
+            kit: crate::installer::step::recovery_kit_file_restore::KitFileSource::new(
+                "kit.coincube-kit",
+                Vec::new(),
+            ),
+            limit,
+        },
+        false,
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(kit_inst.context.connect_account_signed_in());
+    assert_eq!(kit_inst.context.connect_account_user_id, Some(99));
+
+    // 6. Phone recovery (`RecoverOwnCubeWithPhone`) propagates `user_id` into
+    // Context so resuming the signed-in owner's own Cube (matching `cube_id`
+    // and `connect_owner.user_id`) is permitted while a foreign owner is
+    // refused with `HiddenCube`.
+    let mut authed = crate::services::coincube::CoincubeClient::for_test("http://127.0.0.1:1");
+    authed.set_token("synthetic-phone-token");
+    let (mut same_owner_phone, _) = Installer::try_new_for_chain(
+        root.clone(),
+        chain,
+        UserFlow::RecoverOwnCubeWithPhone {
+            cube_id: 7,
+            full_cube: true,
+            user_id: Some(42),
+        },
+        false,
+        None,
+        None,
+        None,
+        false,
+        Some(authed.clone()),
+    )
+    .unwrap();
+    same_owner_phone.context.cube_id = Some(foreign.id.clone());
+    same_owner_phone.context.restore_source = Some(RestoreSource::KeychainSeal);
+    same_owner_phone.context.recovered_signer =
+        Some(Arc::new(signer_from(&phrase(), Network::Bitcoin)));
+    same_owner_phone.context.restore_pin = Some(zeroize::Zeroizing::new("1111".to_owned()));
+    assert!(
+        persist_no_descriptor_install(&same_owner_phone.context).is_ok(),
+        "same-owner phone restore retry with matching cube_id must succeed"
+    );
+
+    let (mut foreign_owner_phone, _) = Installer::try_new_for_chain(
+        root.clone(),
+        chain,
+        UserFlow::RecoverOwnCubeWithPhone {
+            cube_id: 7,
+            full_cube: true,
+            user_id: Some(99),
+        },
+        false,
+        None,
+        None,
+        None,
+        false,
+        Some(authed),
+    )
+    .unwrap();
+    foreign_owner_phone.context.cube_id = Some(foreign.id.clone());
+    foreign_owner_phone.context.restore_source = Some(RestoreSource::KeychainSeal);
+    foreign_owner_phone.context.recovered_signer =
+        Some(Arc::new(signer_from(&phrase(), Network::Bitcoin)));
+    foreign_owner_phone.context.restore_pin = Some(zeroize::Zeroizing::new("1111".to_owned()));
+    assert!(matches!(
+        persist_no_descriptor_install(&foreign_owner_phone.context),
+        Err(Error::DuplicateSeed(
+            phrase_descriptor::DuplicateSeedRefusal::HiddenCube
+        ))
+    ));
 }

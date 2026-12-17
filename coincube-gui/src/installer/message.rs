@@ -201,7 +201,7 @@ pub enum CoincubeConnectMsg {
         result: Result<(), String>,
     },
     OtpEdited(String),
-    OtpVerified(Result<zeroize::Zeroizing<String>, String>),
+    OtpVerified(Result<(zeroize::Zeroizing<String>, u32), String>),
     ResendOtp,
     OtpResent(Result<(), String>),
     Skip,
@@ -590,7 +590,7 @@ mod coincube_connect_msg_debug_tests {
 
     #[test]
     fn otp_verified_ok_is_redacted() {
-        let msg = CoincubeConnectMsg::OtpVerified(Ok(Zeroizing::new(CANARY_JWT.to_string())));
+        let msg = CoincubeConnectMsg::OtpVerified(Ok((Zeroizing::new(CANARY_JWT.to_string()), 42)));
         let rendered = format!("{:?}", msg);
         assert!(
             !rendered.contains(CANARY_JWT),

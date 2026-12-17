@@ -518,6 +518,7 @@ pub enum UserFlow {
     RecoverInheritedVault {
         cube_id: u64,
         full_cube: bool,
+        user_id: Option<u32>,
     },
     /// Owner self-recovery via Keychain (PLAN-owner-keychain-recovery PR 3).
     /// Launched from the "Recover a Cube I own → with my phone" surface. Same
@@ -529,6 +530,7 @@ pub enum UserFlow {
     RecoverOwnCubeWithPhone {
         cube_id: u64,
         full_cube: bool,
+        user_id: Option<u32>,
     },
     /// Bitcoin Blake2b **Claim target** creation (Lane B1.4). Builds a fork
     /// Cube from a Bitcoin Cube's Vault descriptor so it watches — and can
@@ -1150,10 +1152,23 @@ impl Installer {
                 .as_ref()
                 .is_some_and(|cube| cube.network == chain && cube.vault_wallet_id.is_none());
         Self::set_claim_context(&mut context, &user_flow);
-        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor { .. }) {
-            // Do not mint a Cube UUID before the phrase passes the
-            // duplicate-seed check in `RecoverMnemonic::apply`.
-            context.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+        match &user_flow {
+            UserFlow::RestoreFromPhraseAndDescriptor { signed_in, user_id } => {
+                // Do not mint a Cube UUID before the phrase passes the
+                // duplicate-seed check in `RecoverMnemonic::apply`.
+                context.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+                context.connect_account_signed_in = *signed_in;
+                context.connect_account_user_id = *user_id;
+            }
+            UserFlow::RestoreFromRecoveryKitFile { limit, .. } => {
+                context.connect_account_signed_in = limit.signed_in;
+                context.connect_account_user_id = limit.user_id;
+            }
+            UserFlow::RecoverInheritedVault { user_id, .. }
+            | UserFlow::RecoverOwnCubeWithPhone { user_id, .. } => {
+                context.connect_account_user_id = *user_id;
+            }
+            _ => {}
         }
         // Inherit the open Cube's PIN when the installer was launched from
         // inside one (`SetupVault` from the app or the loader). Every seed the
@@ -1413,7 +1428,9 @@ impl Installer {
                     // the owner restore flows, but `InheritanceRestoreStep`
                     // (ECIES relay) is the decrypt source instead of the
                     // owner-password Recovery-Kit step.
-                    UserFlow::RecoverInheritedVault { cube_id, full_cube } => {
+                    UserFlow::RecoverInheritedVault {
+                        cube_id, full_cube, ..
+                    } => {
                         if full_cube {
                             // Full-Cube: seed + descriptor → a real Cube. Mirror
                             // RestoreFromRecoveryKit (incl. PIN setup for the
@@ -1449,7 +1466,9 @@ impl Installer {
                     // `OwnerKeychainRestoreStep` (owner's own envelope set +
                     // Keychain relay) is the decrypt source instead of the heir
                     // release. No recovery password.
-                    UserFlow::RecoverOwnCubeWithPhone { cube_id, full_cube } => {
+                    UserFlow::RecoverOwnCubeWithPhone {
+                        cube_id, full_cube, ..
+                    } => {
                         if full_cube {
                             // Full-Cube: seed + descriptor → a real Cube. Mirror
                             // RestoreFromRecoveryKit (incl. PIN setup for the
@@ -2637,14 +2656,10 @@ fn verify_same_cube_seed_file(
     password: &str,
     cube_id: &str,
     device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
-    existing_cube_name: Option<&str>,
+    saved_cube_exists: bool,
+    existing_refusal: &phrase_descriptor::DuplicateSeedRefusal,
 ) -> Result<(), Error> {
-    let refusal = || {
-        Error::DuplicateSeed(match existing_cube_name {
-            Some(name) => phrase_descriptor::DuplicateSeedRefusal::NamedCube(name.to_owned()),
-            None => phrase_descriptor::DuplicateSeedRefusal::UnnamedSeed,
-        })
-    };
+    let refusal = || Error::DuplicateSeed(existing_refusal.clone());
     if cube_id.is_empty() {
         return Err(refusal());
     }
@@ -2660,7 +2675,7 @@ fn verify_same_cube_seed_file(
     // Without a `settings.json` record proving this Cube owns `cube_id`, refuse
     // an unbound legacy v2 file (`cube_id == ""`) whose fallback AAD also opens
     // under any `cube_id`.
-    if existing_cube_name.is_none()
+    if !saved_cube_exists
         && version == Some(2)
         && coincube_core::seed_crypt::decrypt_with(&bytes, password, "", None).is_ok()
     {
@@ -2694,12 +2709,22 @@ fn verify_recovered_seed_write_allowed(
             paths: Vec::new(),
         });
     };
+    let cube_hidden = found.cube.is_some()
+        && crate::app::settings::cube_hidden_from_account(
+            found.connect_owner.as_ref(),
+            ctx.connect_account_signed_in(),
+            ctx.connect_account_user_id,
+        );
+    let existing_refusal = match &found.cube {
+        Some(_) if cube_hidden => phrase_descriptor::DuplicateSeedRefusal::HiddenCube,
+        Some(cube) => phrase_descriptor::DuplicateSeedRefusal::NamedCube(cube.name.clone()),
+        None => phrase_descriptor::DuplicateSeedRefusal::UnnamedSeed,
+    };
     let cube_id = ctx.seed_cube_id();
     if let Some(cube) = &found.cube {
-        if cube_id.is_empty() || cube.id != cube_id {
-            return Err(Error::DuplicateSeed(
-                phrase_descriptor::DuplicateSeedRefusal::NamedCube(cube.name.clone()),
-            ));
+        if cube_id.is_empty() || cube.id != cube_id || (cube_hidden && ctx.restore_source.is_some())
+        {
+            return Err(Error::DuplicateSeed(existing_refusal));
         }
     }
     let saved_cube_exists = found
@@ -2714,7 +2739,6 @@ fn verify_recovered_seed_write_allowed(
     }
     let password = seed_password(ctx)?;
     let device_secret = seed_device_secret(ctx)?;
-    let existing_cube_name = found.cube.as_ref().map(|cube| cube.name.as_str());
     for path in &found.mnemonic_files {
         verify_same_cube_seed_file(
             path,
@@ -2722,7 +2746,8 @@ fn verify_recovered_seed_write_allowed(
             password.as_str(),
             cube_id,
             device_secret.as_ref(),
-            existing_cube_name,
+            saved_cube_exists,
+            &existing_refusal,
         )?;
     }
     Ok(VerifiedExistingSeedFiles {
@@ -4397,6 +4422,7 @@ mod pending_rescan_tests {
                 UserFlow::RecoverOwnCubeWithPhone {
                     cube_id: 7,
                     full_cube: true,
+                    user_id: None,
                 },
             ] {
                 let root = std::env::temp_dir()
@@ -5979,6 +6005,7 @@ mod restore_frame_tests {
         let phone = installer(UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 7,
             full_cube: true,
+            user_id: None,
         });
         for (name, installer) in [("kit", &kit), ("phone", &phone)] {
             save(
@@ -6057,6 +6084,7 @@ mod restore_frame_tests {
             UserFlow::RecoverOwnCubeWithPhone {
                 cube_id: 7,
                 full_cube: true,
+                user_id: None,
             },
         ] {
             let mut restore = installer(flow);
@@ -6088,6 +6116,7 @@ mod restore_frame_tests {
         let phone = installer(UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 7,
             full_cube: true,
+            user_id: None,
         });
         let shown = rendered_labels(phone.view()).await;
         for label in [
@@ -6106,6 +6135,7 @@ mod restore_frame_tests {
         let vault = installer(UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 7,
             full_cube: false,
+            user_id: None,
         });
         let shown = rendered_labels(vault.view()).await;
         assert!(!has(&shown, "Import or restore"), "{:?}", shown);

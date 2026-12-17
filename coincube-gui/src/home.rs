@@ -5224,13 +5224,18 @@ impl Home {
         let datadir_path = self.datadir_path.clone();
         let network = self.network;
         let client = self.connect_account.authenticated_client();
+        let user_id = self.connect_account.user.as_ref().map(|user| user.id);
         Task::perform(
             async move { (datadir_path, network, client) },
             move |(d, n, c)| {
                 Message::Install(
                     d,
                     n,
-                    UserFlow::RecoverInheritedVault { cube_id, full_cube },
+                    UserFlow::RecoverInheritedVault {
+                        cube_id,
+                        full_cube,
+                        user_id,
+                    },
                     c,
                 )
             },
@@ -5244,13 +5249,18 @@ impl Home {
         let datadir_path = self.datadir_path.clone();
         let network = self.network;
         let client = self.connect_account.authenticated_client();
+        let user_id = self.connect_account.user.as_ref().map(|user| user.id);
         Task::perform(
             async move { (datadir_path, network, client) },
             move |(d, n, c)| {
                 Message::Install(
                     d,
                     n,
-                    UserFlow::RecoverOwnCubeWithPhone { cube_id, full_cube },
+                    UserFlow::RecoverOwnCubeWithPhone {
+                        cube_id,
+                        full_cube,
+                        user_id,
+                    },
                     c,
                 )
             },
