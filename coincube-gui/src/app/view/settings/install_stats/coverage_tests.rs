@@ -26,8 +26,10 @@ fn unknown_and_loading_totals_are_distinct_from_measured_zero() {
     };
     let measured: Element<'_, ()> = downloads_card(Some(&stats), Some(0), false);
     let view = inspect(measured);
+    assert!(view.contains("TOTAL INSTALLER DOWNLOADS"));
+    assert!(view.contains("of 1 000 000 installer downloads"));
     assert!(view.contains("0.00% of goal"));
-    assert!(view.contains("+0 downloads today"));
+    assert!(view.contains("+0 installer downloads today"));
 }
 
 #[test]
@@ -46,7 +48,7 @@ fn download_goal_keeps_actual_total_even_above_one_hundred_percent() {
         let view = inspect(content);
         assert!(view.contains(formatted));
         assert!(view.contains(percentage));
-        assert!(view.contains("+42 downloads today"));
+        assert!(view.contains("+42 installer downloads today"));
     }
 }
 
@@ -93,5 +95,31 @@ fn charts_accept_single_zero_and_sparse_series_without_inventing_empty_state() {
         assert!(!view.contains("No data"));
         assert!(!view.contains("Loading…"));
         assert!(view.contains("Month"));
+    }
+}
+
+#[test]
+fn flat_counts_use_an_axis_that_contains_the_actual_count() {
+    assert_eq!(count_axis_bounds(412, 412), (411, 413));
+    assert_eq!(count_axis_bounds(0, 0), (0, 1));
+    assert_eq!(
+        count_axis_bounds(u32::MAX, u32::MAX),
+        (u32::MAX - 1, u32::MAX)
+    );
+    assert_eq!(count_axis_bounds(10, 20), (10, 20));
+}
+
+#[test]
+fn chart_dates_and_period_controls_follow_the_display_language() {
+    assert_eq!(
+        short_date_label("2026-12-16T00:00:00Z", Language::English),
+        "12/16"
+    );
+    assert_eq!(short_date_label("2026-12-16", Language::Spanish), "16/12");
+    let view = coincube_ui::locale::render_in(Language::Spanish, || {
+        inspect(chart_card(None, StatsPeriod::Year, false, |period| period))
+    });
+    for label in ["Día", "Semana", "Mes", "Año"] {
+        assert!(view.contains(label));
     }
 }

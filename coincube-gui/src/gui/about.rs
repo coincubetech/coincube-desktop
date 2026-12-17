@@ -1,4 +1,4 @@
-//! App preferences › About: the component versions and the public download
+//! App preferences › About: the component versions and public usage
 //! stats, loaded while the sheet is open. Every request carries an id; a
 //! result whose id is no longer the one this sheet waits for is dropped, so a
 //! closed sheet, a superseded period or an older refresh never lands.
@@ -11,7 +11,7 @@ use std::sync::{
 use coincube_ui::locale::{copy as localized_copy, Text as CopyText};
 use iced::Task;
 
-use crate::app::view::preferences::{About, DownloadStatsView};
+use crate::app::view::preferences::{About, DownloadStatsView, RegisteredAccountsView};
 use crate::daemon::Daemon;
 use crate::services::coincube::{CoincubeClient, DownloadStats, StatsPeriod, TimeseriesPoint};
 
@@ -28,6 +28,7 @@ pub enum AboutMessage {
     DownloadStats(u64, Result<DownloadStats, String>),
     Today(u64, Result<u32, String>),
     Timeseries(u64, Result<Vec<TimeseriesPoint>, String>),
+    RegisteredAccounts(u64, Result<Vec<TimeseriesPoint>, String>),
 }
 
 #[derive(Default)]
@@ -47,7 +48,16 @@ struct StatsState {
     stats: Option<DownloadStats>,
     today: Option<u32>,
     timeseries: Option<Vec<TimeseriesPoint>>,
+    registered_accounts: AccountSeries,
     error: Option<String>,
+}
+
+#[derive(Default)]
+enum AccountSeries {
+    #[default]
+    Unavailable,
+    Loading,
+    Loaded(Vec<TimeseriesPoint>),
 }
 
 impl Default for StatsState {
@@ -60,6 +70,7 @@ impl Default for StatsState {
             stats: None,
             today: None,
             timeseries: None,
+            registered_accounts: AccountSeries::Unavailable,
             error: None,
         }
     }
@@ -158,17 +169,31 @@ impl AboutState {
         let period = self.stats.period;
         self.stats.timeseries_request = Some(id);
         self.stats.timeseries = None;
+        self.stats.registered_accounts = AccountSeries::Loading;
         let client = CoincubeClient::new();
-        Task::perform(
-            async move {
-                client
-                    .fetch_timeseries(period)
-                    .await
-                    .map(|response| response.points)
-                    .map_err(|e| e.to_string())
-            },
-            move |result| AboutMessage::Timeseries(id, result),
-        )
+        let accounts_client = client.clone();
+        Task::batch([
+            Task::perform(
+                async move {
+                    client
+                        .fetch_timeseries(period)
+                        .await
+                        .map(|response| response.points)
+                        .map_err(|e| e.to_string())
+                },
+                move |result| AboutMessage::Timeseries(id, result),
+            ),
+            Task::perform(
+                async move {
+                    accounts_client
+                        .fetch_registered_accounts_timeseries(period)
+                        .await
+                        .map(|response| response.points)
+                        .map_err(|e| e.to_string())
+                },
+                move |result| AboutMessage::RegisteredAccounts(id, result),
+            ),
+        ])
     }
 
     pub fn apply(&mut self, message: AboutMessage) {
@@ -209,6 +234,17 @@ impl AboutState {
                     }
                 }
             }
+            AboutMessage::RegisteredAccounts(id, result)
+                if self.stats.timeseries_request == Some(id) =>
+            {
+                self.stats.registered_accounts = match result {
+                    Ok(points) => AccountSeries::Loaded(points),
+                    Err(error) => {
+                        tracing::warn!("Registered Connect account series unavailable: {error}");
+                        AccountSeries::Unavailable
+                    }
+                };
+            }
             _ => {}
         }
     }
@@ -226,6 +262,11 @@ impl AboutState {
                 stats: stats.stats.as_ref(),
                 today: stats.today,
                 timeseries: stats.timeseries.as_deref(),
+                registered_accounts: match &stats.registered_accounts {
+                    AccountSeries::Unavailable => RegisteredAccountsView::Unavailable,
+                    AccountSeries::Loading => RegisteredAccountsView::Loading,
+                    AccountSeries::Loaded(points) => RegisteredAccountsView::Loaded(points),
+                },
                 period: stats.period,
                 loading: stats.pending > 0 || timeseries_loading,
                 error: stats.error.as_deref(),
@@ -272,6 +313,42 @@ mod tests {
             AboutState::default().view().download_stats.period,
             StatsPeriod::Year
         );
+    }
+
+    #[test]
+    fn account_history_ignores_stale_periods_and_survives_download_errors() {
+        let mut about = AboutState::default();
+        let _ = about.select_period(StatsPeriod::Week);
+        let stale = about.stats.timeseries_request.unwrap();
+        let _ = about.select_period(StatsPeriod::Month);
+        let current = about.stats.timeseries_request.unwrap();
+
+        about.apply(AboutMessage::RegisteredAccounts(
+            stale,
+            Ok(vec![TimeseriesPoint {
+                date: "2026-12-01".into(),
+                count: 100,
+            }]),
+        ));
+        assert!(matches!(
+            about.view().download_stats.registered_accounts,
+            RegisteredAccountsView::Loading
+        ));
+
+        about.apply(AboutMessage::Timeseries(current, Err("Offline".into())));
+        about.apply(AboutMessage::RegisteredAccounts(
+            current,
+            Ok(vec![TimeseriesPoint {
+                date: "2026-12-16".into(),
+                count: 412,
+            }]),
+        ));
+        let stats = about.view().download_stats;
+        assert_eq!(stats.error, Some("Offline"));
+        assert!(matches!(
+            stats.registered_accounts,
+            RegisteredAccountsView::Loaded([point]) if point.count == 412
+        ));
     }
 
     #[test]

@@ -4190,11 +4190,12 @@ mod renewal_banner_tests {
     }
 
     #[test]
-    fn recovery_kit_allowance_follows_cube_limit() {
+    fn recovery_kit_allowance_follows_kit_limit() {
         use billing::FeatureValue::Included;
         let mut account = dashboard_panel();
         let mut features = billing_v2_features();
-        // The server's bullet lags the entitlement (7 vs 10 Cubes).
+        // The server's bullet lags the entitlement (7 vs Estate's 10 kits;
+        // the fixture omits recoveryKitLimit, so the plan default applies).
         features
             .plans
             .iter_mut()
@@ -4205,7 +4206,10 @@ mod renewal_banner_tests {
         account.features = Some(features);
         account.plan = Some(plan(PlanTier::Estate, PlanStatus::Active, None));
         let rows = billing::account_feature_rows(&account);
-        assert!(rows.contains(&("Cube Recovery Kit (up to 10)".to_string(), Included)));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 10 per network)".to_string(),
+            Included
+        )));
         assert!(!rows.iter().any(|(n, _)| n.contains("up to 7")));
     }
 
