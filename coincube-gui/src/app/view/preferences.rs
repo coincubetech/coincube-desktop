@@ -1118,10 +1118,7 @@ fn download_stats_page<'a>(stats: DownloadStatsView<'a>) -> Element<'a, Message>
         Message::FocusAction,
     )
     .compact()
-    .on_press_maybe(
-        (!stats.loading && !matches!(stats.registered_accounts, RegisteredAccountsView::Loading))
-            .then_some(Message::Action(Action::RefreshDownloadStats)),
-    );
+    .on_press_maybe((!stats.loading).then_some(Message::Action(Action::RefreshDownloadStats)));
     let mut column = Column::new()
         .push(
             Row::new()
@@ -1631,6 +1628,31 @@ mod tests {
         assert!(view.contains("102"));
         assert!(view.contains("Registered Connect accounts"));
         assert!(view.contains("412"));
+    }
+
+    #[test]
+    fn about_can_retry_installer_stats_while_registered_accounts_load() {
+        use crate::app::view::shared::landing::capture;
+
+        let about = About {
+            download_stats: DownloadStatsView {
+                registered_accounts: RegisteredAccountsView::Loading,
+                error: Some("Installer stats request failed"),
+                ..DownloadStatsView::default()
+            },
+            ..About::default()
+        };
+
+        let messages = capture::click_text(
+            about_page(AboutPage::DownloadStats, about),
+            "Refresh",
+            0,
+            (1024, 1000),
+        );
+
+        assert!(messages
+            .iter()
+            .any(|message| matches!(message, Message::Action(Action::RefreshDownloadStats))));
     }
 
     fn renderer() -> iced::Renderer {
