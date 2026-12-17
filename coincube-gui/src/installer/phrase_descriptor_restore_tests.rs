@@ -1011,3 +1011,78 @@ fn recovery_only_phrase_does_not_claim_primary_or_no_keys() {
     assert!(review.device_line().contains("primary spending keys"));
     assert!(review.recovery_lines()[0].contains("this device can spend alone"));
 }
+
+#[tokio::test]
+async fn failed_descriptor_file_load_clears_prior_valid_descriptor_and_blocks_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut installer = installer(&root);
+
+    enter_phrase(&mut installer);
+    assert_eq!(installer.current, 1);
+    drop(installer.update(Message::DefineDescriptor(
+        message::DefineDescriptor::DescriptorFileLoaded(Ok((
+            "coincube-4qv8r2ns.txt".into(),
+            fixture.to_string(),
+        ))),
+    )));
+    drop(installer.update(Message::DefineDescriptor(
+        message::DefineDescriptor::DescriptorFileLoaded(Err("invalid utf-8".into())),
+    )));
+
+    let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+    assert!(
+        labels.iter().any(|l| l.contains("Couldn't open that file")),
+        "{:?}",
+        labels
+    );
+    assert!(
+        !labels.iter().any(|l| l == "coincube-4qv8r2ns.txt"),
+        "stale file card must be cleared: {:?}",
+        labels
+    );
+    assert!(
+        !labels.iter().any(|l| l == "Signs here"),
+        "stale review must be cleared: {:?}",
+        labels
+    );
+
+    drop(installer.update(Message::Next));
+    assert_eq!(
+        installer.current, 1,
+        "Continue must stay locked after a failed file load"
+    );
+    assert!(installer.context.descriptor.is_none());
+}
+
+#[tokio::test]
+async fn phrase_descriptor_spanish_step_titles_are_translated() {
+    use coincube_ui::locale::{render_in, Language};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    let name_step = installer.steps.len() - 2;
+    installer.current = name_step;
+    installer.steps[name_step].load_context(&installer.context);
+
+    let view = render_in(Language::Spanish, || installer.view());
+    let labels = crate::home::restore_frame::rendered_labels(view).await;
+    assert!(
+        labels.iter().any(|l| l == "Ponle nombre al Cube"),
+        "{:?}",
+        labels
+    );
+    assert!(
+        !labels.iter().any(|l| l == "Name the Cube"),
+        "English heading leaked: {:?}",
+        labels
+    );
+    assert_eq!(
+        render_in(Language::Spanish, || coincube_ui::locale::copy(
+            "Choose descriptor file"
+        )),
+        "Elegir archivo de descriptor"
+    );
+}

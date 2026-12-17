@@ -165,6 +165,9 @@ impl ImportDescriptor {
             }
             message::DefineDescriptor::DescriptorFileLoaded(Err(e)) => {
                 tracing::warn!("Could not read the chosen descriptor file: {e}");
+                self.phrase.file_name = None;
+                self.imported_descriptor.value.clear();
+                self.review_phrase_descriptor();
                 self.phrase.file_error = Some(localized_format!(
                     "Couldn't open that file. Choose the descriptor's .txt file, for example coincube-jz5sm0xn.txt.",
                     "No se pudo abrir ese archivo. Elige el archivo .txt del descriptor, por ejemplo coincube-jz5sm0xn.txt."

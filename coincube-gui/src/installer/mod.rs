@@ -2085,15 +2085,6 @@ impl Installer {
                     leave(RestoreDestination::KitFile, path != RestorePath::KitFile),
                 )
             }))
-            .push_maybe(
-                crate::feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED.then(|| {
-                    restore_frame::nav_action(
-                        localized_copy("Recover with phone"),
-                        path == RestorePath::Phone,
-                        leave(RestoreDestination::Phone, path != RestorePath::Phone),
-                    )
-                }),
-            )
             .push_maybe((!chain.is_blake2b()).then(|| {
                 restore_frame::nav_action(
                     localized_copy("Phrase and descriptor"),
@@ -2103,7 +2094,16 @@ impl Installer {
                         path != RestorePath::PhraseAndDescriptor,
                     ),
                 )
-            }));
+            }))
+            .push_maybe(
+                crate::feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED.then(|| {
+                    restore_frame::nav_action(
+                        localized_copy("Recover with phone"),
+                        path == RestorePath::Phone,
+                        leave(RestoreDestination::Phone, path != RestorePath::Phone),
+                    )
+                }),
+            );
         let body = iced::widget::scrollable(
             Column::new()
                 .spacing(20)
