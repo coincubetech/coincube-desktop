@@ -413,7 +413,9 @@ impl SparkClient {
     ) -> Result<Self, SparkClientError> {
         if config.api_key.is_empty() {
             return Err(SparkClientError::Config(
-                "Spark SDK API key is empty — set BREEZ_API_KEY at build time".to_string(),
+                "no Breez API key: set BREEZ_API_KEY, or ship a breez-api-key file \
+                 beside the application"
+                    .to_string(),
             ));
         }
 

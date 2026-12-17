@@ -1,0 +1,215 @@
+name: Linux reproducibility check
+
+# Builds the Linux release binaries twice, from two checkouts at different
+# paths on two runners, with the release recipe (contrib/release/linux/build.sh
+# and package.sh), and compares the results byte for byte. On a mismatch it
+# uploads both builds and a diffoscope report of every file that differs.
+#
+# It is expected to fail for now: C sources and the host toolchain still leak
+# into the binaries until the build moves into a pinned container. Each
+# report is the to-do list for the next fix. A pass here means two builds on
+# the same runner image matched; it says nothing yet about a rebuild on a
+# different machine, and it does not by itself make a release reproducible.
+#
+# Manual only. It never sees the Breez API key: the binaries carry none, and
+# the tarball is packaged without the key file (--no-key).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, branch or tag to build (empty for the branch the run was started on)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TARGET: x86_64-unknown-linux-gnu
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.leg }}
+    if: github.repository == 'coincubetech/coincube-desktop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Different depths and names, so a leaked checkout path shows up as
+          # a difference instead of matching by coincidence.
+          - leg: a
+            path: build-a/coincube-desktop
+          - leg: b
+            path: elsewhere/a-longer-checkout-path/cc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          path: ${{ matrix.path }}
+          persist-credentials: false
+
+      # Same reclaim as the release job: two LTO'd minimal-profile builds (gui
+      # and Spark bridge) do not fit in ubuntu-latest's free space otherwise.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.97.1
+          targets: ${{ env.TARGET }}
+
+      # The same packages the release job installs. Unpinned, like there: two
+      # legs of one run normally get the same versions, a later rebuild may not.
+      - name: Install Linux dependencies
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config protobuf-compiler libdbus-1-dev libwebkit2gtk-4.1-dev
+
+      - name: Build
+        working-directory: ${{ matrix.path }}
+        env:
+          BREEZ_API_KEY: ""
+        run: contrib/release/linux/build.sh "$TARGET"
+
+      - name: Package without the key file
+        working-directory: ${{ matrix.path }}
+        run: contrib/release/linux/package.sh "$TARGET" check --no-key
+
+      - name: Collect build
+        working-directory: ${{ matrix.path }}
+        run: |
+          out="$GITHUB_WORKSPACE/repro-${{ matrix.leg }}"
+          mkdir -p "$out"
+          cp "target/$TARGET/minimal/coincube" "target/$TARGET/minimal/coincube-mcp" \
+             "coincube-spark-bridge/target/$TARGET/minimal/coincube-spark-bridge" \
+             "coincube-desktop-check-$TARGET.tar.gz" "$out/"
+          {
+            echo "commit $(git rev-parse HEAD)"
+            echo "checkout $(pwd -P)"
+            echo "SOURCE_DATE_EPOCH $(git show -s --format=%ct HEAD)"
+            echo "runner $ImageOS $ImageVersion"
+            rustc --version
+            cc --version | head -1
+            protoc --version
+            dpkg-query -W -f '${Package} ${Version}\n' libc6 gcc binutils libssl-dev protobuf-compiler 2>/dev/null || true
+          } > "$out/build-info.txt"
+          cat "$out/build-info.txt"
+          (cd "$out" && sha256sum coincube coincube-mcp coincube-spark-bridge "coincube-desktop-check-$TARGET.tar.gz")
+
+      - name: Upload build
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: repro-build-${{ matrix.leg }}
+          path: repro-${{ matrix.leg }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    name: Compare builds
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Download build a
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: repro-build-a
+          path: a
+
+      - name: Download build b
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: repro-build-b
+          path: b
+
+      - name: Compare
+        id: compare
+        run: |
+          set -u
+          ca=$(sed -n 's/^commit //p' a/build-info.txt)
+          cb=$(sed -n 's/^commit //p' b/build-info.txt)
+          [ -n "$ca" ] && [ "$ca" = "$cb" ] || { echo "::error::the legs built different commits ($ca, $cb)"; exit 1; }
+          differ=()
+          {
+            echo "## Linux reproducibility check at \`$ca\`"
+            echo
+            echo "| File | Build a | Build b | |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in coincube coincube-mcp coincube-spark-bridge "coincube-desktop-check-$TARGET.tar.gz"; do
+            ha=$(sha256sum "a/$f" | cut -d' ' -f1)
+            hb=$(sha256sum "b/$f" | cut -d' ' -f1)
+            if [ "$ha" = "$hb" ]; then verdict=match; else verdict="**differs**"; differ+=("$f"); fi
+            echo "| \`$f\` | \`${ha:0:16}\` | \`${hb:0:16}\` | $verdict |" >> "$GITHUB_STEP_SUMMARY"
+            echo "$f: $ha $hb $verdict"
+          done
+          echo "differ=${differ[*]}" >> "$GITHUB_OUTPUT"
+          if [ "${#differ[@]}" -eq 0 ]; then
+            echo >> "$GITHUB_STEP_SUMMARY"
+            echo "All files match." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Install diffoscope
+        if: steps.compare.outputs.differ != ''
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends diffoscope binutils xz-utils
+
+      # Best effort: a diffoscope error or timeout on one file must not cost the
+      # other files their reports, nor stop the upload below. Each file gets
+      # 20 minutes; status 1 means "differences found", which is the point.
+      - name: Diffoscope report
+        if: steps.compare.outputs.differ != ''
+        continue-on-error: true
+        timeout-minutes: 70
+        env:
+          DIFFER: ${{ steps.compare.outputs.differ }}
+        run: |
+          mkdir -p report
+          cp a/build-info.txt report/build-info-a.txt
+          cp b/build-info.txt report/build-info-b.txt
+          for f in $DIFFER; do
+            # The tarball repeats the binaries; when one of them already
+            # differs, its report says the same at the cost of a second run.
+            if [ "$f" = "coincube-desktop-check-$TARGET.tar.gz" ] && [ "$DIFFER" != "$f" ]; then
+              echo "### $f (skipped: a binary inside it already differs)" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            status=0
+            timeout 20m diffoscope --max-report-size 104857600 --max-text-report-size 10485760 \
+              --html "report/$f.html" --text "report/$f.txt" "a/$f" "b/$f" || status=$?
+            case $status in
+              1) note="differences found" ;;
+              124) note="diffoscope timed out after 20 minutes" ;;
+              *) note="diffoscope exited with status $status" ;;
+            esac
+            {
+              echo "### $f ($note)"
+              echo '```'
+              if [ -s "report/$f.txt" ]; then head -c 20000 "report/$f.txt"; else echo "(no text report)"; fi
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload both builds and the report
+        if: ${{ !cancelled() && steps.compare.outputs.differ != '' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: repro-mismatch-report
+          path: |
+            report/
+            a/
+            b/
+          retention-days: 30
+
+      - name: Fail on mismatch
+        if: ${{ !cancelled() && steps.compare.outputs.differ != '' }}
+        env:
+          DIFFER: ${{ steps.compare.outputs.differ }}
+        run: |
+          echo "::error::not reproducible: $DIFFER (see the repro-mismatch-report artifact)"
+          exit 1
