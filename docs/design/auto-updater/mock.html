@@ -586,7 +586,7 @@ const V = {
     quiet:ui=>'Background check running. Nothing is drawn here.',
     status:ui=>({t:'acc', i:'spin', tx:'Checking for updates…'}),
     ctl:ui=>btn('Checking…', {disabled:true, primary:true}),
-    notes:ui=>[['Top bar','Nothing, ever, while checking.'],['Settings','Same line as a manual check if About happens to be open; otherwise nobody sees it.'],['On failure','Silent. Only the “Last checked” date in About shows it.']]},
+    notes:ui=>[['Top bar','Nothing, ever, while checking.'],['Settings','Same line as a manual check if About happens to be open; otherwise nobody sees it.'],['On failure','Silent. Existing offline or Updated status stays; from Up to date only the “Last checked” date in About shows it.']]},
   autooff:{
     status:ui=>({t:'muted', i:'info', tx:`Automatic checks are off. Last checked ${ui.lastChecked}.`}),
     ctl:ui=>btn('Check for updates', {do:'check', primary:true}),
@@ -606,7 +606,7 @@ const V = {
     navDot:true,
     notes:ui=>[['Top bar','Chip “Update available” with the download icon in accent. Panel shows version, size, three highlights, release notes link, Download and Not now.'],['Settings','Status line, primary “Download update”, highlights below. About in the left menu gets the accent dot.'],['Not now','Hides the chip until the next launch or 24 hours, whichever comes first. A newer version found by the daily check also brings it back. About keeps showing the update.'],['Never','Downloads or installs on its own.']]},
   downloading:{
-    chip:ui=>({cls:'', i:'down', label:'Updating', meta:PCT+'%', p:PCT, aria:`Downloading COINCUBE ${nv(ui)}, ${PCT} percent`}),
+    chip:ui=>({cls:'', i:'down', label:'Updating', meta:PCT+'%', p:PCT, aria:`Downloading COINCUBE ${nv(ui)}`}),
     pop:ui=>`<h4 id="pt">Downloading COINCUBE ${nv(ui)}</h4>
       ${progress()}
       <div class="progl"><span>${mb(got(ui))} of ${mb(size(ui))}</span><span>${F.download.timeLeft}</span></div>
@@ -752,6 +752,7 @@ function select(ui, id, variant){
   ui.file = FILE_AT[id] || 'none';
   ui.lastChecked = F.clock[sf.lastChecked||'checkedNow'];
   ui.origin = id==='manual' ? 'manual' : id==='background' ? 'background' : null;
+  ui.prevState = null;
   const vs = variantsOf(id);
   if(vs) applyVariant(ui, vs.some(o => o.id===variant) ? variant : vs[0].id);
   ui.note = 'Fixture: '+fixtureId(ui);
@@ -805,21 +806,31 @@ function found(ui){
 }
 function finishCheck(ui){
   const manual = ui.origin==='manual';
+  const prev = ui.prevState;
   ui.origin = null;
+  ui.prevState = null;
   if(ui.env.network==='offline'){
-    if(manual){ ui.state = 'offline'; ui.note = 'Manual check failed: the update server was not reachable.'; }
-    else { ui.state = 'idle'; ui.note = 'Background check failed silently. Only the last-checked date shows it.'; }
+    if(manual){ ui.state = 'offline'; ui.toast = false; ui.note = 'Manual check failed: the update server was not reachable.'; }
+    else {
+      ui.state = (prev==='offline' || prev==='updated') ? prev : 'idle';
+      ui.note = prev==='offline'
+        ? 'Background check failed silently. The offline error and last-checked date stay.'
+        : prev==='updated'
+          ? 'Background check failed silently. The Updated status stays.'
+          : 'Background check failed silently. Only the last-checked date shows it.';
+    }
     return ui;
   }
   ui.lastChecked = F.clock.checkedNow;
   const m = manifestOffer(ui);
   if(m){
     ui.offered = m;
+    ui.toast = false;
     found(ui);
     ui.open = {L:manual, C:false};
     ui.note = (manual?'Manual':'Background')+' check found COINCUBE '+m.version+'.';
   } else {
-    ui.state = ui.auto ? 'idle' : 'autooff';
+    ui.state = (!manual && prev==='updated') ? 'updated' : (ui.auto ? 'idle' : 'autooff');
     ui.note = (manual?'Manual':'Background')+' check found nothing newer.';
   }
   return ui;
@@ -917,8 +928,11 @@ function dispatch(ui, a){
     }
     case 'toggleAuto':
       ui.auto = !!a.on;
-      if(!ui.auto && (s==='idle' || s==='background')){ ui.state = 'autooff'; ui.origin = null; }
-      if(!ui.auto && ui.origin==='background') ui.origin = null;
+      if(!ui.auto && (s==='idle' || s==='background')){
+        ui.state = (s==='background' && (ui.prevState==='offline' || ui.prevState==='updated')) ? ui.prevState : 'autooff';
+        ui.origin = null; ui.prevState = null;
+      }
+      if(!ui.auto && ui.origin==='background'){ ui.origin = null; ui.prevState = null; }
       if(ui.auto && s==='autooff') ui.state = 'idle';
       ui.note = 'Automatic checks are '+(ui.auto?'on':'off')+'.';
       return ui;
@@ -931,7 +945,7 @@ function dispatch(ui, a){
         return ui;
       }
       if(['idle','autooff','updated','offline'].indexOf(s)<0) return reject(ui, 'Check for updates is not offered in this state.');
-      ui.state = 'manual'; ui.origin = 'manual'; ui.toast = false; ui.note = 'Manual check started.';
+      ui.state = 'manual'; ui.origin = 'manual'; ui.prevState = null; ui.toast = false; ui.note = 'Manual check started.';
       return ui;
     case 'backgroundCheck':
       if(!ui.auto) return reject(ui, 'Automatic checks are off, so no background check runs.');
@@ -947,8 +961,9 @@ function dispatch(ui, a){
         ui.origin = 'background'; ui.note = 'Daily check started. Nothing is drawn while it runs; Next event plays its answer.';
         return ui;
       }
+      if(s==='manual' || s==='background') return reject(ui, 'A check is already running.');
       if(['idle','updated','offline'].indexOf(s)<0) return reject(ui, 'A background check does not start while an update is downloading, staged or installing.');
-      ui.state = 'background'; ui.origin = 'background'; ui.toast = false; ui.note = 'Background check started. The top bar shows nothing.';
+      ui.prevState = s; ui.state = 'background'; ui.origin = 'background'; ui.note = 'Background check started. The top bar shows nothing.';
       return ui;
 
     case 'download':
@@ -1018,7 +1033,7 @@ function dispatch(ui, a){
       else if(s==='readonly'){ ui.origin = null; ui.note = 'Quit and reopened.'+(ui.dismissed?' The chip stays hidden until a newer version appears.':' Nothing changed.'); }
       else if(s==='updated'){ ui.state = 'idle'; ui.toast = false; ui.note = 'Quit and reopened. The Updated toast shows once only.'; }
       else if(s==='verifyfail'){ ui.origin = null; ui.note = 'Quit and reopened. The warning stays and nothing is on disk; '+(canRetry(ui)?'Download again is still offered.':'the check after startup fetches a fresh manifest.'); }
-      else if(s==='manual' || s==='background'){ ui.state = ui.auto?'idle':'autooff'; ui.origin = null; ui.note = 'Quit and reopened. The check was dropped.'; }
+      else if(s==='manual' || s==='background'){ ui.state = ui.auto?'idle':'autooff'; ui.origin = null; ui.prevState = null; ui.toast = false; ui.note = 'Quit and reopened. The check was dropped.'; }
       else ui.note = 'Quit and reopened. Nothing changed.';
       return ui;
 

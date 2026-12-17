@@ -49,6 +49,7 @@ Checks: manual and silent background
   ok    manual check offline: result stays in About with Try again; no chip; last-check date unchanged
   ok    background check is silent while running and opens no panel when it finds a release
   ok    failed background check is silent: no chip, no offline state, only the stale date
+  ok    failed background check from offline or updated preserves that status and the Updated toast
   ok    automatic checks off: no background check runs; manual check still works; toggle returns to idle
 
 Update available and remind later
@@ -62,6 +63,7 @@ Update available and remind later
 
 Download, cancel and offline retry
   ok    download runs in the background with progress on the chip and in About
+  ok    downloading chip accessible name omits percentages; progress bars carry aria-valuenow
   ok    Cancel download: one click, no confirmation, partial file deleted, back to available
   ok    connection drops mid-download: paused in warn tone, file kept, resumes by itself or on request
   ok    quitting during a download discards it; the next launch starts from available
@@ -126,4 +128,4 @@ Spec sections
   ok    README records placement, platform guidance, proposals and open questions
   ok    signature scheme is not hardcoded to Ed25519 outside Open questions
 
-All 100 checks passed.
+All 102 checks passed.
