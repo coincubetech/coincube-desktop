@@ -158,6 +158,10 @@ pub enum Message {
     Menu(Menu),
     /// Show the Launcher while keeping this Cube's session in its App tab.
     OpenLauncher,
+    /// Open the Launcher's Create Cube flow while keeping this Cube's session
+    /// open, so a legacy Taproot Vault can migrate to a new P2WSH Vault in its
+    /// own Cube (CDSK-54).
+    MigrateToP2wshVault,
     /// Open installation-wide preferences above the retained Cube.
     OpenAppPreferences,
     /// Lock through the tab's secure lifecycle, then show the Launcher.

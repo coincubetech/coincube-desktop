@@ -102,7 +102,7 @@ pub fn spend_view<'a>(
                 signature_unsaved,
                 identities,
                 psbt::BodyMode::Review {
-                    allow_signing: !mcp_review,
+                    allow_signing: !mcp_review && !save_blocked,
                 },
             ))
             .push(if saved {

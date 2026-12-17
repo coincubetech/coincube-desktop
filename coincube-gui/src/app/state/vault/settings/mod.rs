@@ -89,6 +89,7 @@ impl State for SettingsState {
             message,
             Message::DeviceRegistered { .. }
                 | Message::WalletUpdated(_)
+                | Message::QuantumReadiness(_)
                 | Message::View(view::Message::Close)
         ) {
             if let Message::WalletUpdated(Ok(wallet)) = &message {

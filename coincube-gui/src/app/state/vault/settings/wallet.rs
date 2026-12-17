@@ -232,6 +232,12 @@ impl State for WalletSettingsState {
                 };
             }
             Message::WalletUpdated(res) => return self.apply_wallet_update(daemon, cache, res),
+            Message::QuantumReadiness(result) => {
+                if let Some(quantum) = self.quantum.as_mut() {
+                    quantum.apply(result);
+                }
+                return Task::none();
+            }
             Message::View(view::Message::Close) => {
                 self.modal = Modal::None;
                 return Task::none();
@@ -324,12 +330,6 @@ impl State for WalletSettingsState {
             Message::View(view::Message::Settings(
                 view::SettingsMessage::ExportEncryptedDescriptor,
             )) => self.launch_encrypted_descriptor_export(daemon),
-            Message::QuantumReadiness(result) => {
-                if let Some(quantum) = self.quantum.as_mut() {
-                    quantum.apply(result);
-                }
-                Task::none()
-            }
             Message::View(view::Message::Settings(
                 view::SettingsMessage::RetryQuantumReadiness,
             )) => self.load_quantum_readiness(daemon),
@@ -1019,6 +1019,16 @@ mod chain_tests {
         );
         assert!(retry.units() > 0);
         assert!(draw(&state).contains("Checking…"));
+        // Even if the daemon is temporarily absent when an in-flight readiness
+        // fetch settles, the result must still clear `in_flight` and surface
+        // Retry instead of staying stuck on "Checking…".
+        drop(state.update(
+            None,
+            &cache,
+            Message::QuantumReadiness(Err(Error::Unexpected("daemon restarting".into()))),
+        ));
+        assert!(draw(&state).contains("Couldn't check this Vault's coins"));
+        assert!(!draw(&state).contains("Checking…"));
     }
 
     /// The Vault name field says what happened: not saved yet while typed,

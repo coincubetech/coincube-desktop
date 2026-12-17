@@ -1639,6 +1639,9 @@ pub enum Message {
     /// Show the Launcher without discarding this App session. The pane owns
     /// the tab switch, so this is bubbled up rather than handled here.
     OpenLauncher,
+    /// Open the Launcher's Create Cube form without discarding this App
+    /// session, for migrating a legacy Taproot Vault to a new P2WSH Vault.
+    MigrateToP2wshVault,
     OpenAppPreferences(PreferencesSource),
     /// The Launcher dock's network activity source. The GUI saves it only
     /// while the sending tab is still showing the Launcher.
@@ -4776,6 +4779,9 @@ impl Tab {
             app::Message::View(app::view::Message::ToggleTheme) => Task::done(Message::ToggleTheme),
             app::Message::View(app::view::Message::OpenLauncher) => {
                 Task::done(Message::OpenLauncher)
+            }
+            app::Message::View(app::view::Message::MigrateToP2wshVault) => {
+                Task::done(Message::MigrateToP2wshVault)
             }
             app::Message::View(app::view::Message::OpenAppPreferences) => Task::done(
                 Message::OpenAppPreferences(PreferencesSource::App(self.app_generation)),

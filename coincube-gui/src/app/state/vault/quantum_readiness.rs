@@ -289,7 +289,7 @@ impl PanelAction {
                 Some(SettingsOption::Node),
             ))),
             Self::Retry => view::Message::Settings(view::SettingsMessage::RetryQuantumReadiness),
-            Self::CreateP2wshVault => view::Message::SetupVault,
+            Self::CreateP2wshVault => view::Message::MigrateToP2wshVault,
         }
     }
 }
@@ -413,7 +413,9 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
         steps: [
             (
                 localized_copy("Create the new Vault"),
-                localized_copy("Same keys or new ones. P2WSH is selected for you."),
+                localized_copy(
+                    "Start a new Cube with the same keys or new ones. P2WSH is selected for you.",
+                ),
             ),
             (
                 localized_copy("Send your coins to it"),
@@ -421,7 +423,7 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
             ),
             (
                 localized_copy("Keep this Vault for history"),
-                localized_copy("It stays in this Cube, read-only once it's empty."),
+                localized_copy("Your old Cube stays in your Cubes list, read-only once it's empty."),
             ),
         ],
         action: PanelAction::CreateP2wshVault,
@@ -538,20 +540,34 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
                 status_text: localized_copy("No reuse").into(),
                 action: None,
             },
+            1 => PanelRow {
+                label: localized_copy("Receive and change addresses"),
+                tag: None,
+                description: Some(
+                    localized_copy(
+                        "1 address received more than one payment. New payments always get a new address.",
+                    )
+                    .into(),
+                ),
+                value: None,
+                status: Status::Warn,
+                status_text: localized_copy("1 address reused").into(),
+                action: Some(PanelAction::ShowInCoins),
+            },
             reused => PanelRow {
                 label: localized_copy("Receive and change addresses"),
                 tag: None,
                 description: Some(localized_format!(
-                    "{} received more than one payment. New payments always get a new address.",
-                    "{} recibieron más de un pago. Los pagos nuevos siempre usan una dirección nueva.",
-                    plural(reused, "address", "addresses")
+                    "{} addresses received more than one payment. New payments always get a new address.",
+                    "{} direcciones recibieron más de un pago. Los pagos nuevos siempre usan una dirección nueva.",
+                    reused
                 )),
                 value: None,
                 status: Status::Warn,
                 status_text: localized_format!(
-                    "{} reused",
-                    "{} reutilizadas",
-                    plural(reused, "address", "addresses")
+                    "{} addresses reused",
+                    "{} direcciones reutilizadas",
+                    reused
                 ),
                 action: Some(PanelAction::ShowInCoins),
             },
@@ -625,14 +641,22 @@ pub fn build_panel(script: ScriptKind, off_chain: OffChainScope, fetch: &Fetch) 
                     .map(|coin| coin.outpoint)
                     .collect();
                 let addresses = scripts.len() as u64;
+                let description = if addresses == 1 {
+                    localized_copy(
+                        "On 1 address that has already been spent from, so its public keys are on the blockchain. Move them to a new address in this Vault to hide the keys again.",
+                    )
+                    .into()
+                } else {
+                    localized_format!(
+                        "On {} addresses that have already been spent from, so their public keys are on the blockchain. Move them to a new address in this Vault to hide the keys again.",
+                        "En {} direcciones desde las que ya se ha gastado, así que sus claves públicas están en la cadena de bloques. Muévelas a una dirección nueva de este Vault para volver a ocultar las claves.",
+                        addresses
+                    )
+                };
                 PanelRow {
                     label: localized_copy("Exposed unspent balance"),
                     tag: None,
-                    description: Some(localized_format!(
-                        "On {} that have already been spent from, so their public keys are on the blockchain. Move them to a new address in this Vault to hide the keys again.",
-                        "En {} desde las que ya se ha gastado, así que sus claves públicas están en la cadena de bloques. Muévelas a una dirección nueva de este Vault para volver a ocultar las claves.",
-                        plural(addresses, "address", "addresses")
-                    )),
+                    description: Some(description),
                     value: Some(format_btc(*amount_sat)),
                     status: Status::Warn,
                     status_text: format!(
@@ -841,6 +865,11 @@ pub(crate) mod tests {
         assert_eq!(exposed.value.as_deref(), Some("0.04210000 BTC"));
         assert_eq!(exposed.status, Status::Warn);
         assert_eq!(exposed.status_text, "2 coins · 1 address");
+        assert!(exposed
+            .description
+            .as_deref()
+            .unwrap()
+            .starts_with("On 1 address that has already been spent from"));
         assert_eq!(
             exposed.action,
             Some(PanelAction::Sweep(vec![
@@ -1016,7 +1045,7 @@ pub(crate) mod tests {
         assert!(migration.action.is_primary());
         assert!(matches!(
             migration.action.message(),
-            view::Message::SetupVault
+            view::Message::MigrateToP2wshVault
         ));
         let clicked = crate::app::view::shared::landing::capture::activate(
             crate::app::view::vault::quantum_readiness::group(build_panel(
@@ -1032,7 +1061,7 @@ pub(crate) mod tests {
         );
         assert!(clicked
             .iter()
-            .any(|message| matches!(message, view::Message::SetupVault)));
+            .any(|message| matches!(message, view::Message::MigrateToP2wshVault)));
         // New Vaults are P2WSH by policy: the wizard the CTA opens cannot
         // build another Taproot Vault.
         use crate::installer::creation::validate_descriptor;

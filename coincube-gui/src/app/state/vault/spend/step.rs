@@ -2370,8 +2370,8 @@ impl Step for SaveSpend {
 }
 
 impl SaveSpend {
-    /// The gate's own messages, and a Save it still holds back. `None` lets
-    /// the message through to the proposal.
+    /// The gate's own messages, and any Save/Sign/Broadcast it still holds
+    /// back. `None` lets the message through to the proposal.
     fn update_residual_gate(&mut self, message: &Message) -> Option<Task<Message>> {
         let saved = self.spend.as_ref().is_some_and(|(state, _)| state.saved);
         let gate = self.residual.as_mut().filter(|_| !saved)?;
@@ -2392,11 +2392,17 @@ impl SaveSpend {
                     )),
                 )
             }
-            Message::View(view::Message::Spend(view::SpendTxMessage::Save))
-                if gate.blocks_save() =>
-            {
-                Some(Task::none())
-            }
+            Message::View(view::Message::Spend(
+                view::SpendTxMessage::Save
+                | view::SpendTxMessage::Sign
+                | view::SpendTxMessage::SelectKeychainSigner(_)
+                | view::SpendTxMessage::RequestFromEveryone
+                | view::SpendTxMessage::SelectMasterSigner
+                | view::SpendTxMessage::SelectCubeKey(_)
+                | view::SpendTxMessage::SelectBorderWallet(_)
+                | view::SpendTxMessage::SaveSignatureAgain
+                | view::SpendTxMessage::Broadcast,
+            )) if gate.blocks_save() => Some(Task::none()),
             _ => None,
         }
     }
@@ -4764,8 +4770,33 @@ mod tests {
                 coincube_ui::theme::Theme::dark(),
             )
         };
+        let sign_id = view::vault::psbt::action_id(
+            review.spend.as_ref().unwrap().0.action_scope(),
+            "overview.sign",
+        );
         let blocked = draw(&review);
         assert!(blocked.contains("Confirm the warning above to save."));
+        assert!(
+            !blocked.has_focus(sign_id.clone()),
+            "Sign action must be hidden while the residual-exposure gate is unconfirmed"
+        );
+        let fp = coincube_core::miniscript::bitcoin::bip32::Fingerprint::from([1, 2, 3, 4]);
+        for gated in [
+            view::SpendTxMessage::Save,
+            view::SpendTxMessage::Sign,
+            view::SpendTxMessage::SelectKeychainSigner(fp),
+            view::SpendTxMessage::RequestFromEveryone,
+            view::SpendTxMessage::SelectMasterSigner,
+            view::SpendTxMessage::SelectCubeKey(fp),
+            view::SpendTxMessage::SelectBorderWallet(fp),
+            view::SpendTxMessage::SaveSignatureAgain,
+            view::SpendTxMessage::Broadcast,
+        ] {
+            assert!(
+                review.update_residual_gate(&spend_message(gated)).is_some(),
+                "unconfirmed residual gate must block signing, saving, and broadcast"
+            );
+        }
         let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, viewport);
         assert!(!messages
             .iter()
@@ -4773,7 +4804,26 @@ mod tests {
         drop(review.update_residual_gate(&spend_message(
             view::SpendTxMessage::ConfirmResidualExposed(true),
         )));
-        assert!(!draw(&review).contains("Confirm the warning above to save."));
+        let confirmed = draw(&review);
+        assert!(!confirmed.contains("Confirm the warning above to save."));
+        assert!(
+            confirmed.has_focus(sign_id),
+            "Sign action becomes available once the residual-exposure warning is confirmed"
+        );
+        for allowed in [
+            view::SpendTxMessage::Save,
+            view::SpendTxMessage::Sign,
+            view::SpendTxMessage::SelectKeychainSigner(fp),
+            view::SpendTxMessage::RequestFromEveryone,
+            view::SpendTxMessage::Broadcast,
+        ] {
+            assert!(
+                review
+                    .update_residual_gate(&spend_message(allowed))
+                    .is_none(),
+                "confirmed residual gate must let Save/Sign/Broadcast through"
+            );
+        }
         let messages = capture::click_text(review.view(&menu, &cache), "Save", 0, viewport);
         assert!(messages
             .iter()
