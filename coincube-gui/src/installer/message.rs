@@ -201,7 +201,7 @@ pub enum CoincubeConnectMsg {
         result: Result<(), String>,
     },
     OtpEdited(String),
-    OtpVerified(Result<zeroize::Zeroizing<String>, String>),
+    OtpVerified(Result<(zeroize::Zeroizing<String>, u32), String>),
     ResendOtp,
     OtpResent(Result<(), String>),
     Skip,
@@ -530,6 +530,12 @@ pub enum InternalBitcoindMsg {
 pub enum DefineDescriptor {
     ChangeTemplate(context::DescriptorTemplate),
     ImportDescriptor(String),
+    /// Phrase plus descriptor restore: open the file picker.
+    ChooseDescriptorFile,
+    /// The chosen descriptor file's name and contents, or why it couldn't be read.
+    DescriptorFileLoaded(Result<(String, String), String>),
+    /// The file picker was closed without a choice.
+    DescriptorFileCancelled,
     // NOTE: KeysEdit & KeysEdited takes a Vec<coordinate>
     // in order to assign a key to several path from a single
     // modal call
@@ -584,7 +590,7 @@ mod coincube_connect_msg_debug_tests {
 
     #[test]
     fn otp_verified_ok_is_redacted() {
-        let msg = CoincubeConnectMsg::OtpVerified(Ok(Zeroizing::new(CANARY_JWT.to_string())));
+        let msg = CoincubeConnectMsg::OtpVerified(Ok((Zeroizing::new(CANARY_JWT.to_string()), 42)));
         let rendered = format!("{:?}", msg);
         assert!(
             !rendered.contains(CANARY_JWT),

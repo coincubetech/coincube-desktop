@@ -1506,6 +1506,7 @@ impl Step for RecoveryKitRestoreStep {
                 self.client = CoincubeClient::new();
                 self.picker_load += 1;
                 self.jwt = None;
+                self.account_id = None;
                 self.email.value.clear();
                 self.email.valid = false;
                 self.otp = form::Value::default();
@@ -1585,6 +1586,8 @@ impl Step for RecoveryKitRestoreStep {
         // JWT is only present when we went through the successful
         // `Phase::Ready` path above; the `skipped` branch short-circuits
         // before reaching here so we never push a stale/empty JWT.
+        ctx.connect_account_signed_in = true;
+        ctx.connect_account_user_id = self.account_id;
         if let Some(jwt) = &self.jwt {
             // `self.jwt: Option<Zeroizing<String>>` — cloning preserves
             // the wrapper so `Context` carries the scrub-on-drop
@@ -1608,6 +1611,8 @@ impl Step for RecoveryKitRestoreStep {
         // them (idempotent).
         ctx.connect_jwt = None;
         ctx.use_coincube_connect = false;
+        ctx.connect_account_signed_in = false;
+        ctx.connect_account_user_id = None;
     }
 
     fn view<'a>(
