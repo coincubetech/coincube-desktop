@@ -130,13 +130,17 @@ Both workflows run the same five jobs. Only jobs 2 and 4 can request an Azure to
    Authenticode trust, exact publisher name, timestamp and
    `signtool verify /pa /all /v /tw` result.
 3. `windows_package` (no token): re-check the exact signed files and their
-   signatures, then run `cargo wix --no-build` so the signed bytes become the
-   installer payload.
+   signatures, write the `breez-api-key` file from the `BREEZ_API_KEY` secret
+   and check it (`contrib/check_release_key_file.py`: it holds the key and no
+   executable contains it), then run `cargo wix --no-build` so the signed bytes
+   and the key file become the installer payload.
 4. `windows_sign_msi` (signing environment): require exactly the expected MSI,
    sign it, clear the session and verify it.
 5. `windows_verify` (no token): verify the MSI, administratively extract it,
-   require exactly one copy of each executable, installed as siblings, and
-   verify their signatures again **before executing** the companion smoke tests.
+   require exactly one copy of each executable, installed as siblings, check
+   that `breez-api-key` installs beside them, holds the key and appears in no
+   executable, and verify their signatures again **before executing** the
+   companion smoke tests.
    Re-verify the MSI, then stage it. Tagged-release checksum generation waits for
    this job as well as the Linux/macOS builds.
 
@@ -165,7 +169,11 @@ and the run must be restarted from the build.
 Remaining supply-chain exposure in the unprivileged jobs: `windows_build`
 installs unpinned `pillow` and `icnsutil` for the installer icon (as the
 previous workflow did), and the payload check covers executables, not every file
-in the MSI. `cargo-wix` is pinned to 0.3.9. The Linux and macOS release
+in the MSI. The `breez-api-key` file is an unsigned data file created inside
+`windows_package` from the secret, not handed over from an earlier job, so no
+earlier digest covers it: it is bound only by the unsigned-MSI digest from that
+job on, and checked for content by `check_release_key_file.py` there and in
+`windows_verify`. `cargo-wix` is pinned to 0.3.9. The Linux and macOS release
 artifacts are not digest-bound between their build and checksum jobs; that is
 unchanged from the previous workflow.
 The publisher check is an exact, case-sensitive match on the certificate's
@@ -183,7 +191,8 @@ independent. A Windows-less tagged release would need a separately approved
 change to the complete-bundle policy, not an unsigned-signing bypass.
 
 Nightly Windows signing accepts only `master`, including manual dispatch. Release
-Windows signing accepts version tags and requires the tag to match Cargo's version.
+Windows signing accepts only a version tag push (a manual dispatch of the Releases
+workflow is refused before any build) and requires the tag to match Cargo's version.
 PRs and arbitrary branch dispatches cannot enter these signing jobs.
 
 ## 4. Validation and activation checklist

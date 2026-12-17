@@ -22,6 +22,9 @@ on:
       - "coincube-gui/src/services/inheritance/**"
       - "grpc/**"
       - "rust-toolchain.toml"
+      - ".github/actions/load-build-env/**"
+      - "contrib/release/build.env"
+      - "contrib/release/load_build_env.py"
 
     branches:
       - master
@@ -37,9 +40,8 @@ concurrency:
   group: batch-${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'edited' && github.event.changes.base == null && github.run_id || 'candidate' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  COINCUBE_ENABLE_PASSKEY: ${{ vars.COINCUBE_ENABLE_PASSKEY }}
-  COINCUBE_PASSKEY_RP_ID: ${{ vars.COINCUBE_PASSKEY_RP_ID }}
+# Build settings (passkey flags) come from contrib/release/build.env, loaded
+# by the job's `Load build settings` step.
 
 jobs:
   # Explicit package/filter: default workspace members must not determine this
@@ -60,6 +62,10 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.97.1

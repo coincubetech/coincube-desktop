@@ -26,17 +26,12 @@ concurrency:
   group: batch-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.ref }}-${{ github.event.action == 'edited' && github.event.changes.base == null && github.run_id || 'candidate' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Build-time passkey flags, same repo-level Actions variables the release
-# workflow uses. CI has to compile the *shipping* configuration: without these,
-# every job here builds `PASSKEY_ENABLED = false` while releases ship `true`,
-# so a green run says nothing about the binary that goes out — the passkey
-# unlock path would never be type-checked, linted or tested until release day.
-#
-# Workflow-level, so it merges with (rather than replaces) the job-level `env`
-# blocks in `linter` and `unit_tests` that carry `BREEZ_API_KEY`.
-env:
-  COINCUBE_ENABLE_PASSKEY: ${{ vars.COINCUBE_ENABLE_PASSKEY }}
-  COINCUBE_PASSKEY_RP_ID: ${{ vars.COINCUBE_PASSKEY_RP_ID }}
+# Build settings (API URL, passkey flags) come from contrib/release/build.env,
+# loaded by the `Load build settings` step in every job that compiles. CI has
+# to compile the *shipping* configuration: without them every job here builds
+# `PASSKEY_ENABLED = false` while releases ship `true`, so a green run says
+# nothing about the binary that goes out — the passkey unlock path would never
+# be type-checked, linted or tested until release day.
 
 jobs:
   # Fast lane on every ready PR to master; macOS, Windows and the toolchain
@@ -68,6 +63,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || '' }}
           persist-credentials: false
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth. The loader
+      # comes from this workflow's revision: a `source_sha` dispatch may check
+      # out a commit that predates it (it then loads this revision's file).
+      - name: Fetch build-settings loader
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-build-env
+          sparse-checkout: |
+            .github/actions/load-build-env
+            contrib/release
+          persist-credentials: false
+      - name: Load build settings
+        uses: ./.ci-build-env/.github/actions/load-build-env
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -102,6 +112,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || '' }}
           persist-credentials: false
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth. The loader
+      # comes from this workflow's revision: a `source_sha` dispatch may check
+      # out a commit that predates it (it then loads this revision's file).
+      - name: Fetch build-settings loader
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-build-env
+          sparse-checkout: |
+            .github/actions/load-build-env
+            contrib/release
+          persist-credentials: false
+      - name: Load build settings
+        uses: ./.ci-build-env/.github/actions/load-build-env
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: 1.97.1
@@ -136,6 +161,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || '' }}
           persist-credentials: false
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth. The loader
+      # comes from this workflow's revision: a `source_sha` dispatch may check
+      # out a commit that predates it (it then loads this revision's file).
+      - name: Fetch build-settings loader
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-build-env
+          sparse-checkout: |
+            .github/actions/load-build-env
+            contrib/release
+          persist-credentials: false
+      - name: Load build settings
+        uses: ./.ci-build-env/.github/actions/load-build-env
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -172,6 +212,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || '' }}
           persist-credentials: false
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth. The loader
+      # comes from this workflow's revision: a `source_sha` dispatch may check
+      # out a commit that predates it (it then loads this revision's file).
+      - name: Fetch build-settings loader
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-build-env
+          sparse-checkout: |
+            .github/actions/load-build-env
+            contrib/release
+          persist-credentials: false
+      - name: Load build settings
+        uses: ./.ci-build-env/.github/actions/load-build-env
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -256,6 +311,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || '' }}
           persist-credentials: false
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth. The loader
+      # comes from this workflow's revision: a `source_sha` dispatch may check
+      # out a commit that predates it (it then loads this revision's file).
+      - name: Fetch build-settings loader
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-build-env
+          sparse-checkout: |
+            .github/actions/load-build-env
+            contrib/release
+          persist-credentials: false
+      - name: Load build settings
+        uses: ./.ci-build-env/.github/actions/load-build-env
       # Nothing to install for the pinned legs: rustup provisions the toolchain
       # named by rust-toolchain.toml on first use. The canaries pin no such file
       # and so must be installed before RUSTUP_TOOLCHAIN can select them.
@@ -420,6 +490,21 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || '' }}
           persist-credentials: false
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth. The loader
+      # comes from this workflow's revision: a `source_sha` dispatch may check
+      # out a commit that predates it (it then loads this revision's file).
+      - name: Fetch build-settings loader
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-build-env
+          sparse-checkout: |
+            .github/actions/load-build-env
+            contrib/release
+          persist-credentials: false
+      - name: Load build settings
+        uses: ./.ci-build-env/.github/actions/load-build-env
       - name: Reduce Defender interference (Windows)
         shell: pwsh
         run: |

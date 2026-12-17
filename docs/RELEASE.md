@@ -52,14 +52,24 @@ one — it just has a Spark wallet that never starts. See
 ```
 # macOS — inside the mounted DMG
 ls "/Volumes/COINCUBE/COINCUBE.app/Contents/MacOS/"        # Coincube + coincube-spark-bridge + coincube-mcp
+ls "/Volumes/COINCUBE/COINCUBE.app/Contents/Resources/breez-api-key"
 codesign --verify --strict "/Volumes/COINCUBE/COINCUBE.app/Contents/MacOS/coincube-spark-bridge"
 
 # Linux
-tar tzf coincube-desktop-<version>-<target>.tar.gz         # coincube + coincube-spark-bridge + coincube-mcp
+tar tzf coincube-desktop-<version>-<target>.tar.gz         # coincube + coincube-spark-bridge + coincube-mcp + breez-api-key
 
 # Windows — after installing
-dir "C:\Program Files\COINCUBE\bin"                      # coincube.exe + coincube-spark-bridge.exe + coincube-mcp.exe
+dir "C:\Program Files\COINCUBE\bin"                      # coincube.exe + coincube-spark-bridge.exe + coincube-mcp.exe + breez-api-key
 ```
+
+Every package also carries `breez-api-key` (macOS: in `Contents/Resources`; Windows: beside
+`coincube.exe`). Its binaries contain no Breez key and read it from that file at run time, so a
+package without it has a Spark wallet that reports "not configured". The release jobs check that
+the file is present and holds the key and that no other file contains it
+(`contrib/check_release_key_file.py`). The Linux binaries are built by
+`contrib/release/linux/build.sh` and packaged by `contrib/release/linux/package.sh`; the manual
+**Linux reproducibility check** workflow (`.github/workflows/reproducibility.yml`) builds the same
+way twice and reports what still differs.
 
 Then check the bridge runs, which needs no API key, mnemonic or network:
 
@@ -78,6 +88,13 @@ Follow [`WINDOWS_CODE_SIGNING.md`](WINDOWS_CODE_SIGNING.md) for Azure onboarding
 GitHub environment protection, OIDC and identity-validation renewal. No client
 secret is required. Configuration and signing failures must block Windows output,
 not produce an unsigned fallback.
+
+A release is built only by pushing its tag. Starting the Releases workflow by hand (Run
+workflow) is refused at once by its first job, before anything is built or any approval is
+asked for. To retry a release, re-run the original tag-push run. "Re-run failed jobs" works for
+a failed Windows job only while that run's Windows intermediate artifacts last (7 days); "Re-run
+all jobs" rebuilds everything, asks for both Windows approvals again, and GitHub allows it for
+30 days after the run started. After that, cut a new version: tags cannot be moved or re-pushed.
 
 Before approving a tagged Windows build, review its exact source SHA and tag.
 The release environment gates two jobs per tag (executable signing, then MSI

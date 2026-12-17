@@ -19,31 +19,39 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_LTO: true
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
-  BREEZ_API_KEY: ${{ github.event_name == 'push' && secrets.BREEZ_API_KEY || 'DUMMY_BREEZ_API_KEY' }}
-  COINCUBE_API_URL: ${{ vars.COINCUBE_API_URL }}
-  # Build-time passkey flags. Read via `option_env!`, so they have to reach
-  # rustc through the process environment — `.env` is gitignored and does not
-  # exist on a runner, so `coincube-gui/build.rs` forwards nothing here.
-  #
-  # Workflow-level, not step-level: `env` at this scope merges with the
-  # step-level blocks (`PROTOC`, `TMPDIR`), so the macOS build step inherits
-  # both without touching them.
-  #
-  # These must be **repo-level** Actions variables. Mapped under an Environment
-  # instead, a job with no `environment:` key cannot see them, `${{ vars.X }}`
-  # expands to the empty string, and the runner exports the variable anyway —
-  # which `option_env!` reports as `Some("")`, not `None`. The `const _: () =
-  # assert!` in `coincube-gui/src/feature_flags.rs` fails the build in that
-  # case rather than shipping a binary whose RP id never matches the AASA.
-  COINCUBE_ENABLE_PASSKEY: ${{ vars.COINCUBE_ENABLE_PASSKEY }}
-  COINCUBE_PASSKEY_RP_ID: ${{ vars.COINCUBE_PASSKEY_RP_ID }}
+  # BREEZ_API_KEY is set only on the jobs that write or check the key file
+  # (release, windows_package, windows_verify): no binary is compiled with it,
+  # and the signing jobs never see it.
+  # The API URL and passkey flags are compiled in (`env!`/`option_env!`), so
+  # they come from the tracked contrib/release/build.env, loaded by the `Load
+  # build settings` step of every job that compiles: anyone rebuilding a tag
+  # can see exactly what went into it. An empty passkey RP id with the flag on
+  # fails the build (the `const _: () = assert!` in
+  # coincube-gui/src/feature_flags.rs) rather than shipping a binary whose RP
+  # id never matches the AASA.
 
 jobs:
+  # Releases come only from a tag push. A manual run of a tag would build and
+  # wait for the Windows signing approvals before any check noticed what it
+  # was missing. Every other job here runs on a push only, so a manual run
+  # stops at this job.
+  refuse_manual_run:
+    name: Refuse a manually started release
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Refuse
+        run: |
+          echo "::error::Releases are built only from a pushed tag (git push origin vX.Y.Z). A manually started run would get no Breez API key, so it is refused before anything is built or signed."
+          exit 1
+
   release:
     name: Build & Stage
-    # Manual dispatch is allowed for a tag, but a branch build must never
-    # publish assets without the tag-bound verification jobs below.
-    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/')
+    # Only a tag push builds a release (refuse_manual_run above); a branch
+    # build must never publish assets without the tag-bound verification
+    # jobs below.
+    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/') && github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     # LTO release build + codesign/notarize; a healthy leg is well under this.
     timeout-minutes: 150
@@ -53,6 +61,9 @@ jobs:
     # Empty on Linux, where it is not read.
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+      # Written into the Linux tarball and the macOS bundle as breez-api-key;
+      # each leg's build step empties it, so no binary is compiled with it.
+      BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
 
     strategy:
       matrix:
@@ -84,10 +95,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
+
       # Two LTO'd minimal-profile builds now share this runner (the gui and the
-      # Spark bridge, which has its own target dir), on top of the restored
-      # target/ cache. nightly.yml already had to reclaim this space for one of
-      # them; ubuntu-latest's ~14 GB does not stretch to two. Linux only — the
+      # Spark bridge, which has its own target dir), built cold: the Linux leg
+      # restores no target/ cache. nightly.yml already had to reclaim this space
+      # for one of them; ubuntu-latest's ~14 GB does not stretch to two. Linux only — the
       # macOS and Windows runners have headroom and lack these paths.
       - name: Free disk space (Linux)
         if: matrix.platform == 'linux'
@@ -121,11 +137,16 @@ jobs:
       # separate target dir, and its dep graph (breez-sdk-spark, alloy) is
       # expensive to build from scratch. Cache it alongside the root
       # one, and key on both locks so a change to either invalidates.
+      #
+      # Not on Linux: the Linux release is built from scratch, so nothing a
+      # previous run left in target/ (restored by the prefix fallback from an
+      # older lock, even) can reach the published binaries.
       - name: Cache Cargo
+        if: matrix.platform != 'linux'
         uses: actions/cache@v5
         with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
           path: |
             target
             coincube-spark-bridge/target
@@ -144,39 +165,48 @@ jobs:
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config protobuf-compiler libdbus-1-dev libwebkit2gtk-4.1-dev
 
-      # upload-rust-binary-action built and uploaded exactly one binary and has
-      # no way to carry a second, so the Spark bridge could never have ridden
-      # along with it. Hand-rolled build + archive + upload instead. The asset
-      # name follows the release pattern (coincube-desktop-<version>-<target>.tar.gz — see
-      # docs/security/VERIFY.md); what changes is that the tarball now has a
-      # leading directory holding both binaries.
+      # The build and the archive are scripts so that anyone can run exactly
+      # what this job runs: contrib/release/linux/build.sh pins what it can of
+      # the build (no Breez key, SOURCE_DATE_EPOCH from the tag commit,
+      # CONST_RANDOM_SEED, path remapping, settings from build.env) and
+      # package.sh writes a byte-stable tarball. reproducibility.yml builds
+      # the same way twice and compares.
+      - name: Pin build timestamp (Linux)
+        if: matrix.platform == 'linux'
+        run: echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+
+      # BREEZ_API_KEY is emptied for the compile, and build.sh unsets it too:
+      # the gui reads the key at run time from the breez-api-key file the
+      # package step writes, so no Linux binary carries it.
       - name: Build Linux binaries
         if: matrix.platform == 'linux'
-        run: |
-          cargo build --package coincube-gui --bin coincube --profile minimal --target ${{ matrix.target }} --locked
-          cargo build --package coincube-mcp --features adapter --profile minimal --target ${{ matrix.target }} --locked
-          # The bridge is excluded from the root workspace, so the line above
-          # cannot build it — this is the second half of `make build`.
-          cargo build --manifest-path coincube-spark-bridge/Cargo.toml --profile minimal --target ${{ matrix.target }} --locked
+        env:
+          BREEZ_API_KEY: ""
+        run: contrib/release/linux/build.sh ${{ matrix.target }}
 
-      # Both binaries ship inside one archive, in one directory. Two loose
+      # All binaries ship inside one archive, in one directory. Two loose
       # assets would let a user extract them to different places and reproduce
       # the "Spark is not configured" bug this packaging fixes — the gui only
-      # finds the bridge as a sibling of its own executable.
+      # finds the bridge as a sibling of its own executable, and reads
+      # breez-api-key from beside it too.
       - name: Package Linux archive
         if: matrix.platform == 'linux'
         run: |
           stage=coincube-desktop-${{ env.COINCUBE_VERSION }}-${{ matrix.target }}
-          mkdir -p "$stage"
-          cp target/${{ matrix.target }}/minimal/coincube "$stage/"
-          cp target/${{ matrix.target }}/minimal/coincube-mcp "$stage/"
-          cp coincube-spark-bridge/target/${{ matrix.target }}/minimal/coincube-spark-bridge "$stage/"
-          cp LICENCE README.md "$stage/"
-          tar czf "$stage.tar.gz" "$stage"
+          # Writes breez-api-key from BREEZ_API_KEY, then fails unless that
+          # file is present and non-empty and no other file in the tarball
+          # contains the key (contrib/check_release_key_file.py). A tarball
+          # without the file ships a Spark wallet that reports "not
+          # configured", and no signing or bridge check below would notice.
+          # It also refuses an empty key and the DUMMY_BREEZ_API_KEY
+          # placeholder.
+          contrib/release/linux/package.sh ${{ matrix.target }} ${{ env.COINCUBE_VERSION }}
           python3 contrib/check_release_tarball.py "$stage.tar.gz" "$stage/coincube-mcp"
 
-          tar tzf "$stage.tar.gz" | grep -q "^$stage/coincube-spark-bridge$" \
-            || { echo "coincube-spark-bridge missing from $stage.tar.gz"; tar tzf "$stage.tar.gz"; exit 1; }
+          for member in coincube coincube-mcp coincube-spark-bridge breez-api-key; do
+            tar tzf "$stage.tar.gz" | grep -qx "$stage/$member" \
+              || { echo "$member missing from $stage.tar.gz"; tar tzf "$stage.tar.gz"; exit 1; }
+          done
 
           # It execs and answers on the protocol — no API key, no mnemonic and
           # no network; stdin EOF ends the run.
@@ -214,8 +244,13 @@ jobs:
           echo "$P12_BASE64" | base64 --decode > cert.p12
           echo "$P12_PASSWORD" > cert.pass
 
+      # Built without the Breez API key: the gui reads it at run time from
+      # the breez-api-key file the next step puts in the bundle, so no macOS
+      # binary carries it.
       - name: Build Coincube (macOS ${{ matrix.arch }})
         if: matrix.platform == 'macos'
+        env:
+          BREEZ_API_KEY: ""
         run: |
           rustup target add ${{ matrix.target }}
           export PROTOC="$(brew --prefix)/bin/protoc"
@@ -285,6 +320,16 @@ jobs:
           # docs/MACOS_KEYCHAIN_ENTITLEMENT.md §4. The profile is sealed by the
           # signature, so it has to be in place before the signing step.
           cp contrib/release/macos/embedded.provisionprofile COINCUBE.app/Contents/embedded.provisionprofile
+
+          # The Breez API key, read by the gui at run time
+          # (docs/SPARK_WALLET.md#breez-api-key). In Resources/, not MacOS/:
+          # Contents/MacOS is a nested-code location, where a data file gets
+          # its signature in extended attributes that copying and archiving
+          # can drop (Apple TN2206). Sealed by the signature, so it too has to
+          # be in place before signing.
+          [ -n "$BREEZ_API_KEY" ] || { echo "::error::BREEZ_API_KEY is empty: is the secret set?"; exit 1; }
+          printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key
+          chmod 644 COINCUBE.app/Contents/Resources/breez-api-key
 
       # rcodesign's XML parser accepts things Apple's AMFI parser rejects —
       # most easily a double hyphen inside a comment, which XML forbids. CI
@@ -474,6 +519,17 @@ jobs:
             echo "skipping the run check: ${{ matrix.target }} cannot exec on $(uname -m)"
           fi
 
+      # A bundle without the key file ships a Spark wallet that reports "not
+      # configured", and codesign, notarization and the bridge check above
+      # all pass on it. Fails too if any file in the bundle contains the key,
+      # or if the key is the DUMMY_BREEZ_API_KEY placeholder.
+      - name: Verify Breez key file is bundled (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          python3 contrib/check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key
+          codesign --verify --strict COINCUBE.app \
+            || { echo "the bundle signature does not verify (is the key file sealed?)"; exit 1; }
+
       - name: Notarize and staple app
         if: matrix.platform == 'macos'
         run: |
@@ -509,7 +565,7 @@ jobs:
 
   windows_build:
     name: Build unsigned Windows executables
-    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -523,6 +579,11 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -552,8 +613,8 @@ jobs:
       - name: Cache Cargo
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'coincube-spark-bridge/Cargo.lock') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
           path: |
             target
             coincube-spark-bridge/target
@@ -570,7 +631,11 @@ jobs:
       - name: Install protoc (Windows)
         uses: ./.github/actions/install-protoc-windows
 
+      # Built without the Breez API key: the MSI installs a breez-api-key
+      # file beside coincube.exe, which the gui reads at run time.
       - name: Build Windows binaries
+        env:
+          BREEZ_API_KEY: ""
         run: |
           cargo build --package coincube-gui --profile minimal --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -725,6 +790,7 @@ jobs:
     env:
       WINDOWS_TARGET: x86_64-pc-windows-msvc
       COINCUBE_VERSION: ${{ needs.windows_build.outputs.version }}
+      BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
     outputs:
       unsigned_msi: ${{ steps.package.outputs.digest }}
     steps:
@@ -775,6 +841,16 @@ jobs:
           Assert-WindowsStagedFiles -Root windows-icon -Names @('Coincube.ico')
           Assert-WindowsStagedDigest -Root windows-icon -Expected $env:EXPECTED_ICON
           Copy-Item windows-icon/Coincube.ico contrib/release/wix/Coincube.ico
+
+      # main.wxs installs breez-api-key beside coincube.exe; the gui reads the
+      # Breez API key from it at run time. Written after the payload check,
+      # which accepts only the three signed executables, and checked: present,
+      # equal to the key, not the placeholder, and in no executable.
+      - name: Write Breez API key file
+        shell: bash
+        run: |
+          printf '%s\n' "$BREEZ_API_KEY" > target/minimal/breez-api-key
+          python contrib/check_release_key_file.py --dir target/minimal breez-api-key
 
       - name: Package Windows MSI
         id: package
@@ -903,12 +979,18 @@ jobs:
     env:
       WINDOWS_TARGET: x86_64-pc-windows-msvc
       COINCUBE_VERSION: ${{ needs.windows_build.outputs.version }}
+      BREEZ_API_KEY: ${{ secrets.BREEZ_API_KEY }}
       EXPECTED_DIGEST: ${{ needs.windows_sign_msi.outputs.signed_msi }}
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+
+      # Build settings compiled into the binary (API URL, passkey flags).
+      # contrib/release/build.env is their single source of truth.
+      - name: Load build settings
+        uses: ./.github/actions/load-build-env
 
       - name: Download signed Windows MSI
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
@@ -950,6 +1032,10 @@ jobs:
             Write-Host "bridge installs to $($bridge.DirectoryName) but the gui installs to $($gui.DirectoryName) — they must be siblings"
             exit 1
           }
+          # The Breez API key file must install beside coincube.exe, and no
+          # installed executable may contain the key.
+          python contrib/check_release_key_file.py --dir $gui.DirectoryName breez-api-key
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $mcp = Get-ChildItem -Path $dest -Recurse -Filter coincube-mcp.exe | Select-Object -First 1
           if (-not $mcp -or $mcp.DirectoryName -ne $gui.DirectoryName) {
             Write-Host "coincube-mcp.exe must install beside coincube.exe"; exit 1
@@ -993,7 +1079,7 @@ jobs:
     needs: [release, windows_sign_msi, windows_verify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/')
+    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/') && github.event_name == 'push'
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -1072,7 +1158,7 @@ jobs:
   publish_release:
     name: Verify draft and publish complete release
     needs: checksums
-    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/')
+    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/') && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1127,7 +1213,7 @@ jobs:
   verify_release:
     name: Verify published release signature and assets
     needs: [checksums, publish_release]
-    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/')
+    if: github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/') && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
