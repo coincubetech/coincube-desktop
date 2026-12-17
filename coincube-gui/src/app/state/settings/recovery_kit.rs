@@ -875,6 +875,17 @@ impl RecoveryKit {
         self.file_generation = self.file_generation.wrapping_add(1);
     }
 
+    /// Drop any pending "Save to Connect…" recheck so a delayed `list_cubes()`
+    /// answer only refreshes the row instead of opening the wizard.
+    pub(crate) fn clear_connect_recheck(&mut self) {
+        self.connect_recheck = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_cubes_generation_for_tests(&self) -> u64 {
+        self.connect_cubes_generation
+    }
+
     /// Where the Recovery Kit action keeps the kit. A Cube with a kit on
     /// Connect updates that kit, as on master. Any other Cube makes a kit
     /// file, which no plan limits; "Save to Connect…" is its Connect copy.
@@ -944,6 +955,10 @@ pub fn update_with_imported(
             let was_loading = rk.status_loading;
             let status = load_status(rk, client.clone(), server_cube_id);
             if !was_loading && rk.status_loading {
+                // A fresh status load spawns a new `list_cubes()` and supersedes
+                // any earlier "Save to Connect…" recheck: its answer only refreshes
+                // the row instead of opening the wizard.
+                rk.connect_recheck = None;
                 // The slot check reads the account's Cubes; list them with
                 // every fresh status.
                 Task::batch([status, load_connect_cubes(rk, client)])
@@ -6923,6 +6938,44 @@ mod connect_slot_tests {
         );
         assert!(matches!(kit.flow, RecoveryKitState::ConfirmRemove));
         assert_eq!(kit.connect_recheck, None);
+    }
+
+    #[test]
+    fn cancelling_during_an_in_flight_recheck_drops_it_directly() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        assert!(kit.connect_recheck.is_some());
+        let _ = run(&mut kit, RecoveryKitMessage::Cancel);
+        assert_eq!(kit.connect_recheck, None);
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn a_fresh_status_load_drops_an_in_flight_connect_recheck() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let first = tap(&mut kit);
+        assert!(kit.connect_recheck.is_some());
+        // Returning to Backup & protection fires LoadStatus, which starts a
+        // fresh list_cubes(). Its answer must only refresh the row, not open
+        // the wizard on behalf of the superseded press.
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let refreshed = kit.connect_cubes_generation;
+        assert_ne!(refreshed, first);
+        assert_eq!(kit.connect_recheck, None);
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), refreshed),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
     }
 
     // ── A Cube list that failed ─────────────────────────────────────────
