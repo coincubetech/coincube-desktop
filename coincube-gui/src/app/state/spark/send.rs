@@ -242,7 +242,7 @@ fn is_outgoing(direction: &str) -> bool {
     direction.eq_ignore_ascii_case("send") || direction.eq_ignore_ascii_case("outgoing")
 }
 
-/// Whether two BOLT11 invoices are the same. Invoices are bech32, which is
+/// Whether two invoices are the same. BOLT11 and Spark invoices are bech32, which is
 /// case-insensitive, so compare ignoring case.
 fn same_invoice(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
@@ -463,8 +463,8 @@ pub struct PendingSend {
     /// in token base units, which history matching then compares instead of
     /// `amount_sat`.
     pub token_amount: Option<u64>,
-    /// The BOLT11 invoice this send pays, when it pays one and the caller
-    /// needs the history match to be *this* payment rather than any payment
+    /// The BOLT11 or matched native Spark invoice this send pays, when the
+    /// caller needs the history match to be *this* payment rather than any payment
     /// of the same size. Set, a history row only counts as this send if it
     /// names the same invoice; a row that names none can't be confirmed, so
     /// it never reads as landed. `None` keeps the amount-and-time match.
@@ -618,6 +618,11 @@ impl SparkSendTarget {
     }
 }
 
+struct BoundInvoice<'a> {
+    invoice: &'a str,
+    native_spark_asset: Option<WalletAsset>,
+}
+
 /// Real Spark Send panel.
 pub struct SparkSend {
     backend: Option<Arc<SparkBackend>>,
@@ -748,6 +753,7 @@ pub struct SparkSend {
     /// The token the prepared send moves directly (a USDB invoice paid from
     /// USDB), for Review's amounts. Its preview's sats figures are zero.
     prepared_token_payment: Option<TokenPayment>,
+    prepared_spark_invoice_asset: Option<WalletAsset>,
 }
 
 impl SparkSend {
@@ -791,6 +797,7 @@ impl SparkSend {
             prepared_pay_from: WalletAsset::Bitcoin,
             prepared_conversion: None,
             prepared_token_payment: None,
+            prepared_spark_invoice_asset: None,
         }
     }
 
@@ -830,15 +837,34 @@ impl SparkSend {
         prepared: &PrepareSendOk,
         handle: &str,
         destination: &'a MatchedDestination,
-    ) -> Option<&'a str> {
-        let MatchedDestination::Bolt11(invoice) = destination else {
+    ) -> Option<BoundInvoice<'a>> {
+        if handle != prepared.handle {
             return None;
-        };
-        (handle == prepared.handle
-            && prepared.method == "Bolt11Invoice"
-            && LookupRequest::bolt11(&self.destination_input)
-                .is_some_and(|request| request.matches_bolt11(invoice)))
-        .then_some(invoice)
+        }
+        let request = recipient_lookup_request(self.receive_target, &self.destination_input)?;
+        match destination {
+            MatchedDestination::Bolt11(invoice)
+                if prepared.method == "Bolt11Invoice" && request.matches_bolt11(invoice) =>
+            {
+                Some(BoundInvoice {
+                    invoice,
+                    native_spark_asset: None,
+                })
+            }
+            MatchedDestination::SparkInvoice(invoice)
+                if prepared.method == "SparkInvoice" && request.matches_spark_invoice(invoice) =>
+            {
+                let asset = self.prepared_spark_invoice_asset?;
+                let preview_asset = self
+                    .prepared_token_payment
+                    .map_or(WalletAsset::Bitcoin, |token| token.amount.asset);
+                (preview_asset == asset).then_some(BoundInvoice {
+                    invoice,
+                    native_spark_asset: Some(asset),
+                })
+            }
+            _ => None,
+        }
     }
 
     fn recipient_mismatch(&self) -> bool {
@@ -1363,10 +1389,29 @@ impl SparkSend {
                     pay_from,
                     conversion,
                     token_payment,
+                    spark_invoice_asset,
+                    supports_matched_spark_invoice,
                 } = prepared;
+                if ok.method == "SparkInvoice"
+                    && !supports_matched_spark_invoice
+                    && matches!(
+                        &recipient,
+                        Some((
+                            _,
+                            LookupResult::Identified(_, MatchedDestination::SparkInvoice(_))
+                        ))
+                    )
+                {
+                    self.phase = SparkSendPhase::Error(coincube_ui::localized_format!(
+                        "Update the Spark bridge to send this verified invoice.",
+                        "Actualiza el puente de Spark para enviar esta factura verificada."
+                    ));
+                    return Task::none();
+                }
                 self.prepared_pay_from = pay_from;
                 self.prepared_conversion = conversion;
                 self.prepared_token_payment = token_payment;
+                self.prepared_spark_invoice_asset = spark_invoice_asset;
                 if let Some((ticket, outcome)) = recipient {
                     self.recipient_receipt = Some((ok.handle.clone(), ticket, outcome));
                 }
@@ -1893,7 +1938,7 @@ impl SparkSend {
                     self.recipient_receipt = None;
                     return Task::none();
                 };
-                Some(invoice.to_string())
+                Some((invoice.invoice.to_string(), invoice.native_spark_asset))
             }
             _ => None,
         };
@@ -1912,11 +1957,16 @@ impl SparkSend {
         // rails, where the key *is* the guard.
         let guard = retry_guard_for(&prepare);
         let amount_sat = prepare.amount_sat;
-        // A Lightning send names its invoice, so a state check can tell this
-        // payment from another of the same size.
-        let invoice = (prepare.method == "Bolt11Invoice")
-            .then(|| bolt11_of(&self.destination_input))
-            .flatten();
+        // Reconciliation needs the invoice to distinguish two payments of
+        // the same size after an unknown send outcome.
+        let invoice = matched_invoice
+            .as_ref()
+            .map(|(invoice, _)| invoice.clone())
+            .or_else(|| {
+                (prepare.method == "Bolt11Invoice")
+                    .then(|| bolt11_of(&self.destination_input))
+                    .flatten()
+            });
         let token_amount = self
             .prepared_token_payment
             .map(|payment| payment.amount.amount.min(u64::MAX as u128) as u64);
@@ -1944,9 +1994,9 @@ impl SparkSend {
         self.phase = SparkSendPhase::Sending;
         Task::perform(
             async move {
-                if let Some(invoice) = matched_invoice {
+                if let Some((invoice, native_spark_asset)) = matched_invoice {
                     backend
-                        .send_matched_bolt11(handle, Some(key), invoice)
+                        .send_matched_invoice(handle, Some(key), invoice, native_spark_asset)
                         .await
                 } else {
                     backend.send_payment(handle, Some(key)).await
@@ -2469,12 +2519,12 @@ impl State for SparkSend {
 
 /// The word for the amount field's unit, for error messages.
 // Internal wallet transfers use global_home's transfer flow, never this
-// external-send panel. Restrict this panel further to original BOLT11 requests.
+// external-send panel. Only the full invoices on these rails identify a payment.
 fn recipient_lookup_request(target: SparkSendTarget, input: &str) -> Option<LookupRequest> {
-    if target == SparkSendTarget::Lightning {
-        LookupRequest::bolt11(input)
-    } else {
-        None
+    match target {
+        SparkSendTarget::Lightning => LookupRequest::bolt11(input),
+        SparkSendTarget::Spark | SparkSendTarget::SparkUsd => LookupRequest::spark_invoice(input),
+        _ => None,
     }
 }
 
@@ -2763,6 +2813,9 @@ pub struct PreparedSend {
     /// A USDB invoice or Spark address paid from USDB: the USDB the send
     /// moves.
     pub token_payment: Option<TokenPayment>,
+    /// Asset requested by the original invoice, as parsed by Breez before prepare.
+    spark_invoice_asset: Option<WalletAsset>,
+    supports_matched_spark_invoice: bool,
 }
 
 impl From<PrepareSendOk> for PreparedSend {
@@ -2773,6 +2826,8 @@ impl From<PrepareSendOk> for PreparedSend {
             pay_from: WalletAsset::Bitcoin,
             conversion: None,
             token_payment: None,
+            spark_invoice_asset: None,
+            supports_matched_spark_invoice: false,
         }
     }
 }
@@ -2784,6 +2839,8 @@ impl From<PrepareSendFromOk> for PreparedSend {
             pay_from: from.pay_from,
             conversion: from.conversion,
             token_payment: from.token_payment,
+            spark_invoice_asset: None,
+            supports_matched_spark_invoice: from.supports_matched_spark_invoice,
         }
     }
 }
@@ -2875,11 +2932,6 @@ async fn prepare_spark_usd<B: PrepareBackend>(
                 .map(PreparedSend::from)
                 .map_err(|e| format_prepare_error("prepare_send", &e.to_string()))
         }
-        ParseInputKind::SparkInvoice if parsed.usdb_invoice => backend
-            .prepare_send_from(input, None, WalletAsset::Usdb)
-            .await
-            .map(PreparedSend::from)
-            .map_err(|e| format_prepare_error("prepare_send", &e.to_string())),
         _ => Err(coincube_ui::locale::copy(
             "US Dollar can be sent to a Spark address or to a Spark invoice that asks for \
              US Dollar. To send bitcoin, pick Bitcoin for what they receive.",
@@ -2949,9 +3001,27 @@ async fn resolve_and_prepare<B: PrepareBackend>(
         reject_cross_chain_destination(backend.as_ref(), &input).await?;
     }
 
-    // US Dollar over Spark moves the US Dollar balance itself, with no
-    // conversion: to a Spark address for the amount typed in US Dollars, or
-    // to a Spark invoice that asks for US Dollar and names its own amount.
+    if parsed.kind == ParseInputKind::SparkInvoice
+        && (target != SparkSendTarget::SparkUsd || parsed.usdb_invoice)
+    {
+        // The invoice decides what the recipient gets. A Bitcoin invoice can
+        // be funded by either balance. A USDB invoice names its own amount
+        // and draws directly from USDB.
+        let (asset, amount, funding) = if parsed.usdb_invoice {
+            (WalletAsset::Usdb, None, WalletAsset::Usdb)
+        } else {
+            (WalletAsset::Bitcoin, amount_sat, pay_from)
+        };
+        let mut prepared = backend
+            .prepare_send_from(input, amount, funding)
+            .await
+            .map(PreparedSend::from)
+            .map_err(|e| format_prepare_error("prepare_send", &e.to_string()))?;
+        prepared.spark_invoice_asset = Some(asset);
+        return Ok(prepared);
+    }
+
+    // A US Dollar send to a bare Spark address takes the typed token amount.
     if target == SparkSendTarget::SparkUsd {
         return prepare_spark_usd(backend.as_ref(), input, usd_amount, parsed).await;
     }
@@ -2980,16 +3050,6 @@ async fn resolve_and_prepare<B: PrepareBackend>(
                 .map(PreparedSend::from)
                 .map_err(|e| format_prepare_error("prepare_lnurl_pay", &e.to_string()))
         }
-        // A Spark invoice that asks for USDB names its own amount in USDB
-        // and can only be paid from USDB: the bridge refuses it from bitcoin,
-        // and the typed amount is sats. So it is prepared from USDB with no
-        // amount, whichever balance is picked, and Review says "Paid from US
-        // Dollar" before anything moves.
-        ParseInputKind::SparkInvoice if parsed.usdb_invoice => backend
-            .prepare_send_from(input, None, WalletAsset::Usdb)
-            .await
-            .map(PreparedSend::from)
-            .map_err(|e| format_prepare_error("prepare_send", &e.to_string())),
         kind => {
             let input = if matches!(kind, ParseInputKind::Bolt11Invoice) {
                 spark_prepare_input(ParseInputKind::Bolt11Invoice, input)
@@ -3164,6 +3224,7 @@ mod tests {
             });
             prepare.has_token_leg = Some(conversion.is_some());
             let token_payment = self.usdb_invoice.then(|| {
+                prepare.method = "SparkInvoice".into();
                 prepare.amount_sat = 0;
                 prepare.fee_sat = 0;
                 prepare.has_token_leg = Some(true);
@@ -3183,6 +3244,7 @@ mod tests {
                 pay_from,
                 conversion,
                 token_payment,
+                supports_matched_spark_invoice: self.usdb_invoice,
             })
         }
 
@@ -3218,6 +3280,7 @@ mod tests {
                     amount: usdb_amount(amount),
                     fee: usdb_amount(0),
                 }),
+                supports_matched_spark_invoice: false,
             })
         }
     }
@@ -3756,6 +3819,8 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(prepared.pay_from, WalletAsset::Usdb);
+            assert_eq!(prepared.spark_invoice_asset, Some(WalletAsset::Usdb));
+            assert!(prepared.supports_matched_spark_invoice);
             assert_eq!(
                 backend.prepared.lock().unwrap().as_slice(),
                 &["from:Usdb:spark1usdbinvoice".to_string()]
@@ -4299,6 +4364,8 @@ mod tests {
                     pay_from: WalletAsset::Usdb,
                     conversion: Some(Box::new(conversion.clone())),
                     token_payment: None,
+                    spark_invoice_asset: None,
+                    supports_matched_spark_invoice: false,
                 }),
                 recipient: None,
             },
@@ -4809,7 +4876,19 @@ mod tests {
     }
 
     #[test]
-    fn recipient_checks_only_accept_external_bolt11_rail_inputs() {
+    fn recipient_checks_select_the_two_supported_invoice_rails() {
+        let invoice = format!("spark1{}", "q".repeat(160));
+        for target in SparkSendTarget::all() {
+            assert_eq!(
+                recipient_lookup_request(target, &invoice).is_some(),
+                matches!(target, SparkSendTarget::Spark | SparkSendTarget::SparkUsd)
+            );
+        }
+        let bare_address = format!("spark1{}", "q".repeat(63));
+        assert!(recipient_lookup_request(SparkSendTarget::Spark, &bare_address).is_none());
+        assert!(
+            recipient_lookup_request(SparkSendTarget::Spark, &format!("spark:{invoice}")).is_none()
+        );
         for target in SparkSendTarget::all() {
             assert_eq!(
                 recipient_lookup_request(target, "lightning:lnbc1test").is_some(),
@@ -4826,6 +4905,122 @@ mod tests {
             "ethereum:0x123",
         ] {
             assert!(recipient_lookup_request(SparkSendTarget::Lightning, input).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_spark_matches_guard_dispatch_and_no_record_uses_the_regular_send() {
+        use coincube_spark_protocol::Method;
+        use iced::futures::StreamExt;
+        for (requested_asset, preview_usdb, matched, supported) in [
+            (WalletAsset::Bitcoin, false, true, true),
+            (WalletAsset::Usdb, true, true, true),
+            (WalletAsset::Usdb, true, false, true),
+            (WalletAsset::Usdb, false, true, true),
+            (WalletAsset::Bitcoin, false, true, false),
+            (WalletAsset::Usdb, true, true, false),
+            (WalletAsset::Usdb, true, false, false),
+        ] {
+            let invoice = format!("spark1{}", "q".repeat(160));
+            let (client, mut requests) = crate::app::breez_spark::SparkClient::mock_transport();
+            let backend = Arc::new(SparkBackend::new(Arc::new(client)));
+            let mut panel = SparkSend::new(Some(backend.clone()));
+            panel.receive_target = if requested_asset == WalletAsset::Usdb {
+                SparkSendTarget::SparkUsd
+            } else {
+                SparkSendTarget::Spark
+            };
+            panel.destination_input = invoice.clone();
+            let generation = panel.begin_preparation();
+            let mut preview = PreparedSend::from(plain_prepare("native"));
+            preview.ok.method = "SparkInvoice".into();
+            preview.spark_invoice_asset = Some(requested_asset);
+            preview.supports_matched_spark_invoice = supported;
+            preview.token_payment = preview_usdb.then_some(TokenPayment {
+                amount: usdb_amount(3_000_000),
+                fee: usdb_amount(0),
+            });
+            let outcome = if matched {
+                LookupResult::Identified(
+                    Vec::new(),
+                    MatchedDestination::SparkInvoice(invoice.clone()),
+                )
+            } else {
+                LookupResult::Silent
+            };
+            let _ = send(
+                &mut panel,
+                SparkSendMessage::PreparationFinished {
+                    generation,
+                    result: Ok(preview),
+                    recipient: Some((branta::test_ticket(true), outcome)),
+                },
+            );
+            let task = send(&mut panel, SparkSendMessage::ConfirmRequested);
+            if matched && !supported {
+                assert!(matches!(panel.phase, SparkSendPhase::Error(_)));
+                assert!(iced_runtime::task::into_stream(task).is_none());
+                assert!(requests.try_recv().is_err());
+                assert!(panel.pending_send.is_none());
+                continue;
+            }
+            if preview_usdb != (requested_asset == WalletAsset::Usdb) {
+                assert!(panel.recipient_mismatch());
+                assert!(iced_runtime::task::into_stream(task).is_none());
+                assert!(requests.try_recv().is_err());
+                continue;
+            }
+            let pending = panel.pending_send.as_ref().expect("pending send");
+            if matched {
+                assert_eq!(pending.invoice.as_deref(), Some(invoice.as_str()));
+                let for_invoice = |invoice| PaymentSummary {
+                    token_amount: pending.token_amount,
+                    details: coincube_spark_protocol::PaymentDetailSummary {
+                        invoice,
+                        ..Default::default()
+                    },
+                    ..payment(
+                        pending.amount_sat as i64,
+                        pending.dispatched_at as u64,
+                        "Send",
+                    )
+                };
+                assert_eq!(
+                    history_match(&[for_invoice(Some("different invoice".into()))], pending),
+                    HistoryMatch::None
+                );
+                assert_eq!(
+                    history_match(&[for_invoice(None)], pending),
+                    HistoryMatch::InProgress
+                );
+                assert_eq!(
+                    history_match(&[for_invoice(Some(invoice.clone()))], pending),
+                    HistoryMatch::Settled
+                );
+            }
+            let mut stream = iced_runtime::task::into_stream(task).expect("dispatch");
+            let (_, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(stream.next(), async {
+                    let request = requests.recv().await.expect("send RPC");
+                    match request.method {
+                        Method::SendMatchedSparkInvoice(params) if matched => {
+                            assert_eq!(params.payment.prepare_handle, "native");
+                            assert_eq!(params.invoice, invoice);
+                            assert_eq!(params.receiving_asset, requested_asset);
+                        }
+                        Method::SendPayment(params) if !matched => {
+                            assert_eq!(params.prepare_handle, "native");
+                        }
+                        other => panic!("unexpected send method: {:?}", other),
+                    }
+                    backend
+                        .client()
+                        .mock_refuse(request.id, ErrorKind::BadRequest, "test send")
+                        .await;
+                })
+            })
+            .await
+            .expect("dispatch completion");
         }
     }
 
@@ -5313,6 +5508,7 @@ mod tests {
                     pay_from: WalletAsset::Bitcoin,
                     conversion: None,
                     token_payment: None,
+                    supports_matched_spark_invoice: false,
                 })),
                 recipient: None,
             },

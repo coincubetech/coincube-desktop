@@ -1,9 +1,10 @@
 # Recipient identity checks
 
 COINCUBE Desktop performs optional, send-only Branta lookups during preparation of
-external Spark BOLT11 payments and VAULT Bitcoin/BIP21 requests containing both
-`branta_id` and `branta_secret`. No lookup runs on typing, internal-transfer paths,
-Spark-native addresses/invoices, Bitcoin Blake2b, stablecoin/cross-chain sends, plain
+external BOLT11 and native Spark invoices (sats and USDB) in the Spark wallet,
+and VAULT Bitcoin/BIP21 requests containing both `branta_id` and `branta_secret`.
+No lookup runs on typing, internal transfers, bare Spark addresses,
+Bitcoin Blake2b, stablecoin/cross-chain sends, plain
 Bitcoin addresses, BOLT12, LNURL or Lightning addresses. Ark and silent-payment
 support in the SDK does not enable those payment routes in COINCUBE Desktop.
 
@@ -17,9 +18,9 @@ check/result/preference telemetry, API key, HMAC secret or payment registration.
 
 Lookups never send plaintext destinations or payment amounts. The SDK (4.8.0)
 processes the original payload locally: on-chain requests send only their
-`branta_id`, BOLT11 requests send an encrypted token derived from the invoice,
-and plain addresses make no request at all. BOLT11 tokens are deterministic and
-repeated lookups are linkable. Lookups do not follow redirects, and response
+`branta_id`, and BOLT11 and native Spark invoice requests send an encrypted token
+derived from the invoice. Plain addresses make no request. Invoice tokens are
+deterministic, so repeated lookups are linkable. Lookups do not follow redirects, and response
 bodies are capped (see *SDK provenance*). Branta
 can observe lookup timing and the connecting network address. Only an explicit
 "View with Branta" click opens the SDK verification URL; the secret-bearing URL
@@ -50,7 +51,14 @@ Spark joins its existing payment preparation with a bounded identity lookup;
 responses carry a generation, and identity is attached to the exact prepared
 handle. Edits, cancellation and navigation invalidate the prior generation.
 The bridge checks the payment method and invoice in the stored preparation
-against Branta's match before executing it. After the SDK classifies a BOLT11 invoice, Spark preparation receives the bare
+against Branta's match before executing it. For a native Spark invoice, Breez
+parses the receiving asset from the original invoice. The bridge checks the
+matched invoice and that asset against the prepared invoice and token identifiers.
+A sats invoice can still be funded from either balance. A bridge that cannot
+check the match stops a matched send before dispatch. If the send times out, a
+history entry must name the same invoice to confirm settlement.
+
+After the SDK classifies a BOLT11 invoice, Spark preparation receives the bare
 invoice with outer whitespace and one case-insensitive `lightning:` wrapper removed.
 Invoice bytes/case and checksum validation are preserved; Branta keeps the original
 payment request. Other payment routes retain their existing input handling.
