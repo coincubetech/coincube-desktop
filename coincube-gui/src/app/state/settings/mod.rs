@@ -185,7 +185,17 @@ impl SettingsState {
                     view::RecoveryKitMessage::Cancel,
                 )));
             }
+            // The sealed kit waits to be saved; while the save dialog is
+            // open its answer decides what is recorded.
+            RecoveryKitState::KitFile { kit, .. } => {
+                return (!kit.busy()).then(|| {
+                    view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                        view::RecoveryKitMessage::Cancel,
+                    ))
+                });
+            }
             RecoveryKitState::Uploading { .. }
+            | RecoveryKitState::SealingFile { .. }
             | RecoveryKitState::PhoneSealing { .. }
             | RecoveryKitState::Removing => {
                 return None;
