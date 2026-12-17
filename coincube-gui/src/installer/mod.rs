@@ -470,8 +470,13 @@ pub enum UserFlow {
     CreateWallet,
     AddWallet,
     /// Local Cube restore: phrase, descriptor, PIN, node, name and Done.
-    /// This path never receives a Connect client.
-    RestoreFromPhraseAndDescriptor,
+    /// This path never receives a Connect client; `signed_in` / `user_id` only
+    /// enforce the Launcher's account-visibility rule when an existing Cube is
+    /// already on this device.
+    RestoreFromPhraseAndDescriptor {
+        signed_in: bool,
+        user_id: Option<u32>,
+    },
     /// W13 — full install restore from a Cube Recovery Kit.
     /// Skips the descriptor-editor, backup-mnemonic, and register-
     /// descriptor steps because the kit provides both the seed and
@@ -584,7 +589,7 @@ pub enum RestoreStage {
 impl RestorePath {
     fn of(flow: &UserFlow) -> Option<Self> {
         match flow {
-            UserFlow::RestoreFromPhraseAndDescriptor => Some(Self::PhraseAndDescriptor),
+            UserFlow::RestoreFromPhraseAndDescriptor { .. } => Some(Self::PhraseAndDescriptor),
             UserFlow::RestoreFromRecoveryKit { .. } => Some(Self::Kit),
             UserFlow::RestoreFromRecoveryKitFile { .. } => Some(Self::KitFile),
             UserFlow::RecoverOwnCubeWithPhone {
@@ -933,7 +938,9 @@ impl Installer {
         developer_mode: bool,
         coincube_client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Result<(Installer, Task<Message>), Error> {
-        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor) && chain.is_blake2b() {
+        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor { .. })
+            && chain.is_blake2b()
+        {
             return Err(Error::Unexpected(
                 "This restore brings back Bitcoin Vaults only.".into(),
             ));
@@ -1109,11 +1116,12 @@ impl Installer {
         coincube_client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Result<(Installer, Task<Message>), Error> {
         // Local recovery must stay local even when its caller has a session.
-        let coincube_client = if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor) {
-            None
-        } else {
-            coincube_client
-        };
+        let coincube_client =
+            if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor { .. }) {
+                None
+            } else {
+                coincube_client
+            };
         let network = chain.bitcoin_network();
         // A kit file restore runs without Connect whatever session the
         // caller holds: it is handed no client, so no step can call out.
@@ -1142,7 +1150,7 @@ impl Installer {
                 .as_ref()
                 .is_some_and(|cube| cube.network == chain && cube.vault_wallet_id.is_none());
         Self::set_claim_context(&mut context, &user_flow);
-        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor) {
+        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor { .. }) {
             // Do not mint a Cube UUID before the phrase passes the
             // duplicate-seed check in `RecoverMnemonic::apply`.
             context.restore_source = Some(RestoreSource::PhraseAndDescriptor);
@@ -1300,8 +1308,8 @@ impl Installer {
                         WalletAlias::default().into(),
                         Final::new().into(),
                     ],
-                    UserFlow::RestoreFromPhraseAndDescriptor => vec![
-                        RecoverMnemonic::required().into(),
+                    UserFlow::RestoreFromPhraseAndDescriptor { signed_in, user_id } => vec![
+                        RecoverMnemonic::required(signed_in, user_id).into(),
                         ImportDescriptor::phrase_restore(network).into(),
                         RestorePinSetupStep::new().into(),
                         SelectBitcoindTypeStep::new().into(),
@@ -1818,11 +1826,13 @@ impl Installer {
                 "Vault installation could not finish. Partial local data is retained. Return to the launcher and inspect the outcome before retrying."
             });
         }
+        let pre_write_refusal = matches!(e, Error::DuplicateSeed(_));
         #[cfg(feature = "mcp-proposals")]
-        let may_cleanup =
-            self.context.mcp_proposal.is_none() && !matches!(e, Error::CreationAdmission(_));
+        let may_cleanup = self.context.mcp_proposal.is_none()
+            && !matches!(e, Error::CreationAdmission(_))
+            && !pre_write_refusal;
         #[cfg(not(feature = "mcp-proposals"))]
-        let may_cleanup = true;
+        let may_cleanup = !pre_write_refusal;
         // A rejected admission owns no wallet to delete. An admitted
         // proposal may have partial durable state: preserve it and its
         // tombstone for inspection rather than guessing at rollback.
@@ -2613,6 +2623,14 @@ fn allow_seed_file_overwrite(path: &std::path::Path) {
     }
 }
 
+struct VerifiedExistingSeedFiles {
+    /// True when a Cube record with `id == ctx.seed_cube_id()` already exists
+    /// in `settings.json`. Pre-existing seed files of an already-saved Cube
+    /// must never be removed when adding/retrying a wallet.
+    saved_cube_exists: bool,
+    paths: Vec<std::path::PathBuf>,
+}
+
 fn verify_same_cube_seed_file(
     path: &std::path::Path,
     recovered: &Signer,
@@ -2622,16 +2640,16 @@ fn verify_same_cube_seed_file(
     existing_cube_name: Option<&str>,
 ) -> Result<(), Error> {
     let refusal = || {
-        Error::Unexpected(match existing_cube_name {
-            Some(name) => phrase_descriptor::existing_cube_refusal_error(name),
-            None => phrase_descriptor::existing_seed_unnamed_error(),
+        Error::DuplicateSeed(match existing_cube_name {
+            Some(name) => phrase_descriptor::DuplicateSeedRefusal::NamedCube(name.to_owned()),
+            None => phrase_descriptor::DuplicateSeedRefusal::UnnamedSeed,
         })
     };
     if cube_id.is_empty() {
         return Err(refusal());
     }
     let bytes = std::fs::read(path)
-        .map_err(|_| Error::Unexpected(phrase_descriptor::existing_seed_unreadable_error()))?;
+        .map_err(|_| Error::DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal::Unreadable))?;
     let version = coincube_core::seed_crypt::format_version(&bytes);
     if !matches!(version, Some(2) | Some(3)) {
         return Err(refusal());
@@ -2663,26 +2681,36 @@ fn verify_same_cube_seed_file(
 fn verify_recovered_seed_write_allowed(
     ctx: &Context,
     recovered: &Signer,
-) -> Result<Vec<std::path::PathBuf>, Error> {
+) -> Result<VerifiedExistingSeedFiles, Error> {
     let found = phrase_descriptor::inspect_existing_seed(
         &ctx.coincube_directory,
         ctx.bitcoin_config.chain,
         recovered.fingerprint(),
     )
-    .map_err(|_| Error::Unexpected(phrase_descriptor::existing_seed_unreadable_error()))?;
+    .map_err(|_| Error::DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal::Unreadable))?;
     let Some(found) = found else {
-        return Ok(Vec::new());
+        return Ok(VerifiedExistingSeedFiles {
+            saved_cube_exists: false,
+            paths: Vec::new(),
+        });
     };
     let cube_id = ctx.seed_cube_id();
     if let Some(cube) = &found.cube {
         if cube_id.is_empty() || cube.id != cube_id {
-            return Err(Error::Unexpected(
-                phrase_descriptor::existing_cube_refusal_error(&cube.name),
+            return Err(Error::DuplicateSeed(
+                phrase_descriptor::DuplicateSeedRefusal::NamedCube(cube.name.clone()),
             ));
         }
     }
+    let saved_cube_exists = found
+        .cube
+        .as_ref()
+        .is_some_and(|cube| !cube_id.is_empty() && cube.id == cube_id);
     if found.mnemonic_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(VerifiedExistingSeedFiles {
+            saved_cube_exists,
+            paths: Vec::new(),
+        });
     }
     let password = seed_password(ctx)?;
     let device_secret = seed_device_secret(ctx)?;
@@ -2697,7 +2725,10 @@ fn verify_recovered_seed_write_allowed(
             existing_cube_name,
         )?;
     }
-    Ok(found.mnemonic_files)
+    Ok(VerifiedExistingSeedFiles {
+        saved_cube_exists,
+        paths: found.mnemonic_files,
+    })
 }
 
 fn replace_seed_file_atomically(
@@ -2758,7 +2789,15 @@ fn persist_recovered_signer(
     wallet_id: &WalletId,
     chain: crate::chain::ChainId,
 ) -> Result<(), Error> {
-    let existing_same_cube_files = verify_recovered_seed_write_allowed(ctx, signer)?;
+    // Re-check right before writing to close any TOCTOU window during
+    // `daemon_check_authenticated`. By this point `daemon.toml` has already
+    // been written for this `wallet_id`, so a race refusal maps to
+    // `Error::Unexpected` so `handle_install_failure` cleans up this attempt's
+    // `daemon.toml`.
+    let existing = verify_recovered_seed_write_allowed(ctx, signer).map_err(|e| match e {
+        Error::DuplicateSeed(refusal) => Error::Unexpected(refusal.to_string()),
+        other => other,
+    })?;
     let timestamp = wallet_id
         .timestamp
         .expect("Every new wallet have now a timestamp");
@@ -2782,7 +2821,7 @@ fn persist_recovered_signer(
     };
     let target_path = mnemonics_folder.join(target_filename.to_string());
 
-    if existing_same_cube_files.iter().any(|p| p == &target_path) {
+    if existing.paths.iter().any(|p| p == &target_path) {
         replace_seed_file_atomically(
             &target_path,
             signer,
@@ -2804,10 +2843,13 @@ fn persist_recovered_signer(
             .map_err(|e| Error::Unexpected(format!("Failed to store encrypted mnemonic: {}", e)))?;
     }
 
-    // On a restore retry of the same Cube id, remove any superseded seed files
-    // belonging to that same Cube id so only its newly written file remains.
-    if ctx.restore_source.is_some() {
-        for old_path in existing_same_cube_files {
+    // On a retry of an unsaved restore for this same Cube id, remove any
+    // superseded seed files belonging to this Cube id so only its newly written
+    // file remains. Never remove pre-existing seed files of a Cube that is
+    // already saved in `settings.json` (deleting its Vault later removes the
+    // descriptor-tagged file and relies on its original seed file surviving).
+    if ctx.restore_source.is_some() && !existing.saved_cube_exists {
+        for old_path in existing.paths {
             if old_path != target_path {
                 allow_seed_file_overwrite(&old_path);
                 std::fs::remove_file(&old_path).map_err(|e| {
@@ -2896,6 +2938,7 @@ fn persist_no_descriptor_install(ctx: &Context) -> Result<(), Error> {
     let recovered = ctx.recovered_signer.as_ref().ok_or_else(|| {
         Error::Unexpected("Seed-only install is missing the recovered signer".into())
     })?;
+    verify_recovered_seed_write_allowed(ctx, recovered)?;
     let password = ctx
         .restore_pin
         .as_ref()
@@ -3043,6 +3086,7 @@ pub enum Error {
     CannotWriteToFile(String),
     CannotGetAvailablePort(String),
     Unexpected(String),
+    DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal),
     #[cfg(feature = "mcp-proposals")]
     CreationAdmission(String),
     HardwareWallet(async_hwi::Error),
@@ -3092,6 +3136,7 @@ impl std::fmt::Display for Error {
             Self::CannotWriteToFile(e) => write!(f, "Failed to write to file: {}", e),
             Self::CannotCreateFile(e) => write!(f, "Failed to create file: {}", e),
             Self::Unexpected(e) => write!(f, "Unexpected: {}", e),
+            Self::DuplicateSeed(e) => write!(f, "{}", e),
             #[cfg(feature = "mcp-proposals")]
             Self::CreationAdmission(e) => write!(f, "Creation not admitted: {}", e),
             Self::HardwareWallet(e) => write!(f, "Hardware Wallet: {}", e),

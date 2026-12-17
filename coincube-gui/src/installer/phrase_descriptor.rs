@@ -452,7 +452,7 @@ impl VaultKeyReview {
 
 /// Tolerance between a master-seed file's timestamp and its Cube's
 /// `created_at`, mirroring `services::unlock` and `app::settings`.
-const MASTER_SEED_CREATION_WINDOW_SECS: i64 = 2;
+const MASTER_SEED_CREATION_WINDOW_SECS: u64 = 2;
 
 /// An existing Cube and/or mnemonic file on this datadir for a phrase's master
 /// fingerprint.
@@ -461,6 +461,8 @@ pub(crate) struct ExistingSeedMatch {
     /// The Cube in `settings.json` that owns this fingerprint or mnemonic file,
     /// when it is recorded there.
     pub(crate) cube: Option<ExistingCube>,
+    /// The Connect account recorded as owning `cube`, if any.
+    pub(crate) connect_owner: Option<settings::ConnectOwner>,
     /// All mnemonic files in `mnemonics/` on this chain whose filename carries
     /// the phrase's fingerprint (excluding any Cube's recorded duress slot).
     pub(crate) mnemonic_files: Vec<PathBuf>,
@@ -472,6 +474,26 @@ pub(crate) struct ExistingSeedMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExistingSeedCheckError {
     Unreadable,
+}
+
+/// Structured pre-write refusal when a recovered phrase collides with an
+/// existing Cube or seed file on this datadir. Formatted in `Display` on the
+/// UI thread so Spanish localization matches the active language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuplicateSeedRefusal {
+    NamedCube(String),
+    UnnamedSeed,
+    Unreadable,
+}
+
+impl std::fmt::Display for DuplicateSeedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NamedCube(name) => write!(f, "{}", existing_cube_refusal_error(name)),
+            Self::UnnamedSeed => write!(f, "{}", existing_seed_unnamed_error()),
+            Self::Unreadable => write!(f, "{}", existing_seed_unreadable_error()),
+        }
+    }
 }
 
 /// Inspect `settings.json` and `mnemonics/` on `chain` for an existing Cube or
@@ -547,15 +569,17 @@ pub(crate) fn inspect_existing_seed(
                     && matched_files.iter().any(|(_, parsed)| {
                         parsed.descriptor_info.as_ref().is_some_and(|(sum, ts)| {
                             sum.starts_with(MASTER_SEED_LABEL)
-                                && (*ts - cube.created_at).abs() <= MASTER_SEED_CREATION_WINDOW_SECS
+                                && ts.abs_diff(cube.created_at) <= MASTER_SEED_CREATION_WINDOW_SECS
                         })
                     })
             })
-        })
-        .map(|cube| ExistingCube {
-            id: cube.id.clone(),
-            name: cube.name.clone(),
         });
+
+    let connect_owner = matched_cube.and_then(|cube| cube.connect_owner.clone());
+    let matched_cube = matched_cube.map(|cube| ExistingCube {
+        id: cube.id.clone(),
+        name: cube.name.clone(),
+    });
 
     if matched_cube.is_none() && matched_files.is_empty() {
         return Ok(None);
@@ -563,8 +587,16 @@ pub(crate) fn inspect_existing_seed(
 
     Ok(Some(ExistingSeedMatch {
         cube: matched_cube,
+        connect_owner,
         mnemonic_files: matched_files.into_iter().map(|(path, _)| path).collect(),
     }))
+}
+
+pub(crate) fn existing_hidden_cube_error() -> String {
+    localized_format!(
+        "This Cube is already on this device under another Connect account. Nothing has been installed.",
+        "Este Cube ya está en este dispositivo con otra cuenta de Connect. No se ha instalado nada."
+    )
 }
 
 pub(crate) fn existing_seed_unreadable_error() -> String {

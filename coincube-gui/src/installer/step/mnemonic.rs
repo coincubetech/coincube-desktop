@@ -7,12 +7,14 @@ use iced::Task;
 use coincube_ui::widget::Element;
 
 use crate::{
+    app::settings,
     hw::HardwareWallets,
     installer::{
         context::Context,
         message::Message,
         phrase_descriptor::{
-            existing_seed_unnamed_error, existing_seed_unreadable_error, inspect_existing_seed,
+            existing_hidden_cube_error, existing_seed_unnamed_error,
+            existing_seed_unreadable_error, inspect_existing_seed,
         },
         step::{recovery_kit_file_restore::ExistingCube, Step},
         view,
@@ -67,6 +69,8 @@ pub struct RecoverMnemonic {
     suggestions: Vec<String>,
     error: Option<String>,
     existing_cube: Option<ExistingCube>,
+    signed_in: bool,
+    user_id: Option<u32>,
     skip: bool,
     recover: bool,
     required: bool,
@@ -81,6 +85,8 @@ impl Default for RecoverMnemonic {
             suggestions: Vec::new(),
             error: None,
             existing_cube: None,
+            signed_in: false,
+            user_id: None,
             skip: false,
             recover: false,
             required: false,
@@ -89,10 +95,12 @@ impl Default for RecoverMnemonic {
 }
 
 impl RecoverMnemonic {
-    pub fn required() -> Self {
+    pub fn required(signed_in: bool, user_id: Option<u32>) -> Self {
         Self {
             recover: true,
             required: true,
+            signed_in,
+            user_id,
             ..Self::default()
         }
     }
@@ -192,7 +200,15 @@ impl Step for RecoverMnemonic {
                     ctx.recovered_signer = None;
                     ctx.cube_id = None;
                     if let Some(cube) = found.cube {
-                        self.existing_cube = Some(cube);
+                        if settings::cube_hidden_from_account(
+                            found.connect_owner.as_ref(),
+                            self.signed_in,
+                            self.user_id,
+                        ) {
+                            self.error = Some(existing_hidden_cube_error());
+                        } else {
+                            self.existing_cube = Some(cube);
+                        }
                     } else {
                         self.error = Some(existing_seed_unnamed_error());
                     }

@@ -5192,7 +5192,10 @@ impl Home {
         Task::done(Message::Install(
             self.datadir_path.clone(),
             self.network,
-            UserFlow::RestoreFromPhraseAndDescriptor,
+            UserFlow::RestoreFromPhraseAndDescriptor {
+                signed_in: self.connect_account.authenticated_client().is_some(),
+                user_id: self.connect_account.user.as_ref().map(|user| user.id),
+            },
             None,
         ))
     }
@@ -12077,7 +12080,10 @@ mod tests {
                 action
             {
                 assert!(client.is_none(), "the local path must not forward Connect");
-                assert!(matches!(&flow, UserFlow::RestoreFromPhraseAndDescriptor));
+                assert!(matches!(
+                    &flow,
+                    UserFlow::RestoreFromPhraseAndDescriptor { .. }
+                ));
                 launch = Some((root, chain, flow));
             }
         }
