@@ -324,7 +324,9 @@ jobs:
       # windows-latest (pinned) on the heavy lane only.
       matrix:
         include: ${{ fromJSON(needs.unit_tests_matrix.outputs.include) }}
-    runs-on: ${{ matrix.os }}
+    # Keep the existing matrix label in GitHub check names. Ubuntu 24.04
+    # supplies GNOME Keyring 46 for the supervised Secret Service tests.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     # A green leg finishes in well under an hour; the default cap is 6 hours.
     # A single hung test (`server_sanity_check` waited forever on a socket path
     # the daemon no longer creates) burned 6 runner-hours per push for weeks and
@@ -448,12 +450,10 @@ jobs:
       # collection. Write the empty-password login keyring and its default
       # alias directly, before the daemon starts.
       #
-      # gnome-keyring-daemon 50 aborts (SIGABRT after "gkd_secret_service_
-      # get_pkcs11_session: assertion 'client' failed") when many Secret
-      # Service clients connect and disconnect at once, and keyring 3.3 opens
-      # a connection per call. The device-secret backend therefore serialises
-      # its keystore calls; the supervisor below still fails the run if the
-      # daemon dies or changes.
+      # GNOME Keyring 50.0 on Ubuntu 26.04 aborted inside OpenSession
+      # during a duress test even with serialised device-secret calls.
+      # Keep this job on Ubuntu 24.04 while the newer fixture is affected.
+      # The supervisor fails the run if the daemon exits or changes owner.
       # Keep this block in step with coverage.yml.
       - name: Test on Rust ${{ matrix.toolchain }} (Unix)
         if: matrix.os == 'ubuntu-latest'

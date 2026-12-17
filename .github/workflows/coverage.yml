@@ -40,7 +40,8 @@ jobs:
   rust-coverage:
     needs: lane
     if: ${{ needs.lane.outputs.heavy == 'true' }}
-    runs-on: ubuntu-latest
+    # Match the unit-test runner for the real Secret Service fixture.
+    runs-on: ubuntu-24.04
     # The full instrumented workspace run reached 75 minutes on #1157:
     # tests and doctests passed, but the job timed out during the final report.
     # Allow report-generation headroom after cold builds and the complete
@@ -86,9 +87,8 @@ jobs:
       # The fixture checks that the original bus owner survives until coverage
       # completes and reports a disconnect as infrastructure failure.
       # Keep in step with main.yml's Ubuntu leg: run the fixture's self-tests
-      # first, and keep the daemon log. The device-secret backend serialises
-      # keystore calls because gnome-keyring 50 aborts under concurrent
-      # client churn (see `backend::serialised`).
+      # first, and keep the daemon log. Ubuntu 24.04 supplies GNOME Keyring
+      # 46 for this fixture.
       - name: Generate coverage
         run: |
           mkdir -p ~/.local/share/keyrings
