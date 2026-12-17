@@ -192,7 +192,9 @@ change to the complete-bundle policy, not an unsigned-signing bypass.
 
 Nightly Windows signing accepts only `master`, including manual dispatch. Release
 Windows signing accepts only a version tag push (a manual dispatch of the Releases
-workflow is refused before any build) and requires the tag to match Cargo's version.
+workflow is refused before any build, and a preflight job checks that `BREEZ_API_KEY` is
+configured before building or requesting signing approval) and requires the tag to match
+Cargo's version.
 PRs and arbitrary branch dispatches cannot enter these signing jobs.
 
 ## 4. Validation and activation checklist

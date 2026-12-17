@@ -93,7 +93,9 @@ not produce an unsigned fallback.
 
 A release is built only by pushing its tag. Starting the Releases workflow by hand (Run
 workflow) is refused at once by its first job, before anything is built or any approval is
-asked for. To retry a release, re-run the original tag-push run. "Re-run failed jobs" works for
+asked for. On a tag push, a preflight job also checks that `BREEZ_API_KEY` is non-empty and
+not the debug placeholder before any build starts or any Windows signing approval is
+requested. To retry a release, re-run the original tag-push run. "Re-run failed jobs" works for
 a failed Windows job only while that run's Windows intermediate artifacts last (7 days); "Re-run
 all jobs" rebuilds everything, asks for both Windows approvals again, and GitHub allows it for
 30 days after the run started. After that, cut a new version: tags cannot be moved or re-pushed.
