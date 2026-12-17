@@ -4942,7 +4942,7 @@ mod tests {
                         Method::SendPayment(params) if !matched => {
                             assert_eq!(params.prepare_handle, "native");
                         }
-                        other => panic!("unexpected send method: {other:?}"),
+                        other => panic!("unexpected send method: {:?}", other),
                     }
                     backend
                         .client()
