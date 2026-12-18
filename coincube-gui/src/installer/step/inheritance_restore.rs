@@ -19,6 +19,7 @@
 use crate::installer::context::RestoreSource;
 use coincube_ui::widget::Element;
 use iced::Task;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -34,11 +35,12 @@ use crate::{
     },
     services::{
         coincube::CoincubeClient,
+        connect::crypto::{recovery_transport_code, VerificationCode},
         connect::{
             client::resolve_connect_grpc_url,
             grpc::{create_channel, interceptor::AuthInterceptor, session::GrpcSessionClient},
         },
-        inheritance::heir::decrypt_envelopes,
+        inheritance::{heir::decrypt_envelopes_with, transport_keypair, TransportKeypair},
         recovery::{DescriptorBlob, KeyholderRecoveryError, SeedBlob},
     },
 };
@@ -68,15 +70,24 @@ pub struct InheritanceRestoreStep {
     cube_id: u64,
     /// Authenticated Connect REST client, pulled from `Context` on first load.
     client: Option<CoincubeClient>,
+    /// This recovery's transport keypair, made when the step is, so its
+    /// verification code can be shown while the phone is asked to approve
+    /// (CDSK-79 D2). In memory only.
+    transport: Arc<TransportKeypair>,
+    /// [`recovery_transport_code`] of `transport`'s public key.
+    code: VerificationCode,
     phase: Phase,
 }
 
 impl InheritanceRestoreStep {
     pub fn new(scope: RestoreScope, cube_id: u64) -> Self {
+        let transport = transport_keypair();
         Self {
             scope,
             cube_id,
             client: None,
+            code: recovery_transport_code(&transport.public_key()),
+            transport: Arc::new(transport),
             phase: Phase::Decrypting,
         }
     }
@@ -85,7 +96,11 @@ impl InheritanceRestoreStep {
     /// envelope via the heir's Keychain, return the opened blobs. All errors
     /// are mapped to display-safe strings (gate failures via
     /// [`KeyholderRecoveryError`], which neutralises the duress 423).
-    fn decrypt_task(client: CoincubeClient, cube_id: u64) -> Task<Message> {
+    fn decrypt_task(
+        client: CoincubeClient,
+        cube_id: u64,
+        transport: Arc<TransportKeypair>,
+    ) -> Task<Message> {
         Task::perform(
             async move {
                 let wires = client
@@ -106,7 +121,7 @@ impl InheritanceRestoreStep {
                     .await
                     .map_err(|e| format!("Couldn't reach Connect: {}", e))?;
                 let mut grpc = GrpcSessionClient::new(channel, AuthInterceptor::new(&token));
-                let kit = decrypt_envelopes(&mut grpc, cube_id, &wires)
+                let kit = decrypt_envelopes_with(&mut grpc, cube_id, &wires, &transport)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok::<_, String>((kit.seed, kit.descriptor))
@@ -137,7 +152,9 @@ impl Step for InheritanceRestoreStep {
             return Task::none();
         }
         match &self.client {
-            Some(client) => Self::decrypt_task(client.clone(), self.cube_id),
+            Some(client) => {
+                Self::decrypt_task(client.clone(), self.cube_id, self.transport.clone())
+            }
             None => Task::done(Message::InheritanceRestore(
                 InheritanceRestoreMsg::DecryptResult(Err(
                     "Sign in to your account to recover this Vault.".to_string(),
@@ -244,14 +261,13 @@ impl Step for InheritanceRestoreStep {
                 true,
                 false,
                 None,
-                Some(
-                    "Recovering this Vault — approve the decryption in COINCUBE Mobile when prompted…"
-                        .to_string(),
-                ),
+                Some(format!(
+                    "Recovering this Vault — approve the decryption in COINCUBE Mobile when \
+                     prompted. Approve only if your phone shows this verification code: {}",
+                    self.code
+                )),
             ),
-            Phase::Error { message } => {
-                view::install(progress, false, false, Some(message), None)
-            }
+            Phase::Error { message } => view::install(progress, false, false, Some(message), None),
         }
     }
 }
