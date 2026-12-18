@@ -99,20 +99,12 @@ impl Default for RecoverMnemonic {
 
 impl RecoverMnemonic {
     pub fn required(signed_in: bool, user_id: Option<u32>) -> Self {
-        Self {
-            language: bip39::Language::English,
-            words: Default::default(),
-            current: 0,
-            suggestions: Vec::new(),
-            error: None,
-            can_retry_error: false,
-            existing_cube: None,
-            signed_in,
-            user_id,
-            skip: false,
-            recover: true,
-            required: true,
-        }
+        let mut step = Self::default();
+        step.signed_in = signed_in;
+        step.user_id = user_id;
+        step.recover = true;
+        step.required = true;
+        step
     }
 
     fn clear_phrase(&mut self) {
@@ -171,8 +163,14 @@ impl Step for RecoverMnemonic {
                     *word = value;
                 }
             }
-            Message::ImportMnemonic(recover) if !self.required => self.recover = recover,
+            Message::ImportMnemonic(recover) if !self.required => {
+                if !recover {
+                    self.clear_phrase();
+                }
+                self.recover = recover;
+            }
             Message::Skip if !self.required => {
+                self.clear_phrase();
                 self.skip = true;
                 return Task::perform(async {}, |_| Message::Next);
             }
@@ -296,6 +294,7 @@ impl Step for RecoverMnemonic {
         }
 
         ctx.recovered_signer = Some(Arc::new(signer));
+        self.clear_phrase();
         true
     }
 
@@ -379,6 +378,15 @@ mod tests {
         step
     }
 
+    fn assert_phrase_cleared(step: &RecoverMnemonic) {
+        assert!(step
+            .words
+            .iter()
+            .all(|(word, valid)| word.is_empty() && !valid));
+        assert!(step.suggestions.is_empty());
+        assert_eq!(step.current, 0);
+    }
+
     #[test]
     fn recover_mnemonic_clears_words_when_installer_finishes_or_closes() {
         for finish in [false, true] {
@@ -407,11 +415,7 @@ mod tests {
                 installer.stop();
             }
             let step = phrase.lock().unwrap();
-            assert!(step
-                .words
-                .iter()
-                .all(|(word, valid)| word.is_empty() && !valid));
-            assert!(step.suggestions.is_empty());
+            assert_phrase_cleared(&step);
         }
     }
 
@@ -424,15 +428,19 @@ mod tests {
             None,
             None,
         );
+        // Directly reverting staged words (even before `apply`) clears them.
+        let mut staged = staged_phrase();
+        staged.revert(&mut ctx);
+        assert_phrase_cleared(&staged);
+
+        // Applying also clears words immediately, and reverting clears Context.
         let mut step = staged_phrase();
         assert!(step.apply(&mut ctx));
+        assert_phrase_cleared(&step);
+        assert!(ctx.recovered_signer.is_some());
         step.revert(&mut ctx);
 
-        assert!(step
-            .words
-            .iter()
-            .all(|(word, valid)| word.is_empty() && !valid));
-        assert!(step.suggestions.is_empty());
+        assert_phrase_cleared(&step);
         assert!(ctx.recovered_signer.is_none());
         assert!(ctx.restore_pin.is_none());
         assert!(ctx.cube_id.is_none());
@@ -442,10 +450,21 @@ mod tests {
     fn recover_mnemonic_clears_words_on_stop() {
         let mut step = staged_phrase();
         step.stop();
-        assert!(step
-            .words
-            .iter()
-            .all(|(word, valid)| word.is_empty() && !valid));
-        assert!(step.suggestions.is_empty());
+        assert_phrase_cleared(&step);
+    }
+
+    #[test]
+    fn recover_mnemonic_clears_words_on_optional_skip_or_toggle_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut hws = HardwareWallets::new(
+            CoincubeDirectory::new(dir.path().to_path_buf()),
+            coincube_core::miniscript::bitcoin::Network::Bitcoin,
+        );
+        for msg in [Message::Skip, Message::ImportMnemonic(false)] {
+            let mut step = staged_phrase();
+            step.required = false;
+            drop(step.update(&mut hws, msg));
+            assert_phrase_cleared(&step);
+        }
     }
 }
