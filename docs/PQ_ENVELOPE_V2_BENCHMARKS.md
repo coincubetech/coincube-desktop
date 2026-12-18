@@ -16,6 +16,7 @@ in spec section 9. All keys, seeds, PSKs and plaintexts are synthetic.
 | [`docs/testdata/pq_envelope_v2_kat.json`](testdata/pq_envelope_v2_kat.json) | Positive and negative vectors (schema `coincube-pq-envelope-v2-kat/1`) |
 | `coincube-core/tests/pq_kat.rs` | Opt-in test target that verifies the fixture |
 | `coincube-core/tests/pq_support/` | Test-only model of the candidate: FIPS 205 SLH-DSA-SHA2-256s, the B/C/T/P/E/M encodings, both seal/open paths and a fail-closed verifier |
+| `coincube-core/tests/pq_support/{mceliece,frodo}.rs` | Test-only KEM benchmark oracles: Classic McEliece (348864f, 6960119f, 8192128) and FrodoKEM-1344-SHAKE (section 5) |
 | `coincube-core/examples/pq_kat_gen.rs` | Regenerates the fixture, or re-signs every vector and compares (`--check`) |
 | `coincube-core/examples/pq_bench.rs` | Benchmark harness that produced section 4 |
 | `contrib/pq_kat/openssl_slh_crosscheck.sh` | Cross-checks every SLH-DSA key and signature in the fixture against OpenSSL 3.5+ |
@@ -53,9 +54,11 @@ for i = 0, 1, …
 
 ### Coverage gaps (also recorded in the fixture)
 
-1. **No Classic McEliece output.** Neither a pinned Classic McEliece nor a pinned
-   FrodoKEM implementation is available to this repository. The crates.io
-   registry was unreachable from this run and the host has no liboqs. The
+1. **No Classic McEliece output in the fixture.** No pinned, reviewed Classic
+   McEliece or FrodoKEM implementation is available to this repository. The
+   crates.io registry was unreachable and the host has no liboqs. Section 5
+   measures test-only oracles. Their outputs are not checked against the NIST
+   KAT files, so they are not pinned as vectors. The
    fixture pins `mceliece_delta`, but not the seeded key generation from it. The
    custody envelope injects synthetic `kem_ct`/`ss_pq` stand-ins with the
    profile-0001 lengths. Decapsulation is modelled as a lookup with implicit
@@ -78,7 +81,8 @@ the feature, the test and both examples are skipped by Cargo's
 `required-features`.
 
 ```sh
-# Verify the vectors (debug build; about 15 s of test time on the host below).
+# Verify the vectors and the KEM oracles' round trips (debug build; about 20 s
+# of test time on the host below).
 # Either form works; without --features pq-kat the target is skipped (0 tests).
 cargo test -p coincube-core --features pq-kat pq_kat
 cargo test -p coincube-core --features pq-kat --test pq_kat pq_kat
@@ -92,7 +96,10 @@ cargo run -p coincube-core --features pq-kat --release --example pq_kat_gen
 # Independent SLH-DSA cross-check (OpenSSL >= 3.5)
 contrib/pq_kat/openssl_slh_crosscheck.sh /opt/homebrew/opt/openssl@3.5/bin/openssl
 
-# Benchmarks (always use --release; a debug build reports itself as not representative)
+# Benchmarks: SLH-DSA, envelope, Classic McEliece and FrodoKEM-1344 (always use
+# --release; a debug build reports itself as not representative). Stack probing
+# spawns one child process per binary-search step and takes several minutes;
+# add --no-stack for latency and heap only.
 cargo run -p coincube-core --features pq-kat --release --example pq_bench -- --iterations 20
 ```
 
@@ -121,8 +128,16 @@ the test itself. `pq_kat_gen --check` re-signs all seven.
   calibration op that touches a 256 KiB stack array. Resolution is one level
   (about 1.1 KiB). The calibration op recovering 262,144 bytes shows that the
   probe really detects overflow.
-- **Sizes:** exact encoded lengths of the fixture objects. KEM rows quote the
-  parameter-set specifications (see section 5).
+- **Sizes:** exact encoded lengths of the fixture objects. The KEM rows are the
+  lengths the oracles actually produce. `pq_bench` and the
+  `pq_kat_kem_oracle_sizes_match_parameter_sets` test assert that they equal
+  the parameter-set constants.
+- **KEM operations:** key generation runs from a fixed synthetic seed. The
+  harness reports how many seeded attempts that seed needs, and every timed
+  keygen repeats all of them. Encaps uses a fixed synthetic error vector or
+  `mu`. Decaps opens one fixed ciphertext. Each timed encaps and decaps asserts
+  that the shared secret round-trips. The key pair and ciphertext are built
+  once, during the warm-up, outside the measured runs and the stack probes.
 
 ## 4. Results
 
@@ -139,12 +154,13 @@ the test itself. `pq_kat_gen --check` re-signs all seven.
 | Memory | 64 GB |
 | macOS | 26.6.2 |
 | Page size | 16384 |
-| Load at start (uptime) | load averages: 36.17 44.08 51.16 |
+| Load at start (uptime) | load averages: 32.76 35.13 36.56 |
 | rustc | rustc 1.97.1 (8bab26f4f 2026-07-14) |
 | Profile | release |
 
-The host is the shared agent Mac Studio, and other agents' builds were running
-during the run (load average ≈ 36–51 on 24 cores). Maxima and medians are
+All tables in sections 4 and 5 come from one run of the command in section 2
+(2026-12-18). The host is the shared agent Mac Studio, and other agents' builds
+were running during the run (load average ≈ 33–37 on 24 cores). Maxima and medians are
 inflated. **Min is the best estimate of uncontended cost.** Repeat the run on
 an idle machine and on the slowest supported Mobile device before treating
 these numbers as final.
@@ -157,16 +173,17 @@ gives 1,110.8 bytes per level.
 
 | Operation | Median | Min | Max | Peak heap (bytes) | Peak stack (bytes) |
 | --- | --- | --- | --- | --- | --- |
-| `slh_keygen`: keygen_internal from 96-byte seed | 163.94 ms | 63.63 ms | 263.76 ms | 1072 | 4443 (±1111) |
-| `slh_sign`: deterministic sign (binding record) | 881.46 ms | 686.08 ms | 1883.97 ms | 31551 | 6665 (±1111) |
-| `slh_verify`: verify (binding record) | 884.8 µs | 852.6 µs | 1.31 ms | 1695 | 4443 (±1111) |
-| `rail_seal`: SIGNING_PSK_V2 seal incl. SLH sign (PSBT) | 662.05 ms | 637.71 ms | 698.18 ms | 61998 | 8886 (±1111) |
-| `rail_open`: SIGNING_PSK_V2 open incl. SLH verify | 893.0 µs | 874.9 µs | 947.0 µs | 2351 | 7775 (±1111) |
-| `custody_seal_ex_kem`: CUSTODY seal excl. McEliece encaps, incl. ECDH + SLH sign | 702.51 ms | 654.03 ms | 1162.79 ms | 63108 | 9997 (±1111) |
-| `custody_open_ex_kem`: CUSTODY open excl. McEliece decaps, incl. ECDH + SLH verify | 1.04 ms | 909.4 µs | 1.66 ms | 2515 | 7775 (±1111) |
-| `stack_calibration_256k`: harness self-check | 5.3 µs | 4.4 µs | 136.4 µs | 0 | 262144 (±1111) |
+| `slh_keygen`: keygen_internal from 96-byte seed | 53.79 ms | 52.32 ms | 62.15 ms | 1072 | 4443 (±1111) |
+| `slh_sign`: deterministic sign (binding record) | 755.62 ms | 648.79 ms | 2303.75 ms | 31551 | 6665 (±1111) |
+| `slh_verify`: verify (binding record) | 880.8 µs | 855.0 µs | 1.15 ms | 1695 | 4443 (±1111) |
+| `rail_seal`: SIGNING_PSK_V2 seal incl. SLH sign (PSBT) | 709.10 ms | 637.95 ms | 1921.85 ms | 61998 | 8886 (±1111) |
+| `rail_open`: SIGNING_PSK_V2 open incl. SLH verify | 875.8 µs | 863.8 µs | 908.1 µs | 2351 | 7775 (±1111) |
+| `custody_seal_ex_kem`: CUSTODY seal excl. McEliece encaps, incl. ECDH + SLH sign | 653.21 ms | 639.41 ms | 1123.55 ms | 63108 | 9997 (±1111) |
+| `custody_open_ex_kem`: CUSTODY open excl. McEliece decaps, incl. ECDH + SLH verify | 919.8 µs | 908.1 µs | 1.97 ms | 2515 | 7775 (±1111) |
+| `stack_calibration_256k`: harness self-check | 8.0 µs | 7.7 µs | 8.4 µs | 0 | 262144 (±1111) |
 
-**Reference implementation, same host and same load period:** OpenSSL 3.5.9
+**Reference implementation, same host, earlier run under similar load
+(2026-12-17):** OpenSSL 3.5.9
 `openssl speed -seconds 5 -signature-algorithms SLH-DSA-SHA2-256s` reported
 keygen 26.9 ms, sign 344.6 ms and verify 0.445 ms. The harness's
 straightforward FIPS 205 transcription is therefore about 2x slower than an
@@ -203,19 +220,69 @@ as hex.
 
 ## 5. KEM parameter sets
 
-**Not measured.** No pinned Classic McEliece or FrodoKEM implementation can be
-linked offline, so no latency, heap or stack figure is reported. None is
-estimated either. The sizes below are the published parameter-set constants,
-transcribed without network access. Check them against the pinned
-implementation's constants when one is approved.
+**Measured with test-only oracles, not with a candidate library.** No pinned,
+reviewed Classic McEliece or FrodoKEM implementation can be linked offline
+(no crates.io access, no liboqs, and OpenSSL ships neither). The harness
+therefore measures two portable transcriptions written for it, both
+dev-only and behind `pq-kat`:
+
+- `tests/pq_support/mceliece.rs` follows the round-4 Classic McEliece
+  reference structure: seeded keygen from `SHAKE256(64 || delta)`, the Goppa
+  polynomial as a minimal polynomial in `GF(2^m)[y]/F(y)`, field ordering by
+  sorting, masked (reference-style) Gaussian elimination with
+  semi-systematic `mu = 32`/`nu = 64` pivoting for the `f` sets, Benes control
+  bits, fixed-weight encapsulation, and Berlekamp-Massey decoding with
+  implicit rejection. Field arithmetic is a plain bit loop, not bitsliced.
+- `tests/pq_support/frodo.rs` follows FrodoKEM-1344-SHAKE: row-wise
+  SHAKE128 `A`, CDF sampling, `B = AS + E`, and the FO re-encryption check
+  with implicit rejection.
+
+Their lengths equal the parameter-set constants. The opt-in tests
+`pq_kat_mceliece348864f_oracle_round_trips`,
+`pq_kat_mceliece6960119f_oracle_round_trips` and
+`pq_kat_frodo1344_oracle_round_trips` check correct decapsulation and
+implicit rejection. **The oracles are not checked against the NIST or
+FrodoKEM KAT files**, which are unavailable offline. Bitstream details may
+differ from the reference code: the Benes control-bit layout is the harness's
+own, and Frodo packing is plain big-endian. The figures therefore show the
+cost class of portable, unoptimized code on this host. They are not a vendor
+benchmark. Optimized implementations (bitsliced McEliece decoding, AVX2/NEON
+FrodoKEM) are typically much faster, decaps especially. Repeat these rows with
+the pinned library once one is approved.
 
 ### 5.1 Classic McEliece candidates
 
-| Parameter set | Public key | Secret key | Ciphertext | Shared secret | Latency | Peak heap | Peak stack |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| mceliece6960119f | 1,047,319 | 13,948 | 194 | 32 | not measured | not measured | not measured |
-| mceliece348864f | 261,120 | 6,492 | 96 | 32 | not measured | not measured | not measured |
-| mceliece8192128 (CDSK-52 KEM profile 0001, for comparison) | 1,357,824 | 14,120 | 208 | 32 | not measured | not measured | not measured |
+| Parameter set | Public key | Secret key | Ciphertext | Shared secret | Keygen attempts (fixed seed) |
+| --- | --- | --- | --- | --- | --- |
+| mceliece6960119f | 1,047,319 | 13,948 | 194 | 32 | 1 |
+| mceliece348864f | 261,120 | 6,492 | 96 | 32 | 1 |
+| mceliece8192128 (CDSK-52 KEM profile 0001, for comparison) | 1,357,824 | 14,120 | 208 | 32 | 4 |
+
+| Operation | Median | Min | Max | Peak heap (bytes) | Peak stack (bytes) |
+| --- | --- | --- | --- | --- | --- |
+| `mceliece6960119f_keygen` | 142.16 ms | 119.86 ms | 640.25 ms | 2,575,248 | 4443 (±1111) |
+| `mceliece6960119f_encaps` | 375.3 µs | 370.4 µs | 398.5 µs | 3,324 | 2222 (±1111) |
+| `mceliece6960119f_decaps` | 143.10 ms | 141.72 ms | 149.69 ms | 66,250 | 3332 (±1111) |
+| `mceliece348864f_keygen` | 22.61 ms | 21.99 ms | 23.10 ms | 688,616 | 4443 (±1111) |
+| `mceliece348864f_encaps` | 110.0 µs | 106.6 µs | 120.1 µs | 1,720 | 2222 (±1111) |
+| `mceliece348864f_decaps` | 37.42 ms | 35.93 ms | 38.04 ms | 33,152 | 3332 (±1111) |
+| `mceliece8192128_keygen` (4 seeded attempts per run) | 594.19 ms | 590.86 ms | 780.77 ms | 3,246,168 | 4443 (±1111) |
+| `mceliece8192128_encaps` | 504.7 µs | 492.6 µs | 850.8 µs | 3,328 | 3332 (±1111) |
+| `mceliece8192128_decaps` | 183.26 ms | 178.60 ms | 448.91 ms | 66,304 | 3332 (±1111) |
+
+Observations for review:
+
+- Peak heap is dominated by key generation's parity-check matrix and the public
+  key: about 2.6 MB for 6960119f, 0.7 MB for 348864f and 3.2 MB for
+  8192128. Every key-generation buffer is on the heap. Peak stack stays under
+  5 KB for every KEM operation, so stack is no obstacle on Mobile. Heap needs
+  a few MB for keygen.
+- Keygen time depends on the seed. The non-`f` set needs a systematic
+  matrix: three of the fixed seed's four attempts failed, and each timed run
+  repeats them. The `f` sets succeeded on the first attempt.
+- Decaps cost here is the unoptimized syndrome/root evaluation (O(n·t)
+  field multiplications). Bitsliced implementations cut it by orders of
+  magnitude. Do not read the decaps rows as a bound for a production library.
 
 The `f` sets use the semi-systematic key generation of the Classic McEliece
 specification. Their key bytes differ from the non-`f` set of the same size.
@@ -229,30 +296,40 @@ a 348864f bundle would be about 0.29 MB, and its REST hex form would fit under
 
 ### 5.2 Fallback candidate (reported separately)
 
-| Parameter set | Public key | Secret key | Ciphertext | Shared secret | Latency | Peak heap | Peak stack |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| FrodoKEM-1344 | 21,520 | 43,088 | 21,632 | 32 | not measured | not measured | not measured |
+| Parameter set | Public key | Secret key | Ciphertext | Shared secret |
+| --- | --- | --- | --- | --- |
+| FrodoKEM-1344 (SHAKE) | 21,520 | 43,088 | 21,632 | 32 |
+
+| Operation | Median | Min | Max | Peak heap (bytes) | Peak stack (bytes) |
+| --- | --- | --- | --- | --- | --- |
+| `frodokem1344_keygen` | 5.87 ms | 5.70 ms | 6.04 ms | 150,736 | 2222 (±1111) |
+| `frodokem1344_encaps` | 6.10 ms | 5.78 ms | 17.26 ms | 151,168 | 2222 (±1111) |
+| `frodokem1344_decaps` | 5.74 ms | 5.47 ms | 12.32 ms | 194,432 | 3332 (±1111) |
 
 FrodoKEM-1344 is an explicit design alternative only (spec section 9). The
 runtime never negotiates it. Its ciphertext would add about 21 KB to every
 custody envelope, against 208 bytes for McEliece. Its public key is about 63x
-smaller than mceliece8192128's.
+smaller than mceliece8192128's. On this oracle every operation takes a few
+milliseconds and under 200 KB of heap. It has no seeded-keygen retry loop.
 
-### 5.3 Completing these rows
+### 5.3 Replacing the oracles
 
-`pq_bench` already prints these rows. Filling them needs a reviewed decision to
-pin a KEM library, an audited Rust crate or vendored reference code. The library
-should expose seeded key generation for the deterministic custody profile.
-Add it as a dev-dependency under `pq-kat`, add `kem_keygen`, `kem_encaps` and
-`kem_decaps` ops for each parameter set to `OPS`, and replace the stand-ins in
-`kat.rs` with real McEliece vectors.
+Pinning a KEM library still needs a reviewed decision: an audited Rust crate
+or vendored reference code. The library should expose seeded key generation for
+the deterministic custody profile. Add it as a dev-dependency under `pq-kat`.
+Check it against the official KAT files, point `run_kem_op` in `pq_bench` at
+it, rerun this section, and replace the stand-ins in `kat.rs` with real
+McEliece vectors.
 
 ## 6. Dependency graph review (production and Mobile FFI)
 
 `pq-kat` gates only test and example targets. It enables no library code and
-no dependency. The only manifest addition is the dev-dependency `hmac = "0.12"`,
-already resolved through `hkdf` (`Cargo.lock` adds just that edge to
-`coincube-core`'s list). The library source (`coincube-core/src`) is unchanged.
+no dependency. The only manifest additions are the dev-dependencies
+`hmac = "0.12"` (already resolved through `hkdf`) and `sha3 = "0.10"` (already
+in the workspace lockfile). `Cargo.lock` adds just those two edges to
+`coincube-core`'s list. Dev-dependencies never enter the `normal`/`build`
+graph that the library and `coincube-keychain-ffi` link. The library source
+(`coincube-core/src`) is unchanged.
 
 Commands:
 
@@ -264,9 +341,11 @@ cargo tree -p coincube-keychain-ffi -e normal,build --prefix none --offline --lo
 
 Each output was diffed against the same command on the base commit's
 `coincube-core/Cargo.toml` and `Cargo.lock`. All three are **identical** (78
-crates for `coincube-core`, 79 for `coincube-keychain-ffi`). No workspace
-manifest enables `pq-kat`. Default-off behavior and production write paths are
-unchanged.
+crates for `coincube-core`, 79 for `coincube-keychain-ffi`). On 2026-12-18,
+after `sha3` was added, the three commands still return 78, 78 and 79 crates.
+`sha3` appears in none of them, and the `pq-kat` output equals the default
+output. No workspace manifest enables `pq-kat`. Default-off behavior and
+production write paths are unchanged.
 
 ## 7. Startup receipt
 

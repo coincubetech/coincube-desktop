@@ -9,8 +9,10 @@
 //! pre-operation baseline (counting global allocator) and peak stack (the
 //! smallest thread stack, found by binary search in child processes, on
 //! which the operation completes without overflowing). Sizes are exact
-//! encoded lengths. KEM rows without a pinned implementation are reported
-//! as not measured rather than estimated. Inputs are synthetic.
+//! encoded lengths. Classic McEliece and FrodoKEM-1344 are measured with
+//! the test-only oracles in `tests/pq_support/{mceliece,frodo}.rs`, which
+//! are round-trip checked but not NIST-KAT checked and are not candidate
+//! implementations. Inputs are synthetic.
 //! See docs/PQ_ENVELOPE_V2_BENCHMARKS.md.
 // The fixture's `serde_json::json!` literal nests deeper than the default limit.
 #![recursion_limit = "256"]
@@ -18,14 +20,17 @@
 #[path = "../tests/pq_support/mod.rs"]
 mod pq_support;
 
+use pq_support::codec::synthetic;
 use pq_support::envelope::{self, *};
 use pq_support::kat::{self, Signatures};
-use pq_support::slh_dsa;
+use pq_support::{frodo, mceliece, slh_dsa};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::HashMap;
 use std::convert::TryInto;
 use std::hint::black_box;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 struct Counting;
@@ -221,7 +226,137 @@ fn run_op(name: &str, i: &Inputs) {
         }
         "stack_calibration_256k" => stack_calibration(),
         "noop" => {}
-        other => panic!("unknown op {}", other),
+        other => run_kem_op(other),
+    }
+}
+
+/// Classic McEliece parameter sets measured with the test-only oracle.
+const MCELIECE: &[(&mceliece::Params, &str)] = &[
+    (&mceliece::MCELIECE6960119F, "benchmark candidate"),
+    (&mceliece::MCELIECE348864F, "benchmark candidate"),
+    (&mceliece::MCELIECE8192128, "CDSK-52 KEM profile 0001"),
+];
+const FRODO: &str = "frodokem1344";
+
+/// A KEM key pair and one ciphertext with its session key, built once per
+/// process (outside every measurement).
+struct KemFixture {
+    pk: Vec<u8>,
+    sk: Vec<u8>,
+    ct: Vec<u8>,
+    ss: [u8; 32],
+    attempts: usize,
+}
+
+fn mceliece_delta(p: &mceliece::Params) -> [u8; 32] {
+    synthetic(&format!("bench-{}-delta", p.name), 32)
+        .try_into()
+        .unwrap()
+}
+
+fn frodo_rand() -> [u8; frodo::KEYGEN_RAND_BYTES] {
+    synthetic("bench-frodo1344-keygen", frodo::KEYGEN_RAND_BYTES)
+        .try_into()
+        .unwrap()
+}
+
+fn frodo_mu() -> [u8; frodo::MU_BYTES] {
+    synthetic("bench-frodo1344-mu", frodo::MU_BYTES)
+        .try_into()
+        .unwrap()
+}
+
+fn kem_fixture(kem: &str) -> &'static KemFixture {
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static KemFixture>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(f) = cache.lock().unwrap().get(kem) {
+        return f;
+    }
+    let fx = if kem == FRODO {
+        let (pk, sk) = frodo::keygen(&frodo_rand());
+        let (ct, ss) = frodo::encaps(&pk, &frodo_mu());
+        KemFixture {
+            pk,
+            sk,
+            ct,
+            ss,
+            attempts: 1,
+        }
+    } else {
+        let p = mceliece_params(kem);
+        let kp = mceliece::keygen(p, &mceliece_delta(p));
+        let (ct, ss) = mceliece::encaps(p, &kp.pk, b"bench");
+        KemFixture {
+            pk: kp.pk,
+            sk: kp.sk,
+            ct,
+            ss,
+            attempts: kp.attempts,
+        }
+    };
+    let leaked: &'static KemFixture = Box::leak(Box::new(fx));
+    cache.lock().unwrap().insert(kem.to_string(), leaked);
+    leaked
+}
+
+fn mceliece_params(name: &str) -> &'static mceliece::Params {
+    MCELIECE
+        .iter()
+        .map(|(p, _)| *p)
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("unknown op {}", name))
+}
+
+/// `<kem>_keygen`, `<kem>_encaps` or `<kem>_decaps`. Key material is built
+/// (once, unmeasured) before the timed or probed call.
+fn run_kem_op(op: &str) {
+    let (kem, action) = op
+        .rsplit_once('_')
+        .unwrap_or_else(|| panic!("unknown op {}", op));
+    if kem == FRODO {
+        match action {
+            "keygen" => {
+                black_box(frodo::keygen(black_box(&frodo_rand())));
+            }
+            "encaps" => {
+                let f = kem_fixture(kem);
+                let (ct, ss) = frodo::encaps(black_box(&f.pk), &frodo_mu());
+                assert_eq!(ss, f.ss);
+                black_box(ct);
+            }
+            "decaps" => {
+                let f = kem_fixture(kem);
+                assert_eq!(frodo::decaps(&f.sk, black_box(&f.ct)), f.ss);
+            }
+            _ => panic!("unknown op {}", op),
+        }
+        return;
+    }
+    let p = mceliece_params(kem);
+    match action {
+        "keygen" => {
+            black_box(mceliece::keygen(p, black_box(&mceliece_delta(p))));
+        }
+        "encaps" => {
+            let f = kem_fixture(kem);
+            let (ct, ss) = mceliece::encaps(p, black_box(&f.pk), b"bench");
+            assert_eq!(ss, f.ss);
+            black_box(ct);
+        }
+        "decaps" => {
+            let f = kem_fixture(kem);
+            assert_eq!(mceliece::decaps(p, &f.sk, black_box(&f.ct)), f.ss);
+        }
+        _ => panic!("unknown op {}", op),
+    }
+}
+
+/// Build the key material an op needs, so a stack probe measures only the op.
+fn prepare(op: &str) {
+    if let Some((kem, action)) = op.rsplit_once('_') {
+        if action != "keygen" && (kem == FRODO || MCELIECE.iter().any(|(p, _)| p.name == kem)) {
+            kem_fixture(kem);
+        }
     }
 }
 
@@ -339,6 +474,7 @@ fn ballast(levels: usize, f: &dyn Fn()) {
 /// child, which the parent observes as failure.
 fn stack_probe(op: &str, levels: usize) -> ! {
     let i = inputs();
+    prepare(op);
     let op = op.to_string();
     let ok = std::thread::scope(|s| {
         std::thread::Builder::new()
@@ -444,26 +580,9 @@ fn main() {
     }
 
     println!("## SLH-DSA-SHA2-256s and envelope operations (measured)\n");
-    println!("| Operation | Median | Min | Max | Peak heap (bytes) | Peak stack (bytes) |");
-    println!("| --- | --- | --- | --- | --- | --- |");
+    print_header();
     for (op, desc) in OPS {
-        let (med, min, max, heap) = measure(op, &i, iterations);
-        let stack = match &cal {
-            None => "not measured".to_string(),
-            Some(c) => peak_stack(op, c)
-                .map(|b| format!("{} (±{:.0})", b, c.bytes_per_level))
-                .unwrap_or_else(|| "probe failed".into()),
-        };
-        println!(
-            "| `{}` — {} | {} | {} | {} | {} | {} |",
-            op,
-            desc,
-            fmt_d(med),
-            fmt_d(min),
-            fmt_d(max),
-            heap,
-            stack
-        );
+        print_row(op, desc, &i, iterations, cal.as_ref());
     }
 
     println!("\n## Encoded sizes (exact, from the KAT fixture)\n");
@@ -494,41 +613,89 @@ fn main() {
         println!("| {} | {} |", k, v);
     }
 
-    println!("\n## KEM parameter sets (sizes from the specifications; NOT measured)\n");
-    println!("No pinned Classic McEliece or FrodoKEM implementation is linked into this");
-    println!("harness, so latency, heap and stack are not reported for these rows.\n");
-    println!("| Parameter set | Role | Public key | Secret key | Ciphertext | Shared secret | Latency / heap / stack |");
+    println!("\n## Classic McEliece (measured with the test-only oracle)\n");
+    println!("Portable transcription (`tests/pq_support/mceliece.rs`), round-trip checked");
+    println!("on every encaps/decaps run, not checked against NIST KAT files.\n");
+    println!("| Parameter set | Role | Public key | Secret key | Ciphertext | Shared secret | Keygen attempts (fixed seed) |");
     println!("| --- | --- | --- | --- | --- | --- | --- |");
-    for (name, role, pk, sk, ct) in KEMS {
+    for (p, role) in MCELIECE {
+        let f = kem_fixture(p.name);
+        assert_eq!(f.pk.len(), p.public_key_bytes());
+        assert_eq!(f.sk.len(), p.secret_key_bytes());
+        assert_eq!(f.ct.len(), p.ciphertext_bytes());
         println!(
-            "| {} | {} | {} | {} | {} | 32 | not measured |",
-            name, role, pk, sk, ct
+            "| {} | {} | {} | {} | {} | 32 | {} |",
+            p.name,
+            role,
+            f.pk.len(),
+            f.sk.len(),
+            f.ct.len(),
+            f.attempts
+        );
+    }
+    println!();
+    print_header();
+    for (p, _) in MCELIECE {
+        for action in ["keygen", "encaps", "decaps"] {
+            let op = format!("{}_{}", p.name, action);
+            print_row(
+                &op,
+                &format!("{} {}", p.name, action),
+                &i,
+                iterations,
+                cal.as_ref(),
+            );
+        }
+    }
+
+    println!("\n## Fallback candidate: FrodoKEM-1344-SHAKE (measured with the test-only oracle)\n");
+    let f = kem_fixture(FRODO);
+    assert_eq!(f.pk.len(), frodo::PUBLIC_KEY_BYTES);
+    assert_eq!(f.sk.len(), frodo::SECRET_KEY_BYTES);
+    assert_eq!(f.ct.len(), frodo::CIPHERTEXT_BYTES);
+    println!("| Parameter set | Public key | Secret key | Ciphertext | Shared secret |");
+    println!("| --- | --- | --- | --- | --- |");
+    println!(
+        "| FrodoKEM-1344 | {} | {} | {} | {} |\n",
+        f.pk.len(),
+        f.sk.len(),
+        f.ct.len(),
+        frodo::SHARED_SECRET_BYTES
+    );
+    print_header();
+    for action in ["keygen", "encaps", "decaps"] {
+        let op = format!("{}_{}", FRODO, action);
+        print_row(
+            &op,
+            &format!("FrodoKEM-1344 {}", action),
+            &i,
+            iterations,
+            cal.as_ref(),
         );
     }
 }
 
-/// (name, role, public key, secret key, ciphertext) in bytes.
-const KEMS: &[(&str, &str, usize, usize, usize)] = &[
-    (
-        "mceliece6960119f",
-        "benchmark candidate",
-        1_047_319,
-        13_948,
-        194,
-    ),
-    ("mceliece348864f", "benchmark candidate", 261_120, 6_492, 96),
-    (
-        "mceliece8192128",
-        "CDSK-52 profile 0001",
-        1_357_824,
-        14_120,
-        208,
-    ),
-    (
-        "FrodoKEM-1344",
-        "fallback candidate",
-        21_520,
-        43_088,
-        21_632,
-    ),
-];
+fn print_header() {
+    println!("| Operation | Median | Min | Max | Peak heap (bytes) | Peak stack (bytes) |");
+    println!("| --- | --- | --- | --- | --- | --- |");
+}
+
+fn print_row(op: &str, desc: &str, i: &Inputs, iterations: usize, cal: Option<&StackCal>) {
+    let (med, min, max, heap) = measure(op, i, iterations);
+    let stack = match cal {
+        None => "not measured".to_string(),
+        Some(c) => peak_stack(op, c)
+            .map(|b| format!("{} (±{:.0})", b, c.bytes_per_level))
+            .unwrap_or_else(|| "probe failed".into()),
+    };
+    println!(
+        "| `{}` — {} | {} | {} | {} | {} | {} |",
+        op,
+        desc,
+        fmt_d(med),
+        fmt_d(min),
+        fmt_d(max),
+        heap,
+        stack
+    );
+}

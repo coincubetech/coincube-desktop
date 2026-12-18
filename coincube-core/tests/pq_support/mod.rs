@@ -8,5 +8,7 @@
 
 pub mod codec;
 pub mod envelope;
+pub mod frodo;
 pub mod kat;
+pub mod mceliece;
 pub mod slh_dsa;

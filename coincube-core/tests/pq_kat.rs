@@ -232,6 +232,77 @@ fn pq_kat_negative_vectors_fail_closed() {
     }
 }
 
+/// The benchmark oracles produce the parameter sets' specified lengths.
+#[test]
+fn pq_kat_kem_oracle_sizes_match_parameter_sets() {
+    use pq_support::{frodo, mceliece::*};
+    for (p, pk, sk, ct) in [
+        (&MCELIECE348864F, 261_120, 6_492, 96),
+        (&MCELIECE6960119F, 1_047_319, 13_948, 194),
+        (&MCELIECE8192128, 1_357_824, 14_120, 208),
+    ] {
+        assert_eq!(p.public_key_bytes(), pk, "{}", p.name);
+        assert_eq!(p.secret_key_bytes(), sk, "{}", p.name);
+        assert_eq!(p.ciphertext_bytes(), ct, "{}", p.name);
+    }
+    assert_eq!(frodo::PUBLIC_KEY_BYTES, 21_520);
+    assert_eq!(frodo::SECRET_KEY_BYTES, 43_088);
+    assert_eq!(frodo::CIPHERTEXT_BYTES, 21_632);
+}
+
+fn mceliece_round_trip(p: &pq_support::mceliece::Params) {
+    use pq_support::{codec::synthetic, mceliece};
+    let delta: [u8; 32] = synthetic(&format!("bench-{}-delta", p.name), 32)
+        .try_into()
+        .unwrap();
+    let kp = mceliece::keygen(p, &delta);
+    assert_eq!(kp.pk.len(), p.public_key_bytes());
+    assert_eq!(kp.sk.len(), p.secret_key_bytes());
+    // Seeded key generation is deterministic.
+    assert_eq!(mceliece::keygen(p, &delta).pk, kp.pk);
+    for i in 0..3u8 {
+        let (ct, k) = mceliece::encaps(p, &kp.pk, &[i]);
+        assert_eq!(ct.len(), p.ciphertext_bytes());
+        assert_eq!(mceliece::decaps(p, &kp.sk, &ct), k, "{} #{}", p.name, i);
+        // Implicit rejection: a flipped syndrome bit yields an unrelated key.
+        let mut bad = ct.clone();
+        bad[0] ^= 1;
+        assert_ne!(mceliece::decaps(p, &kp.sk, &bad), k);
+    }
+}
+
+#[test]
+fn pq_kat_mceliece348864f_oracle_round_trips() {
+    mceliece_round_trip(&pq_support::mceliece::MCELIECE348864F);
+}
+
+/// Slow in a debug build; `pq_bench` also asserts every round trip.
+#[test]
+fn pq_kat_mceliece6960119f_oracle_round_trips() {
+    mceliece_round_trip(&pq_support::mceliece::MCELIECE6960119F);
+}
+
+#[test]
+fn pq_kat_frodo1344_oracle_round_trips() {
+    use pq_support::{codec::synthetic, frodo};
+    let rand: [u8; frodo::KEYGEN_RAND_BYTES] =
+        synthetic("bench-frodo1344-keygen", frodo::KEYGEN_RAND_BYTES)
+            .try_into()
+            .unwrap();
+    let (pk, sk) = frodo::keygen(&rand);
+    assert_eq!(pk.len(), frodo::PUBLIC_KEY_BYTES);
+    assert_eq!(sk.len(), frodo::SECRET_KEY_BYTES);
+    let mu: [u8; frodo::MU_BYTES] = synthetic("bench-frodo1344-mu", frodo::MU_BYTES)
+        .try_into()
+        .unwrap();
+    let (ct, ss) = frodo::encaps(&pk, &mu);
+    assert_eq!(ct.len(), frodo::CIPHERTEXT_BYTES);
+    assert_eq!(frodo::decaps(&sk, &ct), ss);
+    let mut bad = ct.clone();
+    bad[100] ^= 0x80;
+    assert_ne!(frodo::decaps(&sk, &bad), ss);
+}
+
 /// Deterministic SLH-DSA signing reproduces a stored signature exactly. One
 /// signature keeps the debug-mode run time bounded; `pq_kat_gen --check`
 /// re-signs all of them in release mode.
