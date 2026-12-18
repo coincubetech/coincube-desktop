@@ -120,7 +120,10 @@ impl ImportDescriptor {
             }
             Err(refusal) => {
                 self.imported_descriptor.valid = false;
-                self.wrong_network = !matches!(refusal, DescriptorRefusal::Unreadable);
+                self.wrong_network = !matches!(
+                    refusal,
+                    DescriptorRefusal::Unreadable | DescriptorRefusal::Taproot
+                );
                 self.phrase.refusal = Some(refusal);
             }
         }

@@ -15,7 +15,7 @@
 
 use std::{collections::HashSet, path::PathBuf, str::FromStr};
 
-use coincube_ui::localized_format;
+use coincube_ui::{locale::copy, localized_format};
 
 use coincube_core::{
     descriptors::CoincubeDescriptor,
@@ -52,6 +52,8 @@ pub enum DescriptorRefusal {
     FileForOtherNetwork { file: ChainId, selected: ChainId },
     /// A chain-tagged file for Bitcoin Blake2b (or a Blake2b launcher network).
     Blake2b,
+    /// A Taproot (`tr()`) Vault. Vaults are P2WSH only, as at creation.
+    Taproot,
     /// Not a descriptor this app can read.
     Unreadable,
 }
@@ -77,6 +79,9 @@ impl DescriptorRefusal {
                 "This descriptor file is for Bitcoin Blake2b.",
                 "Este archivo de descriptor es de Bitcoin Blake2b."
             ),
+            Self::Taproot => {
+                copy("This Vault uses Taproot, which COINCUBE doesn't support.").to_owned()
+            }
             Self::Unreadable => localized_format!(
                 "COINCUBE can't read this descriptor.",
                 "COINCUBE no puede leer este descriptor."
@@ -125,6 +130,7 @@ impl DescriptorRefusal {
                 ),
                 nothing
             ),
+            Self::Taproot => format!("{} {}", copy("Use a P2WSH Vault descriptor."), nothing),
             Self::Unreadable => localized_format!(
                 "Paste the whole descriptor, including the checksum after the #, or choose the file you exported.",
                 "Pega el descriptor completo, incluida la suma de verificación después del #, o elige el archivo que exportaste."
@@ -153,6 +159,20 @@ fn keys_fit_chain(
     }
 }
 
+/// Whether a parsed descriptor can be restored as a Vault on `chain`: its keys
+/// fit the chain and it is P2WSH (Vaults are never Taproot, as at creation in
+/// [`crate::installer::proposal`]).
+fn restorable_vault(
+    descriptor: CoincubeDescriptor,
+    chain: ChainId,
+) -> Result<CoincubeDescriptor, DescriptorRefusal> {
+    keys_fit_chain(&descriptor, chain)?;
+    if descriptor.is_taproot() {
+        return Err(DescriptorRefusal::Taproot);
+    }
+    Ok(descriptor)
+}
+
 /// Read a pasted descriptor or the contents of a descriptor file for a restore
 /// on `chain`. A file may be the bare descriptor text or the single-account,
 /// chain-tagged JSON that [`crate::export::import_descriptor`] also accepts;
@@ -166,8 +186,7 @@ pub fn read_vault_descriptor(
     }
     let input = input.trim();
     if let Ok(descriptor) = CoincubeDescriptor::from_str(input) {
-        keys_fit_chain(&descriptor, chain)?;
-        return Ok(descriptor);
+        return restorable_vault(descriptor, chain);
     }
     let backup: Backup = serde_json::from_str(input).map_err(|_| DescriptorRefusal::Unreadable)?;
     let file_chain = backup
@@ -197,8 +216,7 @@ pub fn read_vault_descriptor(
     };
     let descriptor = CoincubeDescriptor::from_str(account.descriptor.trim())
         .map_err(|_| DescriptorRefusal::Unreadable)?;
-    keys_fit_chain(&descriptor, chain)?;
-    Ok(descriptor)
+    restorable_vault(descriptor, chain)
 }
 
 /// One key of the Vault, as the review lists it.

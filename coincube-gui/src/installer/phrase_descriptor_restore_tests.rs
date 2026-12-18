@@ -788,6 +788,120 @@ async fn btcb2_descriptor_refused_nothing_installed() {
     assert!(is_empty_dir(dir.path()));
 }
 
+/// A single-key Taproot (`tr()`) Vault from the phrase. Vaults are P2WSH only,
+/// so the restore must refuse it.
+fn taproot_vault(network: Network) -> CoincubeDescriptor {
+    let me = signer_from(&phrase(), network);
+    let descriptor = CoincubeDescriptor::new(
+        CoincubePolicy::new(
+            PathInfo::Single(key(&me, "48'/0'/0'/2'")),
+            BTreeMap::from([(TIMELOCK, PathInfo::Single(key(&me, "48'/0'/1'/2'")))]),
+        )
+        .unwrap(),
+    );
+    assert!(descriptor.is_taproot());
+    assert!(descriptor.to_string().starts_with("tr("));
+    descriptor
+}
+
+const TAPROOT_TITLE: &str = "This Vault uses Taproot, which COINCUBE doesn't support.";
+const TAPROOT_DETAIL: &str = "Use a P2WSH Vault descriptor. Nothing has been installed.";
+
+/// The step is locked on the Taproot refusal, shows its reason (in English
+/// and Spanish) and no key review, and nothing reached the disk.
+async fn assert_taproot_refused(installer: &Installer, dir: &std::path::Path) {
+    use coincube_ui::locale::{render_in, Language};
+
+    assert_eq!(installer.current, 1, "Continue stays locked");
+    assert!(installer.context.descriptor.is_none());
+    assert!(
+        installer.context.restore_pin.is_none(),
+        "no PIN was asked for"
+    );
+    let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
+    assert!(labels.iter().any(|l| l == TAPROOT_TITLE), "{:?}", labels);
+    assert!(labels.iter().any(|l| l == TAPROOT_DETAIL), "{:?}", labels);
+    assert!(!labels
+        .iter()
+        .any(|l| l == "Signs here" || l == "Not on this device"));
+
+    let spanish = crate::home::restore_frame::rendered_labels(render_in(Language::Spanish, || {
+        installer.view()
+    }))
+    .await;
+    assert!(
+        spanish
+            .iter()
+            .any(|l| l == "Este Vault usa Taproot, que COINCUBE no admite."),
+        "{:?}",
+        spanish
+    );
+    assert!(
+        spanish
+            .iter()
+            .any(|l| l == "Usa un descriptor de Vault P2WSH. No se ha instalado nada."),
+        "{:?}",
+        spanish
+    );
+
+    // No seed file, no Cube record, no Vault.
+    assert!(is_empty_dir(dir), "nothing was written");
+}
+
+#[tokio::test]
+async fn taproot_descriptor_refused_nothing_installed() {
+    let taproot = taproot_vault(Network::Bitcoin).to_string();
+    let refusal =
+        crate::installer::phrase_descriptor::read_vault_descriptor(&taproot, ChainId::Bitcoin)
+            .unwrap_err();
+    assert_eq!(refusal, DescriptorRefusal::Taproot);
+    assert_eq!(refusal.title(), TAPROOT_TITLE);
+    assert_eq!(refusal.detail(), TAPROOT_DETAIL);
+
+    // Refused on test networks too, not only on Bitcoin.
+    assert_eq!(
+        crate::installer::phrase_descriptor::read_vault_descriptor(
+            &taproot_vault(Network::Testnet).to_string(),
+            ChainId::Testnet4,
+        ),
+        Err(DescriptorRefusal::Taproot)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    enter_phrase(&mut installer);
+    assert_eq!(installer.current, 1);
+    enter_descriptor(&mut installer, &taproot);
+    assert_taproot_refused(&installer, dir.path()).await;
+}
+
+#[tokio::test]
+async fn taproot_descriptor_file_refused_nothing_installed() {
+    let mut file =
+        crate::backup::Backup::from_descriptor(taproot_vault(Network::Bitcoin), Network::Bitcoin);
+    file.chain = Some(ChainId::Bitcoin);
+    let file = file.to_string();
+    assert_eq!(
+        crate::installer::phrase_descriptor::read_vault_descriptor(&file, ChainId::Bitcoin),
+        Err(DescriptorRefusal::Taproot)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let mut installer = installer(&root);
+    enter_phrase(&mut installer);
+    assert_eq!(installer.current, 1);
+    drop(installer.update(Message::DefineDescriptor(
+        message::DefineDescriptor::DescriptorFileLoaded(
+            0,
+            Ok(("coincube-taproot-vault.json".into(), file)),
+        ),
+    )));
+    drop(installer.update(Message::Next));
+    assert_taproot_refused(&installer, dir.path()).await;
+}
+
 #[test]
 fn unreadable_descriptor_is_refused_with_its_remedy() {
     let refusal = crate::installer::phrase_descriptor::read_vault_descriptor(
