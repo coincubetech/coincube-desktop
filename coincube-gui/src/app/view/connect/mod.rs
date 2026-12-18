@@ -1444,9 +1444,13 @@ fn plan_provenance_display(plan: &ConnectPlan) -> Option<(&str, Option<&str>)> {
 ///   recovery- and duress-alert bullets read as included "Recovery alerts".
 /// - Connect-enforced spending policies are not sold yet (decision 9, I9):
 ///   any policy bullet becomes the Coming soon row.
-/// - A bullet the server marks "(coming soon)" is Coming soon.
+/// - A bullet the server marks "(coming soon)" is Coming soon (including
+///   Recovery Kit bullets, which keep `ComingSoon` in
+///   `billing::append_catalog_feature_rows` instead of being restated from
+///   `recovery_kit_limit`).
 /// - The per-network Cube count is its own "Cubes per network" row, built
-///   from the entitlement, so a "N cubes per network" bullet is dropped.
+///   from the entitlement, so a "N cubes per network" bullet is dropped
+///   while "Cube Recovery Kit ..." bullets are kept for billing.
 fn launch_feature_copy(feature: &str) -> Option<(String, billing::FeatureValue)> {
     use billing::FeatureValue;
     let trimmed = feature.trim();
@@ -1457,7 +1461,11 @@ fn launch_feature_copy(feature: &str) -> Option<(String, billing::FeatureValue)>
         }
         _ => {}
     }
-    if key.contains("duress") || (key.contains("cube") && key.contains("per network")) {
+    if key.contains("duress") {
+        return None;
+    }
+    if !key.starts_with("cube recovery kit") && key.contains("cube") && key.contains("per network")
+    {
         return None;
     }
     if key.contains("polic") {
@@ -3505,6 +3513,23 @@ mod renewal_banner_tests {
         // The Cube count is its own row, from the entitlement.
         assert_eq!(copy("4 cubes per network"), None);
         assert_eq!(copy("1 cube per network"), None);
+        // Recovery Kit bullets mentioning "per network" are kept for
+        // `recovery_kit_copy` to restate from `recovery_kit_limit`, while
+        // server-marked coming-soon kit bullets keep `ComingSoon`.
+        assert_eq!(
+            copy("Cube Recovery Kit (up to 3 per network)"),
+            Some((
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                Included
+            ))
+        );
+        assert_eq!(
+            copy("Cube Recovery Kit (up to 3 per network) (coming soon)"),
+            Some((
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                ComingSoon
+            ))
+        );
         assert_eq!(
             copy("More Cubes"),
             Some(("More Cubes".to_string(), Included))
@@ -4166,25 +4191,39 @@ mod renewal_banner_tests {
             [
                 "Cubes per network",
                 "Esplora access",
+                "Cube Recovery Kit (up to 3 per network)",
                 "Recovery alerts",
                 billing::SPENDING_POLICIES,
             ]
         );
         assert_eq!(rows[0].1, Value("Up to 3".to_string()));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 3 per network)".to_string(),
+            Included
+        )));
         assert_eq!(rows.last().unwrap().1, ComingSoon);
         assert!(!names.iter().any(|n| n.to_lowercase().contains("duress")));
 
         account.plan = Some(plan(PlanTier::Estate, PlanStatus::Active, None));
         let rows = billing::account_feature_rows(&account);
         assert_eq!(rows[0].1, Value("Up to 10".to_string()));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 10 per network)".to_string(),
+            Included
+        )));
         assert!(rows.contains(&("Inheritance escrow".to_string(), Included)));
         assert!(rows.contains(&("Recovery alerts".to_string(), Included)));
         assert_eq!(rows.last().unwrap().0, billing::SPENDING_POLICIES);
 
-        // Free: one Cube, recovery alerts included, no Coming soon policies.
+        // Free: one Cube, Recovery Kit muted/not included, recovery alerts
+        // included, no Coming soon policies.
         account.plan = Some(plan(PlanTier::Free, PlanStatus::Active, None));
         let rows = billing::account_feature_rows(&account);
         assert_eq!(rows[0].1, Muted("1 on Free".to_string()));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (not included)".to_string(),
+            Muted("Not included".to_string())
+        )));
         assert!(rows.contains(&("Recovery alerts".to_string(), Included)));
         assert!(!rows.iter().any(|(_, v)| *v == ComingSoon));
     }
@@ -4210,7 +4249,66 @@ mod renewal_banner_tests {
             "Cube Recovery Kit (up to 10 per network)".to_string(),
             Included
         )));
+        assert_eq!(
+            rows.iter()
+                .filter(|(n, _)| n.starts_with("Cube Recovery Kit"))
+                .count(),
+            1
+        );
         assert!(!rows.iter().any(|(n, _)| n.contains("up to 7")));
+
+        // A catalog bullet already containing "per network" is normalized in
+        // place rather than dropped by `launch_feature_copy`.
+        let mut features = billing_v2_features();
+        features
+            .plans
+            .iter_mut()
+            .find(|p| p.name == "estate")
+            .unwrap()
+            .features
+            .insert(0, "Cube Recovery Kit (up to 7 per network)".to_string());
+        account.features = Some(features);
+        let rows = billing::account_feature_rows(&account);
+        assert_eq!(
+            rows[1],
+            (
+                "Cube Recovery Kit (up to 10 per network)".to_string(),
+                Included
+            )
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(n, _)| n.starts_with("Cube Recovery Kit"))
+                .count(),
+            1
+        );
+
+        // A server-marked coming-soon Recovery Kit bullet keeps ComingSoon
+        // even when the tier has a positive kit limit, without duplicating the
+        // kit row.
+        let mut features = billing_v2_features();
+        features
+            .plans
+            .iter_mut()
+            .find(|p| p.name == "estate")
+            .unwrap()
+            .features
+            .insert(
+                0,
+                "Cube Recovery Kit (up to 10 per network) (coming soon)".to_string(),
+            );
+        account.features = Some(features);
+        let rows = billing::account_feature_rows(&account);
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (up to 10 per network)".to_string(),
+            billing::FeatureValue::ComingSoon
+        )));
+        assert_eq!(
+            rows.iter()
+                .filter(|(n, _)| n.starts_with("Cube Recovery Kit"))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -4412,6 +4510,10 @@ mod renewal_banner_tests {
         account.plan = Some(lapsed);
         let rows = billing::account_feature_rows(&account);
         assert_eq!(rows[0].1, billing::FeatureValue::Muted("1 on Free".into()));
+        assert!(rows.contains(&(
+            "Cube Recovery Kit (not included)".to_string(),
+            billing::FeatureValue::Muted("Not included".to_string())
+        )));
         assert!(!rows.iter().any(|(n, _)| n == billing::SPENDING_POLICIES));
     }
 
