@@ -14,7 +14,7 @@ use crate::{
         message::Message,
         phrase_descriptor::{
             existing_hidden_cube_error, existing_seed_unnamed_error,
-            existing_seed_unreadable_error, inspect_existing_seed,
+            existing_seed_unreadable_error, inspect_existing_seed, resumable_pending_restore,
         },
         step::{recovery_kit_file_restore::ExistingCube, Step},
         view,
@@ -68,6 +68,7 @@ pub struct RecoverMnemonic {
     current: usize,
     suggestions: Vec<String>,
     error: Option<String>,
+    can_retry_error: bool,
     existing_cube: Option<ExistingCube>,
     signed_in: bool,
     user_id: Option<u32>,
@@ -84,6 +85,7 @@ impl Default for RecoverMnemonic {
             current: 0,
             suggestions: Vec::new(),
             error: None,
+            can_retry_error: false,
             existing_cube: None,
             signed_in: false,
             user_id: None,
@@ -123,6 +125,7 @@ impl Step for RecoverMnemonic {
             Message::MnemonicWord(index, value) => {
                 if self.required {
                     self.error = None;
+                    self.can_retry_error = false;
                     self.existing_cube = None;
                 }
                 if let Some((word, valid)) = self.words.get_mut(index) {
@@ -156,6 +159,7 @@ impl Step for RecoverMnemonic {
     fn apply(&mut self, ctx: &mut Context) -> bool {
         if self.required {
             self.error = None;
+            self.can_retry_error = false;
             self.existing_cube = None;
         }
         if self.required && self.words.iter().any(|(_, valid)| !valid) {
@@ -197,9 +201,33 @@ impl Step for RecoverMnemonic {
                     }
                 }
                 Ok(Some(found)) => {
-                    ctx.recovered_signer = None;
-                    ctx.cube_id = None;
-                    if let Some(cube) = found.cube {
+                    if found.cube.is_none() {
+                        match resumable_pending_restore(
+                            &ctx.coincube_directory,
+                            ctx.bitcoin_config.chain,
+                            &signer,
+                            &found,
+                        ) {
+                            Ok(Some(record)) => {
+                                ctx.cube_id = Some(record.cube_id);
+                            }
+                            Ok(None) => {
+                                ctx.recovered_signer = None;
+                                ctx.cube_id = None;
+                                self.error = Some(existing_seed_unnamed_error());
+                                return false;
+                            }
+                            Err(_) => {
+                                ctx.recovered_signer = None;
+                                ctx.cube_id = None;
+                                self.can_retry_error = true;
+                                self.error = Some(existing_seed_unreadable_error());
+                                return false;
+                            }
+                        }
+                    } else if let Some(cube) = found.cube {
+                        ctx.recovered_signer = None;
+                        ctx.cube_id = None;
                         if settings::cube_hidden_from_account(
                             found.connect_owner.as_ref(),
                             self.signed_in,
@@ -209,14 +237,13 @@ impl Step for RecoverMnemonic {
                         } else {
                             self.existing_cube = Some(cube);
                         }
-                    } else {
-                        self.error = Some(existing_seed_unnamed_error());
+                        return false;
                     }
-                    return false;
                 }
                 Err(_) => {
                     ctx.recovered_signer = None;
                     ctx.cube_id = None;
+                    self.can_retry_error = true;
                     self.error = Some(existing_seed_unreadable_error());
                     return false;
                 }
@@ -265,6 +292,7 @@ impl Step for RecoverMnemonic {
                 self.current,
                 &self.suggestions,
                 self.error.as_ref(),
+                self.can_retry_error,
                 self.existing_cube.as_ref(),
             );
         }

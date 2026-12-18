@@ -200,9 +200,21 @@ pub fn phrase_restore_descriptor<'a>(
                         ),
                 )
                 .push(
-                    button::secondary(None, localized_copy("Choose another file")).on_press(
-                        Message::DefineDescriptor(message::DefineDescriptor::ChooseDescriptorFile),
-                    ),
+                    Row::new()
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(
+                            button::secondary(None, localized_copy("Choose another file"))
+                                .on_press(Message::DefineDescriptor(
+                                    message::DefineDescriptor::ChooseDescriptorFile,
+                                )),
+                        )
+                        .push(
+                            button::secondary(None, localized_copy("Paste descriptor instead"))
+                                .on_press(Message::DefineDescriptor(
+                                    message::DefineDescriptor::ClearDescriptorFile,
+                                )),
+                        ),
                 ),
         )
         .width(Length::Fill)
@@ -2128,8 +2140,10 @@ pub fn restored<'a>(
 pub fn claim_setup_install<'a>(
     progress: (usize, usize),
     generating: bool,
+    installed: bool,
     warning: Option<&'a String>,
 ) -> Element<'a, Message> {
+    let retry_save = installed && !generating && warning.is_some();
     layout(
         progress,
         localized_copy("Bitcoin Blake2b copy"),
@@ -2140,9 +2154,14 @@ pub fn claim_setup_install<'a>(
                 localized_copy("Your Bitcoin Blake2b copy is ready. Its coins aren't split yet: you can split them from either Cube's Coin control.")
             }))
             .push(warning.map(|e| card::invalid(text(coincube_ui::locale::notice(e.clone())))))
+            .push(retry_save.then(|| {
+                button::primary(None, localized_copy("Retry"))
+                    .on_press(Message::RetryCubeSave)
+                    .width(FOOTER_BUTTON_WIDTH)
+            }))
             .push(p1_regular(localized_copy("Creating the copy didn't move or split any coins."))),
         true,
-        (!generating && warning.is_some()).then_some(Message::Previous),
+        (!generating && warning.is_some() && !installed).then_some(Message::Previous),
     )
 }
 
@@ -2163,6 +2182,24 @@ pub fn install<'a>(
     )
 }
 
+pub fn install_final<'a>(
+    progress: (usize, usize),
+    generating: bool,
+    installed: bool,
+    warning: Option<&'a String>,
+    connect_vault_caption: Option<String>,
+) -> Element<'a, Message> {
+    install_titled_inner(
+        "Finalize installation",
+        progress,
+        generating,
+        installed && warning.is_none(),
+        installed && !generating && warning.is_some(),
+        warning,
+        connect_vault_caption,
+    )
+}
+
 /// [`install`] under another title, for a step that waits on something
 /// other than the final write.
 pub fn install_titled<'a>(
@@ -2173,7 +2210,27 @@ pub fn install_titled<'a>(
     warning: Option<&'a String>,
     connect_vault_caption: Option<String>,
 ) -> Element<'a, Message> {
-    let prev_msg = if !generating && warning.is_some() {
+    install_titled_inner(
+        title,
+        progress,
+        generating,
+        installed,
+        false,
+        warning,
+        connect_vault_caption,
+    )
+}
+
+fn install_titled_inner<'a>(
+    title: &'static str,
+    progress: (usize, usize),
+    generating: bool,
+    installed: bool,
+    retry_cube_save: bool,
+    warning: Option<&'a String>,
+    connect_vault_caption: Option<String>,
+) -> Element<'a, Message> {
+    let prev_msg = if !generating && warning.is_some() && !retry_cube_save {
         Some(Message::Previous)
     } else {
         None
@@ -2185,6 +2242,12 @@ pub fn install_titled<'a>(
             .push(warning.map(|e| card::invalid(text(coincube_ui::locale::notice(e.clone())))))
             .push(if generating {
                 Container::new(text(localized_copy("Installing...")))
+            } else if retry_cube_save {
+                Container::new(
+                    button::primary(None, localized_copy("Retry"))
+                        .on_press(Message::RetryCubeSave)
+                        .width(FOOTER_BUTTON_WIDTH),
+                )
             } else if installed {
                 Container::new(
                     Row::new()
@@ -2519,6 +2582,7 @@ pub fn recover_mnemonic<'a>(
         suggestions,
         recover,
         error,
+        false,
         None,
         false,
     )
@@ -2530,6 +2594,7 @@ pub fn required_recovery_phrase<'a>(
     current: usize,
     suggestions: &'a [String],
     error: Option<&'a String>,
+    can_retry_error: bool,
     existing_cube: Option<&'a crate::installer::step::recovery_kit_file_restore::ExistingCube>,
 ) -> Element<'a, Message> {
     recovery_phrase(
@@ -2539,6 +2604,7 @@ pub fn required_recovery_phrase<'a>(
         suggestions,
         true,
         error,
+        can_retry_error,
         existing_cube,
         true,
     )
@@ -2552,6 +2618,7 @@ fn recovery_phrase<'a>(
     suggestions: &'a [String],
     recover: bool,
     error: Option<&'a String>,
+    can_retry_error: bool,
     existing_cube: Option<&'a crate::installer::step::recovery_kit_file_restore::ExistingCube>,
     required: bool,
 ) -> Element<'a, Message> {
@@ -2592,7 +2659,8 @@ fn recovery_phrase<'a>(
             .push(
                 button::secondary(None, localized_copy("Next"))
                     .on_press_maybe(
-                        (!words.iter().any(|(_, valid)| !valid) && error.is_none())
+                        (!words.iter().any(|(_, valid)| !valid)
+                            && (error.is_none() || can_retry_error))
                             .then_some(Message::Next),
                     )
                     .width(FOOTER_BUTTON_WIDTH),

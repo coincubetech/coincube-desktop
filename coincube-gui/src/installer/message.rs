@@ -532,8 +532,11 @@ pub enum DefineDescriptor {
     ImportDescriptor(String),
     /// Phrase plus descriptor restore: open the file picker.
     ChooseDescriptorFile,
-    /// The chosen descriptor file's name and contents, or why it couldn't be read.
-    DescriptorFileLoaded(Result<(String, String), String>),
+    /// Phrase plus descriptor restore: clear the chosen file and return to pasting.
+    ClearDescriptorFile,
+    /// The chosen descriptor file's name and contents, or why it couldn't be read,
+    /// tagged with the request ID that started the read so stale results are ignored.
+    DescriptorFileLoaded(u64, Result<(String, String), String>),
     /// The file picker was closed without a choice.
     DescriptorFileCancelled,
     // NOTE: KeysEdit & KeysEdited takes a Vec<coordinate>

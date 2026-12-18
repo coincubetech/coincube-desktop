@@ -2215,6 +2215,7 @@
   "Restore from recovery phrase and descriptor": "Restaurar desde la frase de recuperación y el descriptor",
   "Choose descriptor file": "Elegir archivo de descriptor",
   "Choose descriptor file…": "Elegir archivo de descriptor…",
+  "Paste descriptor instead": "Pegar el descriptor",
   "Name the Cube": "Ponle nombre al Cube",
   "Vault descriptor": "Descriptor del Vault",
   "Paste the whole descriptor, including the checksum after the #": "Pega el descriptor completo, incluida la suma de verificación después del #",

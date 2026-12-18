@@ -23,6 +23,7 @@ use coincube_core::{
         bitcoin::{
             self,
             bip32::{ChildNumber, DerivationPath, Fingerprint},
+            hashes::{sha256, Hash},
             secp256k1, Network,
         },
         descriptor::DescriptorPublicKey,
@@ -34,7 +35,7 @@ use crate::{
     app::settings,
     backup::Backup,
     chain::{ChainId, ChainIdExt},
-    dir::CoincubeDirectory,
+    dir::{CoincubeDirectory, NetworkDirectory},
     installer::step::recovery_kit_file_restore::ExistingCube,
     signer::Signer,
 };
@@ -511,13 +512,24 @@ pub(crate) fn inspect_existing_seed(
     fingerprint: Fingerprint,
 ) -> Result<Option<ExistingSeedMatch>, ExistingSeedCheckError> {
     let network_dir = datadir_root.network_directory(chain);
+    match std::fs::symlink_metadata(network_dir.path()) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::metadata(network_dir.path())
+                .map_err(|_| ExistingSeedCheckError::Unreadable)?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ExistingSeedCheckError::Unreadable),
+    }
     let settings_path = network_dir.path().join(settings::SETTINGS_FILE_NAME);
-    let cubes = if settings_path.exists() {
-        settings::Settings::from_file(&network_dir)
-            .map_err(|_| ExistingSeedCheckError::Unreadable)?
-            .cubes
-    } else {
-        Vec::new()
+    let cubes = match std::fs::symlink_metadata(&settings_path) {
+        Ok(_) => {
+            settings::Settings::from_file(&network_dir)
+                .map_err(|_| ExistingSeedCheckError::Unreadable)?
+                .cubes
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(ExistingSeedCheckError::Unreadable),
     };
 
     let duress_slots: HashSet<&str> = cubes
@@ -526,6 +538,14 @@ pub(crate) fn inspect_existing_seed(
         .collect();
 
     let mnemonics_folder = MasterSigner::mnemonics_folder_for_chain(datadir_root.path(), chain);
+    match std::fs::symlink_metadata(&mnemonics_folder) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::metadata(&mnemonics_folder).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ExistingSeedCheckError::Unreadable),
+    }
     let mut matched_files: Vec<(PathBuf, MnemonicFileName)> = Vec::new();
     match std::fs::read_dir(&mnemonics_folder) {
         Ok(entries) => {
@@ -592,6 +612,174 @@ pub(crate) fn inspect_existing_seed(
         connect_owner,
         mnemonic_files: matched_files.into_iter().map(|(path, _)| path).collect(),
     }))
+}
+
+/// Durable marker for an in-flight restore that has written (or is about to
+/// write) its encrypted seed file before the Cube record is persisted to
+/// `settings.json`. Lets a relaunched restore safely resume its own unfinished
+/// attempt while continuing to refuse any unverified orphan seed file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingRestoreSeed {
+    pub(crate) cube_id: String,
+    pub(crate) fingerprint: String,
+    /// SHA-256 hex digest of the compressed master public key (33 bytes):
+    /// public-key-derived 256-bit identity binding the attempt to the exact
+    /// seed without writing any secret or chaincode to disk.
+    pub(crate) master_pubkey_sha256: String,
+    /// Exact filenames under `mnemonics/` owned by this unfinished restore
+    /// attempt. Every matching file on disk must be in this list to resume.
+    pub(crate) mnemonic_files: Vec<String>,
+}
+
+pub(crate) fn master_pubkey_sha256(signer: &Signer) -> String {
+    let pubkey = signer
+        .get_extended_pubkey(&DerivationPath::master())
+        .public_key
+        .serialize();
+    sha256::Hash::hash(&pubkey).to_string()
+}
+
+pub(crate) fn pending_restore_path(
+    network_dir: &NetworkDirectory,
+    fingerprint: Fingerprint,
+) -> PathBuf {
+    network_dir
+        .path()
+        .join(format!(".pending-restore-{fingerprint}.json"))
+}
+
+pub(crate) fn read_pending_restore(
+    datadir_root: &CoincubeDirectory,
+    chain: ChainId,
+    fingerprint: Fingerprint,
+) -> Result<Option<PendingRestoreSeed>, ExistingSeedCheckError> {
+    let network_dir = datadir_root.network_directory(chain);
+    let path = pending_restore_path(&network_dir, fingerprint);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(ExistingSeedCheckError::Unreadable);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ExistingSeedCheckError::Unreadable),
+    }
+    let bytes = std::fs::read(&path).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+    let record: PendingRestoreSeed =
+        serde_json::from_slice(&bytes).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+    if record.cube_id.is_empty()
+        || record.fingerprint != fingerprint.to_string()
+        || record.master_pubkey_sha256.is_empty()
+    {
+        return Err(ExistingSeedCheckError::Unreadable);
+    }
+    Ok(Some(record))
+}
+
+pub(crate) fn write_pending_restore(
+    datadir_root: &CoincubeDirectory,
+    chain: ChainId,
+    fingerprint: Fingerprint,
+    record: &PendingRestoreSeed,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let network_dir = datadir_root.network_directory(chain);
+    network_dir
+        .init()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let target = pending_restore_path(&network_dir, fingerprint);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing to overwrite symlinked pending-restore record",
+            ));
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = network_dir
+        .path()
+        .join(format!(".tmp-pending-restore-{}", uuid::Uuid::new_v4()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_pending_restore_in_network_dir(
+    network_dir: &NetworkDirectory,
+    fingerprint: Fingerprint,
+) {
+    let path = pending_restore_path(network_dir, fingerprint);
+    let _ = std::fs::remove_file(path);
+}
+
+pub(crate) fn clear_pending_restore(
+    datadir_root: &CoincubeDirectory,
+    chain: ChainId,
+    fingerprint: Fingerprint,
+) {
+    let network_dir = datadir_root.network_directory(chain);
+    clear_pending_restore_in_network_dir(&network_dir, fingerprint);
+}
+
+/// Returns the pending-restore record when `found` has no saved Cube in
+/// `settings.json` and every existing mnemonic file on disk for `signer` is an
+/// encrypted v2/v3 file explicitly tracked by a valid pending-restore record
+/// for the exact same master key.
+pub(crate) fn resumable_pending_restore(
+    datadir_root: &CoincubeDirectory,
+    chain: ChainId,
+    signer: &Signer,
+    found: &ExistingSeedMatch,
+) -> Result<Option<PendingRestoreSeed>, ExistingSeedCheckError> {
+    if found.cube.is_some() {
+        return Ok(None);
+    }
+    let Some(record) = read_pending_restore(datadir_root, chain, signer.fingerprint())? else {
+        return Ok(None);
+    };
+    if record.master_pubkey_sha256 != master_pubkey_sha256(signer) {
+        return Ok(None);
+    }
+    for path in &found.mnemonic_files {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+        if !record.mnemonic_files.iter().any(|tracked| tracked == name) {
+            return Ok(None);
+        }
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(ExistingSeedCheckError::Unreadable);
+        }
+        let bytes = std::fs::read(path).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+        let version = coincube_core::seed_crypt::format_version(&bytes);
+        if !matches!(version, Some(2) | Some(3)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(record))
 }
 
 pub(crate) fn existing_hidden_cube_error() -> String {

@@ -44,6 +44,9 @@ struct PhraseRestore {
     file_name: Option<String>,
     /// Couldn't open the chosen file.
     file_error: Option<String>,
+    /// Monotonic request ID for async descriptor file reads; incremented on
+    /// every new file pick, paste edit, or clear so stale results are ignored.
+    file_request_id: u64,
     accepted: Option<CoincubeDescriptor>,
     refusal: Option<DescriptorRefusal>,
     review: Option<VaultKeyReview>,
@@ -99,6 +102,10 @@ impl ImportDescriptor {
         self.wrong_network = false;
         self.imported_descriptor.valid = true;
         if self.imported_descriptor.value.trim().is_empty() {
+            if self.phrase.file_name.is_some() {
+                self.imported_descriptor.valid = false;
+                self.phrase.refusal = Some(DescriptorRefusal::Unreadable);
+            }
             return;
         }
         let chain = self.phrase_chain();
@@ -125,12 +132,22 @@ impl ImportDescriptor {
         };
         match message {
             message::DefineDescriptor::ImportDescriptor(text) => {
+                self.phrase.file_request_id = self.phrase.file_request_id.wrapping_add(1);
                 self.phrase.file_name = None;
                 self.phrase.file_error = None;
                 self.imported_descriptor.value = text;
                 self.review_phrase_descriptor();
             }
+            message::DefineDescriptor::ClearDescriptorFile => {
+                self.phrase.file_request_id = self.phrase.file_request_id.wrapping_add(1);
+                self.phrase.file_name = None;
+                self.phrase.file_error = None;
+                self.imported_descriptor.value.clear();
+                self.review_phrase_descriptor();
+            }
             message::DefineDescriptor::ChooseDescriptorFile => {
+                self.phrase.file_request_id = self.phrase.file_request_id.wrapping_add(1);
+                let request_id = self.phrase.file_request_id;
                 let title = coincube_ui::locale::copy("Choose descriptor file").to_string();
                 return Task::perform(
                     async move {
@@ -149,21 +166,29 @@ impl ImportDescriptor {
                                 .map(|contents| (name, contents)),
                         )
                     },
-                    |picked| {
+                    move |picked| {
                         Message::DefineDescriptor(match picked {
-                            Some(result) => message::DefineDescriptor::DescriptorFileLoaded(result),
+                            Some(result) => {
+                                message::DefineDescriptor::DescriptorFileLoaded(request_id, result)
+                            }
                             None => message::DefineDescriptor::DescriptorFileCancelled,
                         })
                     },
                 );
             }
-            message::DefineDescriptor::DescriptorFileLoaded(Ok((name, contents))) => {
+            message::DefineDescriptor::DescriptorFileLoaded(request_id, Ok((name, contents))) => {
+                if request_id != self.phrase.file_request_id {
+                    return Task::none();
+                }
                 self.phrase.file_error = None;
                 self.phrase.file_name = Some(name);
                 self.imported_descriptor.value = contents.trim().to_owned();
                 self.review_phrase_descriptor();
             }
-            message::DefineDescriptor::DescriptorFileLoaded(Err(e)) => {
+            message::DefineDescriptor::DescriptorFileLoaded(request_id, Err(e)) => {
+                if request_id != self.phrase.file_request_id {
+                    return Task::none();
+                }
                 tracing::warn!("Could not read the chosen descriptor file: {e}");
                 self.phrase.file_name = None;
                 self.imported_descriptor.value.clear();

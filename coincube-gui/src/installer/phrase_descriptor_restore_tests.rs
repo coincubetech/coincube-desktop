@@ -808,10 +808,10 @@ fn a_descriptor_file_restores_like_a_paste() {
     let mut installer = installer(&root);
     enter_phrase(&mut installer);
     drop(installer.update(Message::DefineDescriptor(
-        message::DefineDescriptor::DescriptorFileLoaded(Ok((
-            "coincube-4qv8r2ns.txt".into(),
-            format!("{fixture}\n"),
-        ))),
+        message::DefineDescriptor::DescriptorFileLoaded(
+            0,
+            Ok(("coincube-4qv8r2ns.txt".into(), format!("{fixture}\n"))),
+        ),
     )));
     drop(installer.update(Message::Next));
     assert_eq!(installer.current, 2);
@@ -1036,13 +1036,13 @@ async fn failed_descriptor_file_load_clears_prior_valid_descriptor_and_blocks_co
     enter_phrase(&mut installer);
     assert_eq!(installer.current, 1);
     drop(installer.update(Message::DefineDescriptor(
-        message::DefineDescriptor::DescriptorFileLoaded(Ok((
-            "coincube-4qv8r2ns.txt".into(),
-            fixture.to_string(),
-        ))),
+        message::DefineDescriptor::DescriptorFileLoaded(
+            0,
+            Ok(("coincube-4qv8r2ns.txt".into(), fixture.to_string())),
+        ),
     )));
     drop(installer.update(Message::DefineDescriptor(
-        message::DefineDescriptor::DescriptorFileLoaded(Err("invalid utf-8".into())),
+        message::DefineDescriptor::DescriptorFileLoaded(0, Err("invalid utf-8".into())),
     )));
 
     let labels = crate::home::restore_frame::rendered_labels(installer.view()).await;
@@ -2207,4 +2207,516 @@ async fn write_boundary_duplicate_refusal_respects_connect_account_visibility() 
             phrase_descriptor::DuplicateSeedRefusal::HiddenCube
         ))
     ));
+}
+
+#[tokio::test]
+async fn final_committed_install_blocks_previous_and_keeps_original_pin_on_retry() {
+    let _guard = crate::app::session::test_guard();
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    enter_descriptor(&mut inst, &fixture.to_string());
+    enter_pin(&mut inst);
+    inst.context.bitcoin_backend =
+        Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+            addr: esplora.base_url(),
+            token: None,
+            fallback_addr: None,
+            fallback_token: None,
+            secondary_fallback_addr: None,
+            secondary_fallback_token: None,
+        }));
+    while inst.current < inst.steps.len() - 2 {
+        inst.current += 1;
+    }
+    inst.steps[inst.current].load_context(&inst.context);
+    drop(inst.update(Message::WalletAliasEdited(CUBE_NAME.into())));
+
+    let mut queue: VecDeque<Message> = output(inst.update(Message::Next)).await.into();
+    while let Some(msg) = queue.pop_front() {
+        assert!(
+            !matches!(msg, Message::Installed(_, Err(_))),
+            "unexpected install error"
+        );
+        queue.extend(output(inst.update(msg)).await);
+    }
+    assert!(inst.steps[inst.current].restore_done());
+    assert!(inst.steps[inst.current].install_committed());
+    let final_idx = inst.current;
+
+    // Simulate a Cube save failure after pressing Open Cube.
+    let exit_msgs = output(inst.update(Message::OpenRestoredCube)).await;
+    let ws = exit_msgs
+        .iter()
+        .find_map(|m| match m {
+            Message::Exit(Some(ws), _) => Some((**ws).clone()),
+            _ => None,
+        })
+        .expect("Open Cube must emit Exit with wallet settings");
+    drop(inst.update(Message::CubeSaveFailed("disk temporarily full".into())));
+
+    // Attempting to step Back after install committed must be ignored so the
+    // user cannot overwrite `ctx.restore_pin` while retrying the Cube save.
+    drop(inst.update(Message::Previous));
+    assert_eq!(inst.current, final_idx);
+    assert_eq!(
+        inst.context.restore_pin.as_deref().map(String::as_str),
+        Some(PIN)
+    );
+
+    // Retrying Open Cube re-emits Exit with the original PIN that unlocks the seed.
+    let retry_msgs = output(inst.update(Message::OpenRestoredCube)).await;
+    assert!(retry_msgs.iter().any(|m| matches!(m, Message::Exit(..))));
+    let fp = signer_from(&phrase(), Network::Bitcoin).fingerprint();
+    let cube_id = inst.context.cube_id.clone().unwrap();
+    assert!(crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        PIN,
+        &cube_id,
+    )
+    .is_ok());
+
+    // Final::new() also offers Retry instead of Back when Cube save fails after
+    // install succeeded.
+    let mut plain = Final::new();
+    let _ = plain.update(
+        &mut HardwareWallets::new(root.clone(), Network::Bitcoin),
+        Message::Installed(Some(ws.wallet_id()), Ok(Some(ws))),
+    );
+    let _ = plain.update(
+        &mut HardwareWallets::new(root.clone(), Network::Bitcoin),
+        Message::CubeSaveFailed("settings write failed".into()),
+    );
+    assert!(plain.install_committed());
+    let labels = crate::home::restore_frame::rendered_labels(plain.view(
+        &HardwareWallets::new(root.clone(), Network::Bitcoin),
+        (1, 1),
+    ))
+    .await;
+    assert!(labels.iter().any(|l| l == "Retry"), "{:?}", labels);
+    let retry = output(plain.update(
+        &mut HardwareWallets::new(root.clone(), Network::Bitcoin),
+        Message::RetryCubeSave,
+    ))
+    .await;
+    assert!(retry.iter().any(|m| matches!(m, Message::Exit(Some(_), _))));
+
+    // Final::new() with a committed seed-only install (`Ok(None)`) must also
+    // mark the install committed and offer Retry instead of Back on CubeSaveFailed.
+    let mut seed_only = Final::new();
+    let _ = seed_only.update(
+        &mut HardwareWallets::new(root.clone(), Network::Bitcoin),
+        Message::Installed(None, Ok(None)),
+    );
+    let _ = seed_only.update(
+        &mut HardwareWallets::new(root.clone(), Network::Bitcoin),
+        Message::CubeSaveFailed("settings write failed".into()),
+    );
+    assert!(seed_only.install_committed());
+    let seed_only_labels = crate::home::restore_frame::rendered_labels(seed_only.view(
+        &HardwareWallets::new(root.clone(), Network::Bitcoin),
+        (1, 1),
+    ))
+    .await;
+    assert!(
+        seed_only_labels.iter().any(|l| l == "Retry"),
+        "{:?}",
+        seed_only_labels
+    );
+    let seed_only_reload = output(seed_only.load()).await;
+    assert!(seed_only_reload
+        .iter()
+        .any(|m| matches!(m, Message::RetryCubeSave)));
+}
+
+#[tokio::test]
+async fn interrupted_restore_after_seed_write_resumes_on_relaunch_even_with_new_pin() {
+    let _guard = crate::app::session::test_guard();
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+
+    // Attempt 1: completes `install_local_wallet` and lands on Done, then
+    // drops before clicking Open Cube (no Cube saved in `settings.json`).
+    let mut attempt1 = installer(&root);
+    enter_phrase(&mut attempt1);
+    enter_descriptor(&mut attempt1, &fixture.to_string());
+    enter_pin(&mut attempt1);
+    attempt1.context.bitcoin_backend =
+        Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+            addr: esplora.base_url(),
+            token: None,
+            fallback_addr: None,
+            fallback_token: None,
+            secondary_fallback_addr: None,
+            secondary_fallback_token: None,
+        }));
+    while attempt1.current < attempt1.steps.len() - 2 {
+        attempt1.current += 1;
+    }
+    attempt1.steps[attempt1.current].load_context(&attempt1.context);
+    drop(attempt1.update(Message::WalletAliasEdited(CUBE_NAME.into())));
+    let mut queue: VecDeque<Message> = output(attempt1.update(Message::Next)).await.into();
+    while let Some(msg) = queue.pop_front() {
+        assert!(!matches!(msg, Message::Installed(_, Err(_))));
+        queue.extend(output(attempt1.update(msg)).await);
+    }
+    assert!(attempt1.steps[attempt1.current].restore_done());
+    let original_cube_id = attempt1.context.cube_id.clone().unwrap();
+    assert_eq!(mnemonic_entries(&root, chain).len(), 1);
+    let pending = phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .expect("pending restore marker must be persisted before Cube save");
+    assert_eq!(pending.cube_id, original_cube_id);
+    drop(attempt1);
+
+    // Attempt 2 (relaunch): same phrase resumes with the original Cube id,
+    // accepts a fresh PIN, replaces the prior seed file, and clears the marker
+    // once the Cube record is committed.
+    let mut attempt2 = installer(&root);
+    enter_phrase(&mut attempt2);
+    assert_eq!(
+        attempt2.current, 1,
+        "interrupted pending restore must resume on relaunch"
+    );
+    assert_eq!(
+        attempt2.context.cube_id.as_deref(),
+        Some(original_cube_id.as_str())
+    );
+    enter_descriptor(&mut attempt2, &fixture.to_string());
+    let new_pin = format!("{}{}", 56, 78);
+    for field in [message::PinField::Entry, message::PinField::Confirm] {
+        for (i, digit) in new_pin.chars().enumerate() {
+            drop(
+                attempt2.update(Message::RestorePinSetup(message::RestorePinSetupMsg::Pin(
+                    field,
+                    crate::pin_input::Message::DigitChanged(i, digit.to_string()),
+                ))),
+            );
+        }
+    }
+    drop(attempt2.update(Message::Next));
+    attempt2.context.bitcoin_backend =
+        Some(BitcoinBackend::Esplora(coincubed::config::EsploraConfig {
+            addr: esplora.base_url(),
+            token: None,
+            fallback_addr: None,
+            fallback_token: None,
+            secondary_fallback_addr: None,
+            secondary_fallback_token: None,
+        }));
+    while attempt2.current < attempt2.steps.len() - 2 {
+        attempt2.current += 1;
+    }
+    attempt2.steps[attempt2.current].load_context(&attempt2.context);
+    drop(attempt2.update(Message::WalletAliasEdited(CUBE_NAME.into())));
+    let mut queue: VecDeque<Message> = output(attempt2.update(Message::Next)).await.into();
+    let mut exit = None;
+    let mut opened = false;
+    while let Some(msg) = queue.pop_front() {
+        match msg {
+            Message::Exit(ws, _) => {
+                exit = ws;
+                break;
+            }
+            Message::Installed(_, Err(e)) => panic!("resumed install failed: {}", e),
+            msg => queue.extend(output(attempt2.update(msg)).await),
+        }
+        if queue.is_empty() && !opened && attempt2.steps[attempt2.current].restore_done() {
+            opened = true;
+            queue.push_back(Message::OpenRestoredCube);
+        }
+    }
+    let ws = exit.expect("resumed restore must exit with wallet settings");
+    let vault_id = crate::app::settings::VaultIdentity::new(
+        ws.wallet_id(),
+        attempt2.context.descriptor.as_ref(),
+    );
+    let seed = crate::gui::tab::installer_exit_seed(&attempt2);
+    let cube = crate::gui::tab::find_or_create_cube(
+        &root.network_directory(chain),
+        Some(&vault_id),
+        &Some(CUBE_NAME.to_owned()),
+        chain,
+        None,
+        crate::gui::tab::installer_exit_identity(&attempt2),
+        seed.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cube.id, original_cube_id);
+    assert_eq!(mnemonic_entries(&root, chain).len(), 1);
+    assert!(
+        phrase_descriptor::read_pending_restore(&root, chain, fp)
+            .unwrap()
+            .is_none(),
+        "saving the Cube must clear the pending-restore marker"
+    );
+    assert!(crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        &new_pin,
+        &cube.id,
+    )
+    .is_ok());
+
+    // After the Cube is saved, a third attempt must be refused as an existing Cube.
+    let mut attempt3 = installer(&root);
+    enter_phrase(&mut attempt3);
+    assert_eq!(attempt3.current, 0);
+}
+
+#[test]
+fn concurrent_persist_recovered_signer_serializes_same_phrase_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for idx in 0..2 {
+        let root = root.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut ctx = Context::new_for_chain(chain, root, None, None);
+            ctx.cube_id = Some(uuid::Uuid::new_v4().to_string());
+            ctx.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+            ctx.restore_pin = Some(zeroize::Zeroizing::new(PIN.to_owned()));
+            let local_signer = signer_from(&phrase(), Network::Bitcoin);
+            let wallet_id = WalletId {
+                timestamp: Some(1_730_000_100 + idx),
+                descriptor_checksum: format!("chk0000{idx}"),
+            };
+            barrier.wait();
+            persist_recovered_signer(&ctx, &local_signer, &wallet_id, chain)
+        }));
+    }
+
+    let results: Vec<Result<(), Error>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let err_count = results.iter().filter(|r| r.is_err()).count();
+    assert_eq!(
+        ok_count, 1,
+        "exactly one concurrent restore must succeed: {results:?}"
+    );
+    assert_eq!(
+        err_count, 1,
+        "the second concurrent restore must be refused: {results:?}"
+    );
+    assert_eq!(
+        mnemonic_entries(&root, chain).len(),
+        1,
+        "concurrent restores must never leave two seed files for the same phrase"
+    );
+    let _ = signer;
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_settings_symlink_fails_closed_as_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let network_dir = root.network_directory(chain);
+    network_dir.init().unwrap();
+
+    let missing_target = network_dir.path().join("does-not-exist.json");
+    let settings_link = network_dir
+        .path()
+        .join(crate::app::settings::SETTINGS_FILE_NAME);
+    std::os::unix::fs::symlink(&missing_target, &settings_link).unwrap();
+
+    let fp = signer_from(&phrase(), Network::Bitcoin).fingerprint();
+    assert_eq!(
+        phrase_descriptor::inspect_existing_seed(&root, chain, fp),
+        Err(phrase_descriptor::ExistingSeedCheckError::Unreadable)
+    );
+
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 0);
+    assert!(inst.context.cube_id.is_none());
+    assert!(inst.context.recovered_signer.is_none());
+
+    // A dangling symlink at `mnemonics/` must also fail closed as Unreadable.
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = CoincubeDirectory::new(dir2.path().to_path_buf());
+    let network_dir2 = root2.network_directory(chain);
+    network_dir2.init().unwrap();
+    let mnemonics_link = MasterSigner::mnemonics_folder_for_chain(root2.path(), chain);
+    std::os::unix::fs::symlink(
+        network_dir2.path().join("missing-mnemonics-target"),
+        &mnemonics_link,
+    )
+    .unwrap();
+    assert_eq!(
+        phrase_descriptor::inspect_existing_seed(&root2, chain, fp),
+        Err(phrase_descriptor::ExistingSeedCheckError::Unreadable)
+    );
+}
+
+#[tokio::test]
+async fn whitespace_descriptor_file_shows_unreadable_and_paste_instead_restores_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 1);
+
+    drop(inst.update(Message::DefineDescriptor(
+        message::DefineDescriptor::DescriptorFileLoaded(
+            0,
+            Ok(("empty.txt".into(), "   \n\t ".into())),
+        ),
+    )));
+    let labels = crate::home::restore_frame::rendered_labels(inst.view()).await;
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("can't read this descriptor")),
+        "whitespace-only file must report an unreadable refusal: {:?}",
+        labels
+    );
+    assert!(
+        labels.iter().any(|l| l == "Paste descriptor instead"),
+        "selected file card must offer Paste descriptor instead: {:?}",
+        labels
+    );
+    drop(inst.update(Message::Next));
+    assert_eq!(inst.current, 1, "Continue must stay disabled");
+
+    // Switching back to paste clears the file card and lets a pasted descriptor pass.
+    drop(inst.update(Message::DefineDescriptor(
+        message::DefineDescriptor::ClearDescriptorFile,
+    )));
+    let cleared_labels = crate::home::restore_frame::rendered_labels(inst.view()).await;
+    assert!(!cleared_labels.iter().any(|l| l == "empty.txt"));
+    assert!(!cleared_labels
+        .iter()
+        .any(|l| l.contains("can't read this descriptor")));
+    enter_descriptor(&mut inst, &fixture.to_string());
+    assert_eq!(inst.current, 2);
+}
+
+#[tokio::test]
+async fn temporary_inventory_read_failure_allows_retry_without_editing_phrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let network_dir = root.network_directory(chain);
+    network_dir.init().unwrap();
+    let settings_path = network_dir
+        .path()
+        .join(crate::app::settings::SETTINGS_FILE_NAME);
+    std::fs::write(&settings_path, b"{corrupt").unwrap();
+
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 0);
+
+    // Fix the temporary read failure and retry Next WITHOUT editing any word.
+    std::fs::remove_file(&settings_path).unwrap();
+    let labels = crate::home::restore_frame::rendered_labels(inst.view()).await;
+    assert!(labels.iter().any(|l| l == "Next"), "{:?}", labels);
+    drop(inst.update(Message::Next));
+    assert_eq!(
+        inst.current, 1,
+        "retrying Next after clearing a temporary read error must succeed"
+    );
+    assert!(inst.context.cube_id.is_some());
+}
+
+#[test]
+fn stale_descriptor_file_load_ignored_after_newer_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 1);
+
+    // Request 1 starts (we drop the rfd task without running it), then the user
+    // pastes a valid descriptor (request ID becomes 2).
+    drop(inst.update(Message::DefineDescriptor(
+        message::DefineDescriptor::ChooseDescriptorFile,
+    )));
+    drop(inst.update(Message::DefineDescriptor(
+        message::DefineDescriptor::ImportDescriptor(fixture.to_string()),
+    )));
+
+    // Both a stale success and a stale error for request 1 must be ignored.
+    drop(inst.update(Message::DefineDescriptor(
+        message::DefineDescriptor::DescriptorFileLoaded(
+            1,
+            Ok(("late.txt".into(), "not-a-descriptor".into())),
+        ),
+    )));
+    drop(inst.update(Message::DefineDescriptor(
+        message::DefineDescriptor::DescriptorFileLoaded(1, Err("late io error".into())),
+    )));
+
+    drop(inst.update(Message::Next));
+    assert_eq!(
+        inst.current, 2,
+        "stale file read results must not overwrite the newer pasted descriptor"
+    );
+    assert_eq!(
+        inst.context.descriptor.as_ref().unwrap().to_string(),
+        fixture.to_string()
+    );
+}
+
+#[test]
+fn unavailable_phrase_descriptor_nav_keeps_current_restore_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let (mut kit, _) = Installer::try_new_for_chain(
+        root,
+        ChainId::Bitcoin,
+        UserFlow::RestoreFromRecoveryKit { cube_uuid: None },
+        false,
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    // Simulate Launcher at Free Cube limit where PhraseAndDescriptor is closed.
+    kit.set_restore_nav_availability(false, false);
+
+    let blocked = kit.update(Message::LeaveRestore(
+        RestoreDestination::PhraseAndDescriptor,
+    ));
+    assert_eq!(blocked.units(), 0);
+    assert_eq!(kit.take_restore_exit(), None);
+
+    let blocked_import = kit.update(Message::LeaveRestore(RestoreDestination::ImportBitcoin));
+    assert_eq!(blocked_import.units(), 0);
+    assert_eq!(kit.take_restore_exit(), None);
+
+    // Overview remains available, and opening availability restores PhraseAndDescriptor.
+    kit.set_restore_nav_availability(false, true);
+    let allowed = kit.update(Message::LeaveRestore(
+        RestoreDestination::PhraseAndDescriptor,
+    ));
+    assert!(allowed.units() > 0);
+    assert_eq!(
+        kit.take_restore_exit(),
+        Some(RestoreDestination::PhraseAndDescriptor)
+    );
 }

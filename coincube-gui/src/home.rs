@@ -5173,15 +5173,24 @@ impl Home {
         {
             return Task::none();
         }
+        if self.network.is_blake2b() {
+            self.error = Some(localized_format!(
+                "This restore brings back Bitcoin Vaults only.",
+                "Esta restauración recupera únicamente Vaults de Bitcoin."
+            ));
+            return Task::none();
+        }
+        // Wait for a verified local Cube count before admitting this restore.
+        if self.cube_usage(self.network).0.is_none() {
+            self.error = Some(localized_format!(
+                "This device's Cubes on {} are still being counted. Try again in a moment.",
+                "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
+                launcher_chrome::network_name(self.network)
+            ));
+            return self.reload();
+        }
         if !self.can_start_phrase_descriptor_restore() {
-            self.error = Some(if self.network.is_blake2b() {
-                localized_format!(
-                    "This restore brings back Bitcoin Vaults only.",
-                    "Esta restauración recupera únicamente Vaults de Bitcoin."
-                )
-            } else {
-                self.cube_limit_error()
-            });
+            self.error = Some(self.cube_limit_error());
             return Task::none();
         }
         if leaving_phrase {
@@ -7845,14 +7854,16 @@ impl Home {
     /// Import Bitcoin wallet is open while Bitcoin mainnet is current, its
     /// local Cube count has been verified, and it has a free Cube slot on the
     /// plan.
-    fn can_start_bitcoin_import(&self) -> bool {
+    pub(crate) fn can_start_bitcoin_import(&self) -> bool {
         self.network == ChainId::Bitcoin
             && self.cube_usage(ChainId::Bitcoin).0.is_some()
             && !launcher_catalog::project(self).at_limit()
     }
 
-    fn can_start_phrase_descriptor_restore(&self) -> bool {
-        !self.network.is_blake2b() && !launcher_catalog::project(self).at_limit()
+    pub(crate) fn can_start_phrase_descriptor_restore(&self) -> bool {
+        !self.network.is_blake2b()
+            && self.cube_usage(self.network).0.is_some()
+            && !launcher_catalog::project(self).at_limit()
     }
 
     /// Why Import Bitcoin wallet is closed on this network, if it is. The
@@ -14998,6 +15009,88 @@ mod tests {
         assert!(home.can_start_bitcoin_import());
         let _ = home.update(Message::View(ViewMessage::ShowImportBitcoin));
         assert!(home.pending_bitcoin_import.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phrase_descriptor_restore_requires_verified_local_cube_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-phrase-desc-count-{}",
+            uuid::Uuid::new_v4()
+        ));
+        write_cubes(
+            &dir,
+            ChainId::Bitcoin,
+            vec![CubeSettings::new("Mainnet Local".into(), ChainId::Bitcoin)],
+        );
+        let btc_config = CoincubeDirectory::new(dir.clone())
+            .network_directory(ChainId::Bitcoin)
+            .path()
+            .join(app::config::DEFAULT_FILE_NAME);
+        app::Config::new(false).to_file(&btc_config).unwrap();
+
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        home.account_tier = AccountTier::Free;
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+
+        // Switching from Signet to Bitcoin leaves Bitcoin's local count pending.
+        let probe = home.update(Message::View(ViewMessage::SelectNetwork(ChainId::Bitcoin)));
+        assert_eq!(home.network, ChainId::Bitcoin);
+        assert_eq!(home.cube_usage(ChainId::Bitcoin).0, None);
+        assert!(
+            !home.can_start_phrase_descriptor_restore(),
+            "route must stay closed while Bitcoin local Cube count is unknown"
+        );
+
+        let task = home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor));
+        assert!(
+            home.showing_local_restore(),
+            "unknown count must keep the current local restore open"
+        );
+        assert_eq!(
+            home.error.as_deref(),
+            Some(
+                "This device's Cubes on Bitcoin mainnet are still being counted. Try again in \
+                 a moment."
+            )
+        );
+        assert!(
+            task.units() > 0,
+            "unknown count should request a reload probe"
+        );
+
+        // Once the probe completes at Free limit (1/1), the route stays closed
+        // and reports the plan limit refusal.
+        for result in drain(probe) {
+            let _ = drain(home.update(result));
+        }
+        assert_eq!(home.cube_usage(ChainId::Bitcoin).0, Some(1));
+        assert!(!home.can_start_phrase_descriptor_restore());
+        let blocked =
+            drain(home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor)));
+        assert!(
+            !blocked.iter().any(|m| matches!(m, Message::Install(..))),
+            "at-limit count must refuse launching the installer"
+        );
+
+        // With capacity, verified count admits the route and emits Install.
+        home.server_cube_limit = Some(2);
+        assert!(home.can_start_phrase_descriptor_restore());
+        let admitted =
+            drain(home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor)));
+        assert!(
+            admitted.iter().any(|m| matches!(
+                m,
+                Message::Install(
+                    _,
+                    ChainId::Bitcoin,
+                    UserFlow::RestoreFromPhraseAndDescriptor { .. },
+                    None
+                )
+            )),
+            "verified count with capacity must launch the installer"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
