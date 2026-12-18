@@ -56,21 +56,24 @@ class. No finding has been fixed or accepted.
 | # | Sev | Class | Finding | Where |
 |---|---|---|---|---|
 | D1 | **High** | T2 | Owner-phone recovery seals the descriptor and, for the Full-Cube tier, the **master seed** to a recipient xpub and tier that the server supplies. Nothing anchors that xpub locally: a legacy plaintext column is accepted, and the server holds the Cube encryption pubkey, so it can mint a valid xpub envelope for any xpub. | §3.4 |
-| D2 | **High** | T2 | Heir recovery and owner-phone restore relay the Desktop's transport pubkey to the phone through Connect, unpinned. The phone wraps the escrow key `K` to whatever key arrives (`mobile:` F1). A server that swaps the key gets `K` and opens the stored descriptor and seed envelopes it already holds. | §3.3, §3.4 |
-| D3 | Medium | T2 | Every xpub-blinding and signing-rail recipient key is relayed by Connect and not pinned: the Cube encryption pubkey (seen by Mobile), phone transport keys (seen by Desktop) and the Desktop transport key (seen by Mobile, `mobile:` F3). An active server can read xpubs, the full descriptor, PSBTs and signed PSBTs. This is documented as accepted in `key_role.rs`. Option B §3 is the intended remedy. | §3.1, §3.2 |
+| D2 | **High** | T2 | Heir recovery and owner-phone restore relay the Desktop's transport pubkey to the phone through Connect, unpinned. The phone wraps the escrow key `K` to whatever curve point arrives (`mobile: inheritance_recovery_service.dart:163-175`). A server that swaps the key gets `K` and opens the stored descriptor and seed envelopes it already holds. | §3.3, §3.4 |
+| D3 | Medium | T2 | Every xpub-blinding, sealed key-role, and signing-rail recipient key is relayed by Connect and not pinned: the Cube encryption pubkey (seen by Mobile), phone transport keys (seen by Desktop) and the Desktop transport key (seen by Mobile). An active server can read xpubs, sealed spending roles, the full descriptor, PSBTs and signed PSBTs. This is documented as accepted in `key_role.rs`. Option B §3 is the intended remedy. | §3.1, §3.2 |
 | D4 | Medium | T1/T2 | On mainnet, Connect is the primary Esplora backend and receives every scripthash lookup with the user's JWT. Connect can therefore link the Vault's address set to the account at sync time, whatever xpub blinding does at rest. Not a public-key disclosure (scripthashes hash the script). | §3.7 |
 | D5 | Medium | T1 | Server-side residue: plaintext `keys.x_pub` is still served while `XPUB_ENVELOPE_ONLY` is false (the default; production value unknown). `blind_xpubs` skips soft-deleted rows. A plaintext personal key can be attached to a Cube. Legacy plaintext signing sessions keep KEK-decryptable PSBTs. Backups and WAL keep the pre-blinding plaintext. | §6 |
 | D6 | Medium | T5 | All stored secp256k1 ECIES ciphertext (xpub envelopes, escrow and owner-self descriptor and seed envelopes, signing-rail envelopes if retained) is harvest-now-decrypt-later exposed. Escrow recipient keys are a public child of a keyholder xpub, and that xpub is disclosed to cosigners, the Recovery Kit and legacy server rows. | §4.3 |
 | D7 | Low | T1 | The Recovery Kit password floor is a zxcvbn *estimate* (score ≥ 3, ≥ 10^8 estimated guesses) plus 12 characters. It is not a measured entropy guarantee. `user_inputs` is always empty, so the email and Cube name are not penalised. The server cannot verify that an uploaded "encrypted" descriptor is ciphertext. | §3.5 |
 | D8 | Low | T1/T4 | Metadata stays in plaintext by design: master fingerprints, derivation paths, `descriptor_id` (4 bytes of SHA-256 of the descriptor) and the Vault fingerprint. These let Connect link sessions and confirm a guessed descriptor. | §3.2 |
-| D9 | Low | T4 | Local plaintext by design: `daemon.toml` `main_descriptor`, plaintext descriptor export, copy to clipboard (no clear), PSBT files with BIP32 derivations, app backup with the descriptor and PSBTs, and the LAN pairing store with phone xpubs. | §3.6, §3.8 |
+| D9 | Low | T4 | Local plaintext by design: `daemon.toml` `main_descriptor`, `coincubed` SQLite (`wallets` descriptors and `spend_transactions.psbt`), imported-wallet descriptors in settings, plaintext descriptor export, copy to clipboard (no clear), PSBT files with BIP32 derivations, app backup with the descriptor and PSBTs, and the LAN pairing store with phone xpubs. | §3.6, §3.8 |
 | I1 | Info | n/a | Dead code: `get_recovery_descriptor` / `fetch_recovery_descriptor` (plaintext descriptor release under a server KEK) have no Desktop caller. The API dropped the escrow columns (`api:` migration 018). | §3.3 |
 
 Strongest positive results (verified): Desktop never sends a plaintext descriptor
 or a plaintext PSBT to Connect. The signing rail fails closed in both directions
-with no plaintext fallback. Heir escrow anchors keyholder xpubs to the local
-descriptor. Desktop logging does not print descriptors, xpubs or PSBTs in the
-paths reviewed.
+with no plaintext fallback. Heir escrow restricts keyholder xpubs to members of
+the local Vault descriptor (blocking external xpubs, though not keyholder-row
+swaps within the descriptor; §3.3). Normal-path Desktop logging does not print
+descriptors, xpubs, or PSBTs; two conditional Taproot PSBT error-log paths in
+`coincube-core` and two error `Display` impls in `coincubed` can format
+descriptors on failure (§3.8).
 
 ## 3. Data-flow map
 
@@ -126,8 +129,14 @@ plaintext) and/or `xpubEnvelope` (`services/coincube/mod.rs:1878-1897`,
   with AAD = `"coincube-connect-transport-v1\0"` ‖ `request_id`
   (`app/state/vault/keychain_sign.rs:1129-1253`, `:2507-2524`;
   `services/connect/crypto/transport.rs:1-60`).
+- Wire fields (`grpc/connect.proto:127-211`): `SigningSession` declares
+  `payload_scheme` (`17`), per-target `psbt_envelopes` (`18`),
+  `descriptor_envelopes` (`20`), `creator_transport_pubkey` (`19`),
+  `descriptor_id` (`5`), and legacy `psbt` (`6`, empty on `ECIES_V1`);
+  `SubmittedSignature` declares `signature_envelope` (`5`) and legacy
+  `signed_psbt` (`2`, empty on `ECIES_V1`).
 - In the clear it sends only `descriptor_id`, `vault_id`, `key_fingerprint` and
-  `key_id`.
+  `key_id` (plus `creator_transport_pubkey`).
 
 **Verified fail-closed.**
 
@@ -141,9 +150,10 @@ plaintext) and/or `xpubEnvelope` (`services/coincube/mod.rs:1878-1897`,
 - The API rejects non-ECIES creates and plaintext submits (`api:`
   `session_server.go:128-132`, `:470-502`).
 - Transport tests: `an_envelope_cannot_be_replayed_into_another_session`,
-  `a_rail_payload_cannot_be_opened_under_another_domain_label`,
-  `the_sidecar_is_owner_only`,
-  `the_signature_envelope_round_trips_through_the_desktop_transport_key`.
+  `a_rail_payload_cannot_be_opened_under_another_domain_label`, and
+  `the_sidecar_is_owner_only` (`services/connect/crypto/transport.rs`), plus
+  `the_signature_envelope_round_trips_through_the_desktop_transport_key`
+  (`app/state/vault/keychain_sign.rs:3618`).
 
 **Disclosure boundaries.**
 
@@ -152,9 +162,18 @@ plaintext) and/or `xpubEnvelope` (`services/coincube/mod.rs:1878-1897`,
   `signing_bloc.dart:940`).
 - Transport keys are relayed and not pinned (D3). The Desktop transport key is a
   device secret persisted at mode 0600 beside `connect.json`, not derived from
-  the seed (`transport.rs:70-90`).
+  the seed (`transport.rs:295-329`, mode `0o600` at `:320`).
 - `descriptor_id` is 32 bits, so Connect can link sessions and test a guessed
   descriptor (D8).
+
+**Sealed key roles (Connect REST).** Desktop also seals each Vault member's
+spending role (`primary`, `recovery`, or `safety net`, fixed 16-byte plaintext)
+to that phone's relayed transport pubkey under domain label
+`"coincube-connect-key-role-v1\0"` and uploads the 77-byte blobs via
+`put_vault_sealed_roles` (`services/connect/crypto/key_role.rs:1-60`,
+`services/coincube/vault_reconcile.rs:377-425`, `services/coincube/client.rs:1408`).
+No descriptor or xpub leaves Desktop here, but the recipient transport key is
+relayed unpinned through Connect (D3), so an active server can read the role.
 
 **LAN rail.** It uses the same envelopes inside TLS with a pinned certificate.
 The phone's transport key and the descriptor SHA-256 are bound at QR pairing
@@ -178,14 +197,21 @@ Verified by reading. Pairing-ceremony review is out of scope.
   (`services/inheritance/ecies.rs:316-334`, `services/inheritance/owner.rs:150-200`).
 - It uploads ciphertext to `PUT …/vault/escrow`.
 - Monitoring is switched on with `descriptor: None`
-  (`owner.rs:175-183`, `:212-219`; test `set_request_omits_descriptor_for_heartbeat`).
+  (`owner.rs:175-183`, `:212-219`; test `set_request_omits_descriptor_for_heartbeat`
+  in `services/coincube/mod.rs:4727`).
 
 **Verified.**
 
-- **Keyholder xpubs are anchored.** Each resolved xpub must appear in the local
-  descriptor (`services/inheritance/escrow.rs:175-215`, test
-  `keyholders_rejects_unverified_server_substituted_xpub`). A server cannot
-  substitute a keyholder key on the sealing side.
+- **Keyholder xpubs are checked for local-descriptor membership (not per-row
+  identity).** `keyholders_from_vault` checks that each resolved xpub appears in
+  `trusted_descriptor_xpubs`, the set of all xpubs in the local Vault descriptor
+  (`services/inheritance/escrow.rs:174-216`, test
+  `keyholders_rejects_unverified_server_substituted_xpub`). That blocks a server
+  from substituting an xpub outside the descriptor, **but it does not bind a
+  keyholder row to that specific keyholder's own xpub**. A T2 Connect server can
+  substitute another keyholder's or non-keyholder cosigner's valid descriptor
+  xpub into keyholder A's row, causing A's envelope to be sealed to B's key
+  (unreadable by A and disclosing A's escrow payload to another Vault member).
 - The seed plaintext is dropped before the upload awaits (`owner.rs:158-161`).
 - AAD binds the kind, the Cube and the keyholder key id (`ecies.rs` tests
   `tampered_*_in_aad_fails_tag`).
@@ -198,7 +224,8 @@ Verified by reading. Pairing-ceremony review is out of scope.
 1. The heir's Desktop mints a fresh transport keypair.
 2. Connect relays a `DecryptRequestedEvent` carrying that pubkey to the heir's
    phone.
-3. The phone derives `K` and wraps it to that pubkey (`services/inheritance/heir.rs:1-40`;
+3. The phone derives `K` and wraps it to that pubkey
+   (`services/inheritance/heir.rs:157-220`;
    `mobile:` `inheritance_recovery_service.dart:163-175`).
 4. The phone checks only that the key is a curve point and that the derivation
    is local.
@@ -310,7 +337,8 @@ not Shor.
   and re-seals them (grep for `ENVELOPE_VERSION` callers). Whether production
   holds v1 kits is **open** (API evidence).
 - The `DescriptorBlob` strings are not `Zeroize`.
-- The server cannot tell ciphertext from plaintext on upload (`api:` F5).
+- The server stores the uploaded strings opaquely and cannot tell ciphertext
+  from plaintext on upload (API validation status tracked in §6).
 
 ### 3.6 PSBT, hardware and file export
 
@@ -344,8 +372,10 @@ descriptor hands an xpub-equivalent to whoever reads it. That is a UX decision.
   the JWT attached. mempool.space and blockstream.info are unauthenticated
   fallbacks (`installer/mod.rs:296-420`).
 - Testnets use the public providers first and Connect last.
-- The daemon queries `/scripthash/{sha256(script)}/txs` for each derived script
-  (`coincubed/src/bitcoin/esplora/client.rs:2223`, `:2339`).
+- The daemon syncs and scans derived scripts through `bdk_esplora::EsploraExt`
+  (`coincubed/src/bitcoin/esplora/client.rs:857`, `:910`), issuing
+  `/scripthash/{sha256(script)}/txs` lookups (exercised in unit tests at
+  `coincubed/src/bitcoin/esplora/client.rs:2223`, `:2339`).
 
 Connect and fallback providers therefore see the Vault's script set, linked to
 the account (Connect) or to the IP (all providers). This is D4. It is unaffected
@@ -359,19 +389,39 @@ by xpub blinding or Option B.
 
 - No crash reporter or analytics dependency was found in `coincube-gui` or
   `coincubed`.
-- A grep of `tracing`/`log` macros in `coincube-gui`, `coincubed` and
-  `coincube-core` found no call that formats a descriptor, an xpub or PSBT bytes.
+- **Conditional Taproot error-log disclosure:** both Taproot PSBT update paths
+  in `coincube-core/src/descriptors/mod.rs:813` (`update_psbt_in`) and `:830`
+  (`update_change_psbt_out`) call
+  `log::error!("BUG! Please report this! Error when adding key origins for desc: {}. Descriptor: {}.", e, desc);`
+  when `update_with_descriptor_unchecked` fails, formatting the full derived
+  Taproot descriptor (public keys and origins) into error logs.
+- **Descriptor formatting in daemon error strings:**
+  `coincubed/src/database/sqlite/mod.rs:119`
+  (`SqliteDbError::DescriptorMismatch(desc)`) and `coincubed/src/config.rs:545`
+  (`ConfigError::UnexpectedDescriptor(desc)`) embed descriptors in their
+  `Display` output; any caller logging those errors emits descriptor text.
+- Outside those conditional error paths, a case-insensitive grep of
+  `tracing`/`log` macros in `coincube-gui`, `coincubed`, and `coincube-core`
+  found no call that formats a descriptor, an xpub, or PSBT bytes.
 - The daemon RPC trace logs the method and id only (`coincubed/src/jsonrpc/server/unix.rs:131`).
-- Error paths log error values, not payloads (e.g. `keychain_sign.rs:1179-1184`).
+- Signing-rail error paths log error values rather than sealed payloads (e.g.
+  `keychain_sign.rs:1179-1184`).
 - The Local MCP pairing store keeps a SHA-256 of the descriptor, not the
   descriptor (`app/local_mcp/pairings.rs:482-486`).
 
 Local files (T4, by design):
 
 - `daemon.toml` holds `main_descriptor` in plaintext (`coincubed/src/config.rs:395`).
+- `coincubed` SQLite database (`coincubed/src/database/sqlite/schema.rs:48-60`,
+  `:155-160`): `wallets` stores plaintext `main_descriptor`,
+  `imported_receive_descriptor`, and `imported_change_descriptor`;
+  `spend_transactions` stores full binary `psbt` blobs.
+- Imported-wallet settings (`app/settings/bitcoin_import.rs:33-35`,
+  `app/settings/mod.rs:879-882`) persist `ImportedWalletAttachment.descriptor`
+  in plaintext inside the settings file (mode 0600).
 - Settings files are written at mode 0600 (`app/settings/mod.rs:104`, `:404`).
 - `paired-phones.json` holds phone xpubs (`phone_signer/pairing_store.rs:578`).
-- The transport key sidecar is mode 0600.
+- The transport key sidecar is mode 0600 (`transport.rs:320`).
 
 **Open.**
 
@@ -391,7 +441,7 @@ envelopes, the signing rail and key binding. Mapping:
 
 | Finding | Option B effect |
 |---|---|
-| D1, D2, D3 | Addressed only if §3 binding records and pinned capabilities cover the owner-self recipient, the heir-wrap transport key and the Cube encryption key. SPEC §3 must list these three keys explicitly. Today it describes peer key binding in general. |
+| D1, D2, D3 | `SPEC-pq-envelope-v2.md` already defines explicit roles for all four keys in §2.2 (L116–130), §3.1 (L173–178), and §6.2 (L461–473): `01` owner-self custody, `02` heir custody, `03` Cube xpub recipient, and `04` device signing rail / hybrid return-device binding. D1–D3 are addressed only once the out-of-band enrollment/pinning ceremonies (§3.1, §10) and implementations enforce pinned bindings for every role and bind heir keyholder rows to specific keyholder identities. |
 | D4, D8, D9 | Unaffected. Traffic and local disclosures. |
 | D5 | Unaffected. Server residue must be purged regardless, and re-seal cannot protect data already harvested (SPEC §8). |
 | D6 | Addressed going forward for re-sealed artifacts. **Not** for ciphertext already harvested. |
@@ -405,9 +455,10 @@ envelopes, the signing rail and key binding. Mapping:
 | `keys.x_pub` (legacy) | one xpub | Connect, plus backups | none |
 | Escrow / owner-self envelopes | descriptor, ± seed | Connect | ECIES to keyholder `…/7000` |
 | Signing-rail envelopes | PSBT, descriptor | Connect (KEK-wrapped at rest) | ECIES to device transport key |
+| Sealed key-role blobs (`key_role.rs`) | Vault spending role (16 B) | Connect | ECIES to phone transport key |
 | Legacy plaintext sessions | PSBT, TxSummary | Connect | server KEK |
 | Recovery Kit | descriptor, seed | Connect, user file | Argon2id + AES-GCM |
-| `daemon.toml`, backups, exports | descriptor | user computer | none |
+| `daemon.toml`, SQLite DB, imported settings, backups, exports | descriptor, PSBTs | user computer | none |
 | Cosigner phones (per session, memory) | descriptor | peers | n/a |
 
 ### 4.3 The escrow quantum chain (D6)
@@ -430,9 +481,12 @@ retention must assume that v1 copies harvested before re-seal stay exposed.
    - require an out-of-band fingerprint comparison or pinned phone identity.
 2. **D2**: Bind the heir/owner-restore wrap key to something the phone can verify
    (Option B binding, or a Desktop identity pinned at pairing).
-3. **D3**: Make SPEC-pq-envelope-v2 §3 list every relayed recipient key, so its
-   reviewer can check them: Cube encryption key, phone transport key, Desktop
-   transport key, and the heir decrypt-request key.
+3. **D3 & heir-row binding**: Ensure the `SPEC-pq-envelope-v2` §3.1/§10
+   enrollment and pinning ceremonies (and Desktop/API/Mobile implementations)
+   enforce pinned bindings across all four already-defined roles (`01`
+   owner-self, `02` heir, `03` Cube xpub recipient, `04` signing rail and hybrid
+   return key) and bind each heir-escrow keyholder row to its specific keyholder
+   identity rather than any xpub in the Vault descriptor.
 4. **D5**: Treat `XPUB_ENVELOPE_ONLY=true`, an `Unscoped` re-run of `blind_xpubs`,
    the attach-path check, a legacy-session purge and backup rotation as
    prerequisites for claiming xpubs are blinded at Connect.
@@ -440,7 +494,11 @@ retention must assume that v1 copies harvested before re-seal stay exposed.
    posture, and what Connect logs or retains for proxied paths.
 6. **D7**: Pass the user's email and Cube name to zxcvbn. Re-seal v1 kits on next
    unlock. Fix the module doc.
-7. Retire the dead `get_recovery_descriptor` client (I1) once the API endpoint is gone.
+7. **Logging hygiene & dead code**: Remove raw descriptor formatting from the
+   two Taproot `log::error!` calls in `coincube-core/src/descriptors/mod.rs:813`,
+   `:830` and redact/fingerprint descriptors in `SqliteDbError::DescriptorMismatch`
+   and `ConfigError::UnexpectedDescriptor`. Retire the dead
+   `get_recovery_descriptor` client (I1) once the API endpoint is gone.
 
 ## 6. Connect API evidence ([CAPI-6](https://linear.app/tirith-technology/issue/CAPI-6))
 
@@ -450,8 +508,8 @@ is the read-only pass at `16b2e485`. It is not owner evidence.
 | # | Evidence requested | Auditor reading (unconfirmed) | Status |
 |---|---|---|---|
 | A1 | `crypto/ecies.go`: confirm seal-only with no server private key, the KAT parity with Desktop and Mobile, and that the only production caller is `blind_xpubs` | Seal-only; KATs `TestSealMatchesSpecKAT`, `TestECIESAADMatchesSpec`; one caller `cmd/internal/blindxpubs/blindxpubs.go:158` | **Open** |
-| A2 | `cmd/blind_xpubs`: production run log or coverage, the soft-deleted rows, personal keys, and whether `-drop-column` has run | `db.Model(&models.Key{})` without `Unscoped` (verified by this audit at `blindxpubs.go:91`, `:98`, `:178`, `:194`, `:259`, `:300`), so soft-deleted rows are skipped and "CLEAN" can mislead. Personal keys are skipped | **Open** |
-| A3 | `models.Key.XPub` storage: the production value of `XPUB_ENVELOPE_ONLY`, the attach path (`attach.go`) check, column-drop plan, backup/WAL retention and rotation | Defaults to false (verified by this audit, `config/config.go:418`, `xpubenvelope/envelope.go:130-135`); attach path has no xpub check | **Open** |
+| A2 | `cmd/blind_xpubs`: production run log or coverage, the soft-deleted rows, personal keys, and whether `-drop-column` has run | `db.Model(&models.Key{})` without `Unscoped` (observed in read-only pass at `16b2e485`: `blindxpubs.go:91`, `:98`, `:178`, `:194`, `:259`, `:300`; owner confirmation open), so soft-deleted rows are skipped and "CLEAN" can mislead. Personal keys are skipped | **Open** |
+| A3 | `models.Key.XPub` storage: the production value of `XPUB_ENVELOPE_ONLY`, the attach path (`attach.go`) check, column-drop plan, backup/WAL retention and rotation | Defaults to false (observed in read-only pass at `16b2e485`: `config/config.go:418`, `xpubenvelope/envelope.go:130-135`; owner confirmation open); attach path has no xpub check | **Open** |
 | A4 | Logs and audit: confirm no xpub, descriptor, PSBT or envelope bytes in app logs, audit rows, Esplora proxy access logs or error bodies; state retention | No body-dump middleware; fingerprints logged on claim; audit redacts derivation | **Open** (Esplora proxy logs not covered) |
 | A5 | Legacy PLAINTEXT signing sessions: count, retention and a purge plan | No purge code found; `sessionToProto` still decrypts and serves | **Open** |
 | A6 | Pinning: whether any API path signs or attests the Cube encryption pubkey, transport pubkeys or the heir decrypt-request key | None found | **Open** |
@@ -462,8 +520,8 @@ is the read-only pass at `16b2e485`. It is not owner evidence.
 | # | Evidence requested | Auditor reading (unconfirmed) | Status |
 |---|---|---|---|
 | M1 | `ecies_v1.dart`: KAT parity with Desktop/API, raw-point (not hashed) ECDH, zeroization | Matches the SPEC-ecies-v1 construction; KATs in `test/services/crypto/connect_envelope_test.dart` | **Open** |
-| M2 | `connect_envelope.dart`: refusal of PLAINTEXT and UNSPECIFIED; pinning or verification of the Cube encryption pubkey and `creator_transport_pubkey` | Refuses non-ECIES (`signing_payload_validation.dart:28-56`). Cube pubkey trusted on first use and replaceable; creator key unpinned and not in AAD (`mobile:` F2, F3) | **Open** |
-| M3 | `inheritance_ecies.dart`: authentication of `desktop_transport_pubkey` before wrapping `K` | Only a curve-point check (`mobile:` F1). Corresponds to D2 | **Open** |
+| M2 | `connect_envelope.dart`: refusal of PLAINTEXT and UNSPECIFIED; pinning or verification of the Cube encryption pubkey and `creator_transport_pubkey` | Refuses non-ECIES (`signing_payload_validation.dart:28-56`). Cube pubkey trusted on first use and replaceable (`cube_encryption_key_store.dart:39-48`); `creator_transport_pubkey` unpinned and not in AAD | **Open** |
+| M3 | `inheritance_ecies.dart`: authentication of `desktop_transport_pubkey` before wrapping `K` | Only a curve-point check (`inheritance_recovery_service.dart:163-175`). Corresponds to D2 | **Open** |
 | M4 | Plaintext personal-key enrolment and attach-then-reseal behaviour | Personal keys send a plaintext xpub (`add_signer_key_bloc.dart:944-955`) | **Open** |
 | M5 | Logs and clipboard: release stripping, `SignerKeyDerivation.toString()` hazard, xpub clipboard without expiry | `appLog` is a no-op in release; no third-party telemetry | **Open** |
 
@@ -493,3 +551,16 @@ is the read-only pass at `16b2e485`. It is not owner evidence.
   Primary is `master` at `1c9188cfed9ea847d69b1276122452171c85f35c`.
 - Integration owner: Arandur (mac-studio), per the CDSK-79 record.
 - Branch: `claude/loving-euler-otqctp`.
+
+Review-repair pass (2026-12-18):
+- Agent: Antigravity (Gemini 4 Neon). Role: review repair implementer (PR #438).
+- Loaded workspace `AGENTS.md`, `company-brain/{MEMORY,USER,AGENTS,PROJECTS}.md`,
+  `company-brain/projects/coincube-desktop/PROJECT.md`, and `coincube-desktop`
+  `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`.
+- Verified Agent Ops `main` at **`4010ff4e6a75ff6861ea4b2f8d82ce5f3a24bd6d`**
+  (fetched from `tirith-tech/agent-ops`). Read `AGENTS.md`, `README.md`,
+  `companies/coincube.json`, `contracts/task.md`, `docs/task-routing.md`,
+  `workflows/delivery.md`, `workflows/pr-review-repair.md`, and
+  `workflows/batched-ci.md`.
+- Target PR: `#438` (`claude/loving-euler-otqctp` -> `feature/quantum-hardening`,
+  base `dea95d9b1569b1cd7aa0a04b78316f545e86015f`; integration owner Arandur).
