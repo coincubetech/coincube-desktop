@@ -240,6 +240,7 @@ impl Home {
             &self.creation_kit_password,
             &self.creation_kit_confirm,
             self.creation_kit_acknowledged,
+            &self.creation_kit_identity(),
         ) {
             return Task::none();
         }
@@ -441,6 +442,14 @@ impl Home {
         }
     }
 
+    /// What the kit password is scored against (CDSK-79 D7).
+    fn creation_kit_identity(&self) -> Vec<String> {
+        crate::services::recovery::identity_inputs(
+            self.connect_account.session_email().as_deref(),
+            self.create_cube_name.value.trim(),
+        )
+    }
+
     /// Everything the kit screens read.
     pub(super) fn creation_kit_view(&self) -> CreationKitView<'_> {
         KitView {
@@ -451,6 +460,7 @@ impl Home {
             connect_able: self.kit_connect_able(),
             passkey: self.creating_passkey_cube(),
             cube_name: self.create_cube_name.value.trim(),
+            email: self.connect_account.session_email(),
             chain: self.network,
             tier: self.account_tier,
             saving: self.creating_cube,
@@ -1095,10 +1105,11 @@ mod tests {
         assert!(weak.contains("Strength: Weak"));
         type_password(&mut home, STRONG, "maple", true);
         assert!(inspect(&home, "mismatch", false).contains("Passwords don't match."));
-        assert!(!password_strong_enough(&Zeroizing::new(
-            "aaaaaaaaaaaa".into()
-        )));
-        assert!(password_strong_enough(&Zeroizing::new(STRONG.into())));
+        assert!(!password_strong_enough(
+            &Zeroizing::new("aaaaaaaaaaaa".into()),
+            &[]
+        ));
+        assert!(password_strong_enough(&Zeroizing::new(STRONG.into()), &[]));
 
         // Cancel scrubs what was typed.
         let _ = home.update(Message::View(ViewMessage::CreationKit(

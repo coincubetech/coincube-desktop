@@ -37,7 +37,10 @@ pub use kit_file::{
     UnpackedKit, KIT_FILE_EXTENSION, KIT_FILE_VERSION, MAX_KIT_FILE_BYTES,
 };
 pub use owner_keychain::{fetch_owner_recovery_envelope, OwnerKeychainRecoveryError};
-pub use password::{score as score_password, PasswordStrength, MIN_PASSWORD_LEN};
+pub use password::{
+    identity_inputs, score as score_password, score_with_identity, PasswordStrength,
+    MIN_PASSWORD_LEN,
+};
 pub use plaintext::{
     DescriptorBlob, DescriptorBlobCube, DescriptorBlobSigner, DescriptorBlobVault, SeedBlob,
     SeedBlobCube, SeedBlobMnemonic, BLOB_VERSION,

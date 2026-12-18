@@ -1685,7 +1685,12 @@ fn submit_password(
                 );
                 return Task::none();
             }
-            let (strength, _) = recovery::score_password(password, &[]);
+            // Scored against the account email and Cube name (CDSK-79 D7).
+            let (strength, _) = recovery::score_with_identity(
+                password,
+                cache.connect_email.as_deref(),
+                &cache.cube_name,
+            );
             if !strength.is_acceptable() {
                 set_pw_error(
                     rk,
@@ -6162,5 +6167,53 @@ mod owner_self_verify_tests {
         let rendered = format!("{:?}", state);
         assert!(!rendered.contains("zebra"), "{}", rendered);
         assert!(!rendered.contains("xpub"), "{}", rendered);
+    }
+}
+
+/// CDSK-79 D7: the Settings submit gate scores the password against the
+/// account email and the Cube name.
+#[cfg(test)]
+mod identity_password_tests {
+    use super::*;
+
+    #[test]
+    fn a_password_built_from_the_cube_name_is_refused() {
+        let cache = Cache {
+            cube_name: "Family Savings".into(),
+            ..Cache::default()
+        };
+        let pw = Zeroizing::new("familysavings2026".to_string());
+        assert!(
+            recovery::score_password(&pw, &[]).0.is_acceptable(),
+            "fixture must pass without identity data"
+        );
+        let mut rk = RecoveryKit::new();
+        rk.flow = RecoveryKitState::PasswordEntry {
+            mode: RecoveryKitMode::Create,
+            mnemonic: None,
+            password: pw.clone(),
+            confirm: pw,
+            acknowledged: true,
+            error: None,
+        };
+        drop(update_with_imported(
+            &mut rk,
+            RecoveryKitMessage::SubmitPassword,
+            &cache,
+            "cube",
+            SeedSource::Mnemonic,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(
+            matches!(
+                &rk.flow,
+                RecoveryKitState::PasswordEntry { error: Some(e), .. } if e.contains("too weak")
+            ),
+            "{:?}",
+            rk.flow
+        );
     }
 }

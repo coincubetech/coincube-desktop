@@ -331,6 +331,7 @@ impl App {
             && self.panels.connect.cube.server_cube_id.is_some();
         Some(kit.view(
             &self.cube_settings.name,
+            self.cache.connect_email.clone(),
             self.cube_settings.network,
             self.vault_kit_tier(),
             connect_able,

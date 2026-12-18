@@ -101,9 +101,12 @@ pub fn password_entry_view<'a, M: Clone + 'a>(
     confirm: &'a Zeroizing<String>,
     acknowledged: bool,
     error: Option<&'a str>,
+    identity: &[String],
     on: fn(RecoveryKitMessage) -> M,
 ) -> Element<'a, M> {
-    let (strength, hint) = score_password(password, &[]);
+    // Scored against the account email and Cube name (CDSK-79 D7).
+    let refs: Vec<&str> = identity.iter().map(String::as_str).collect();
+    let (strength, hint) = score_password(password, &refs);
     let can_submit = password.len() >= MIN_PASSWORD_LEN
         && password.as_str() == confirm.as_str()
         && strength.is_acceptable()
@@ -511,6 +514,7 @@ pub fn dispatch<'a>(
     state: &'a RecoveryKitState,
     pin: &'a PinInput,
     status: Option<&'a RecoveryKitStatus>,
+    identity: &[String],
 ) -> Option<Element<'a, Message>> {
     match state {
         RecoveryKitState::None => None,
@@ -553,6 +557,7 @@ pub fn dispatch<'a>(
             confirm,
             *acknowledged,
             error.as_deref(),
+            identity,
             wrap,
         )),
         RecoveryKitState::Uploading { .. } => Some(uploading_view()),
@@ -601,7 +606,7 @@ mod tests {
                     ),
                     (
                         "password",
-                        password_entry_view(&empty, &empty, false, None, wrap),
+                        password_entry_view(&empty, &empty, false, None, &[], wrap),
                     ),
                     (
                         "password-mismatch",
@@ -610,12 +615,13 @@ mod tests {
                             &mismatch,
                             true,
                             Some("Couldn't upload. Try again."),
+                            &[],
                             wrap,
                         ),
                     ),
                     (
                         "password-ready",
-                        password_entry_view(&sample, &sample, true, None, wrap),
+                        password_entry_view(&sample, &sample, true, None, &[], wrap),
                     ),
                     (
                         "choice-ready",
