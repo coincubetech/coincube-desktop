@@ -1182,6 +1182,16 @@ pub enum RecoveryKitMessage {
     /// redacted from `Debug` (a stable cross-session identifier). The error
     /// string is display-safe.
     PhoneSealResult(Result<PhoneSealOutcome, String>),
+    /// The phone recovery key was fetched and opened, ready for the owner to
+    /// compare its verification code with COINCUBE Mobile (CDSK-79 D1).
+    PhonePrepared(Result<crate::services::inheritance::ResolvedOwnerSelf, String>),
+    /// "The code matches my phone" on the verification screen.
+    PhoneVerifyCodeConfirmed(bool),
+    /// "Include my Master Seed Phrase" on the verification screen (Full-Cube
+    /// keys only).
+    PhoneVerifySeedConfirmed(bool),
+    /// Seal to the checked key.
+    PhoneVerifySubmit,
     /// User toggled the "I've written this down" gate on the password
     /// screen. Submit is inert until this is true.
     AcknowledgeToggled(bool),
@@ -1265,6 +1275,9 @@ pub struct PhoneSealOutcome {
     pub has_seed: bool,
     pub has_descriptor: bool,
     pub descriptor_fingerprint: Option<String>,
+    /// The checked phone key this seal went to, for
+    /// `CubeSettings::owner_self_key_pin` (CDSK-79 D1).
+    pub owner_self_pin: Option<crate::app::settings::OwnerSelfKeyPin>,
 }
 
 impl std::fmt::Debug for PhoneSealOutcome {
@@ -1345,6 +1358,14 @@ impl std::fmt::Debug for RecoveryKitMessage {
                 .debug_tuple("PhoneSealResult")
                 .field(&Err::<(), _>(e))
                 .finish(),
+            Self::PhonePrepared(r) => f.debug_tuple("PhonePrepared").field(r).finish(),
+            Self::PhoneVerifyCodeConfirmed(b) => {
+                f.debug_tuple("PhoneVerifyCodeConfirmed").field(b).finish()
+            }
+            Self::PhoneVerifySeedConfirmed(b) => {
+                f.debug_tuple("PhoneVerifySeedConfirmed").field(b).finish()
+            }
+            Self::PhoneVerifySubmit => write!(f, "PhoneVerifySubmit"),
             Self::AcknowledgeToggled(b) => f.debug_tuple("AcknowledgeToggled").field(b).finish(),
             Self::SubmitPassword => write!(f, "SubmitPassword"),
             Self::UploadResult(Ok(o)) => f.debug_tuple("UploadResult(Ok)").field(o).finish(),
@@ -2871,6 +2892,7 @@ mod recovery_kit_upload_outcome_debug_tests {
             has_seed: true,
             has_descriptor: true,
             descriptor_fingerprint: Some(CANARY_FP.to_string()),
+            owner_self_pin: None,
         }));
         let rendered = format!("{:?}", msg);
         assert!(

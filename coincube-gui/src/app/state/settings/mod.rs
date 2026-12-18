@@ -178,6 +178,8 @@ impl SettingsState {
             RecoveryKitState::PinEntry { .. }
             | RecoveryKitState::PasskeyReauth { .. }
             | RecoveryKitState::ProtectionChoice { .. }
+            | RecoveryKitState::PhonePreparing { .. }
+            | RecoveryKitState::PhoneVerify { .. }
             | RecoveryKitState::PasswordEntry { .. }
             | RecoveryKitState::ConfirmRemove
             | RecoveryKitState::Error { .. } => {

@@ -42,7 +42,8 @@ use crate::services::coincube::{
 };
 use crate::services::connect::crypto::CubeEncryptionKey;
 use crate::services::inheritance::{
-    find_owner_self_recipient, seal_and_upload_owner_self, OwnerSelfError,
+    find_owner_self_recipient, resolve_owner_self_recipient, seal_and_upload_owner_self_resolved,
+    OwnerSelfError, ResolvedOwnerSelf,
 };
 use crate::services::recovery::{
     self, DescriptorBlob, DescriptorBlobCube, DescriptorBlobSigner, DescriptorBlobVault,
@@ -330,6 +331,24 @@ pub enum RecoveryKitState {
     PhoneSealing {
         mode: RecoveryKitMode,
     },
+    /// Fetching and opening the phone recovery key before anything is sealed
+    /// (CDSK-79 D1). Carries the unlocked mnemonic on to the verification step.
+    PhonePreparing {
+        mode: RecoveryKitMode,
+        mnemonic: Option<Zeroizing<Vec<String>>>,
+    },
+    /// The owner compares the key's verification code with COINCUBE Mobile and,
+    /// for a Full-Cube key, agrees to seal the Master Seed Phrase to it
+    /// (CDSK-79 D1). Skipped when the key matches the Cube's stored pin.
+    PhoneVerify {
+        mode: RecoveryKitMode,
+        mnemonic: Option<Zeroizing<Vec<String>>>,
+        resolved: ResolvedOwnerSelf,
+        /// A different key was checked before: say so.
+        key_changed: bool,
+        code_confirmed: bool,
+        seed_confirmed: bool,
+    },
     /// A passkey Cube's stand-in for `PinEntry`: the system Touch ID sheet is
     /// up, re-authenticating so the Kit can carry the master seed (**I11**).
     ///
@@ -400,6 +419,27 @@ impl std::fmt::Debug for RecoveryKitState {
             Self::PhoneSealing { mode } => {
                 f.debug_struct("PhoneSealing").field("mode", mode).finish()
             }
+            Self::PhonePreparing { mode, mnemonic } => f
+                .debug_struct("PhonePreparing")
+                .field("mode", mode)
+                .field("mnemonic", &mnemonic.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::PhoneVerify {
+                mode,
+                mnemonic,
+                resolved,
+                key_changed,
+                code_confirmed,
+                seed_confirmed,
+            } => f
+                .debug_struct("PhoneVerify")
+                .field("mode", mode)
+                .field("mnemonic", &mnemonic.as_ref().map(|_| "<redacted>"))
+                .field("resolved", resolved)
+                .field("key_changed", key_changed)
+                .field("code_confirmed", code_confirmed)
+                .field("seed_confirmed", seed_confirmed)
+                .finish(),
             Self::PasswordEntry {
                 mode,
                 mnemonic,
@@ -679,6 +719,41 @@ pub fn update_with_imported(
         RecoveryKitMessage::PhoneSealResult(res) => {
             apply_phone_seal_result(rk, res, cache, local_cube_id, client, server_cube_id)
         }
+
+        RecoveryKitMessage::PhonePrepared(res) => apply_phone_prepared(
+            rk,
+            res,
+            cache,
+            local_cube_id,
+            client,
+            server_cube_id,
+            wallet,
+            imported,
+        ),
+
+        RecoveryKitMessage::PhoneVerifyCodeConfirmed(checked) => {
+            if let RecoveryKitState::PhoneVerify { code_confirmed, .. } = &mut rk.flow {
+                *code_confirmed = checked;
+            }
+            Task::none()
+        }
+
+        RecoveryKitMessage::PhoneVerifySeedConfirmed(checked) => {
+            if let RecoveryKitState::PhoneVerify { seed_confirmed, .. } = &mut rk.flow {
+                *seed_confirmed = checked;
+            }
+            Task::none()
+        }
+
+        RecoveryKitMessage::PhoneVerifySubmit => submit_phone_verify(
+            rk,
+            cache,
+            local_cube_id,
+            client,
+            server_cube_id,
+            wallet,
+            imported,
+        ),
 
         RecoveryKitMessage::SubmitPassword => submit_password(
             rk,
@@ -1938,10 +2013,13 @@ fn fail_phone_preflight(
     Task::none()
 }
 
-/// Transition into `PhoneSealing` and spawn the phone seal+upload task. Used by
-/// both the direct phone path and the "Both" chain. On a missing client / cube /
-/// settings, hands off to `fail_phone_preflight` (inline error + mnemonic
-/// restored on the choice screen, or terminal error for the "Both" chain).
+/// Start the phone backup: preflight, then fetch and open the phone recovery
+/// key (`PhonePreparing`). Nothing is sealed until the key is checked against
+/// the Cube's pin or the owner compares its verification code (CDSK-79 D1).
+/// Used by both the direct phone path and the "Both" chain. On a missing
+/// client / cube / settings, hands off to `fail_phone_preflight` (inline error
+/// and mnemonic restored on the choice screen, or terminal error for the "Both"
+/// chain).
 #[allow(clippy::too_many_arguments)]
 fn start_phone_seal(
     rk: &mut RecoveryKit,
@@ -1949,7 +2027,7 @@ fn start_phone_seal(
     local_cube_id: &str,
     client: Option<CoincubeClient>,
     server_cube_id: Option<u64>,
-    wallet: Option<Arc<Wallet>>,
+    _wallet: Option<Arc<Wallet>>,
     imported: Option<ImportedBackupSource>,
     mode: RecoveryKitMode,
     mnemonic: Option<Zeroizing<Vec<String>>>,
@@ -1966,17 +2044,202 @@ fn start_phone_seal(
     if let Some(held) = upload_hold(cache) {
         return fail_phone_preflight(rk, mnemonic, held);
     }
-    let Some((cube_meta, cube_uuid, network)) = gather_cube_meta(cache, local_cube_id) else {
+    if gather_cube_meta(cache, local_cube_id).is_none() {
         return fail_phone_preflight(rk, mnemonic, "Failed to read settings file.");
+    }
+    // Connect blinding (PR D3 / API A3): the recipients list serves the phone
+    // key's xpub as an envelope sealed to this Cube's encryption key, so
+    // reading the recipient needs that key.
+    let cube_enc_key = cache.cube_encryption_key.clone();
+    let network = cache.chain().bitcoin_network();
+    rk.flow = RecoveryKitState::PhonePreparing { mode, mnemonic };
+    Task::perform(
+        async move { prepare_phone_seal(client, cube_id, cube_enc_key.as_deref(), network).await },
+        |res| {
+            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                RecoveryKitMessage::PhonePrepared(res),
+            )))
+        },
+    )
+}
+
+/// Find the Cube's `owner-self` recipient and open its key (CDSK-79 D1).
+async fn prepare_phone_seal(
+    client: CoincubeClient,
+    cube_id: u64,
+    cube_enc_key: Option<&CubeEncryptionKey>,
+    network: coincube_core::miniscript::bitcoin::Network,
+) -> Result<ResolvedOwnerSelf, String> {
+    let recipient = find_owner_self_recipient(&client, cube_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    resolve_owner_self_recipient(&recipient, cube_id, cube_enc_key, network)
+        .map_err(|e| e.to_string())
+}
+
+/// The phone key this Cube last checked, read fresh from `settings.json`.
+fn stored_owner_self_pin(cache: &Cache, local_cube_id: &str) -> Option<settings::OwnerSelfKeyPin> {
+    lookup_cube(cache, local_cube_id).and_then(|c| c.owner_self_key_pin)
+}
+
+fn pin_for(resolved: &ResolvedOwnerSelf) -> settings::OwnerSelfKeyPin {
+    settings::OwnerSelfKeyPin {
+        xpub_sha256: resolved.pin_digest(),
+        includes_seed: resolved.includes_seed,
+    }
+}
+
+/// The opened phone key is back. Seal straight away only when it is the key
+/// (and seed choice) the owner already checked; otherwise ask them to compare
+/// the verification code with their phone.
+#[allow(clippy::too_many_arguments)]
+fn apply_phone_prepared(
+    rk: &mut RecoveryKit,
+    res: Result<ResolvedOwnerSelf, String>,
+    cache: &Cache,
+    local_cube_id: &str,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+    wallet: Option<Arc<Wallet>>,
+    imported: Option<ImportedBackupSource>,
+) -> Task<Message> {
+    // Stale result: the owner cancelled or moved on while it was in flight.
+    if !matches!(rk.flow, RecoveryKitState::PhonePreparing { .. }) {
+        return Task::none();
+    }
+    let RecoveryKitState::PhonePreparing { mode, mnemonic } =
+        std::mem::replace(&mut rk.flow, RecoveryKitState::None)
+    else {
+        unreachable!("checked above");
+    };
+    let resolved = match res {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            // Same terminal handling as a failed seal (it is one: nothing was
+            // sealed), including the "Both" chain's status refresh.
+            rk.flow = RecoveryKitState::PhoneSealing { mode };
+            return apply_phone_seal_result(
+                rk,
+                Err(e),
+                cache,
+                local_cube_id,
+                client,
+                server_cube_id,
+            );
+        }
+    };
+    let stored = stored_owner_self_pin(cache, local_cube_id);
+    if stored.as_ref() == Some(&pin_for(&resolved)) {
+        return begin_phone_seal(
+            rk,
+            cache,
+            local_cube_id,
+            client,
+            server_cube_id,
+            wallet,
+            imported,
+            mode,
+            mnemonic,
+            resolved,
+        );
+    }
+    rk.flow = RecoveryKitState::PhoneVerify {
+        mode,
+        mnemonic,
+        key_changed: stored.is_some(),
+        resolved,
+        code_confirmed: false,
+        seed_confirmed: false,
+    };
+    Task::none()
+}
+
+/// "Back up to this phone" on the verification screen. Inert until the owner
+/// has confirmed the code and, for a Full-Cube key, the seed.
+#[allow(clippy::too_many_arguments)]
+fn submit_phone_verify(
+    rk: &mut RecoveryKit,
+    cache: &Cache,
+    local_cube_id: &str,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+    wallet: Option<Arc<Wallet>>,
+    imported: Option<ImportedBackupSource>,
+) -> Task<Message> {
+    let ready = matches!(
+        &rk.flow,
+        RecoveryKitState::PhoneVerify { resolved, code_confirmed: true, seed_confirmed, .. }
+            if *seed_confirmed || !resolved.includes_seed
+    );
+    if !ready {
+        return Task::none();
+    }
+    let RecoveryKitState::PhoneVerify {
+        mode,
+        mnemonic,
+        resolved,
+        ..
+    } = std::mem::replace(&mut rk.flow, RecoveryKitState::None)
+    else {
+        unreachable!("checked above");
+    };
+    begin_phone_seal(
+        rk,
+        cache,
+        local_cube_id,
+        client,
+        server_cube_id,
+        wallet,
+        imported,
+        mode,
+        mnemonic,
+        resolved,
+    )
+}
+
+/// Transition into `PhoneSealing` and seal to a checked key. The preflight is
+/// re-run because settings or the session may have changed while the owner
+/// compared codes; a failure here ends in the terminal error state.
+#[allow(clippy::too_many_arguments)]
+fn begin_phone_seal(
+    rk: &mut RecoveryKit,
+    cache: &Cache,
+    local_cube_id: &str,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+    wallet: Option<Arc<Wallet>>,
+    imported: Option<ImportedBackupSource>,
+    mode: RecoveryKitMode,
+    mnemonic: Option<Zeroizing<Vec<String>>>,
+    resolved: ResolvedOwnerSelf,
+) -> Task<Message> {
+    let preflight = || -> Result<_, &'static str> {
+        if let Some(error) = imported_backup_source_error(cache, local_cube_id, imported.as_ref()) {
+            return Err(error);
+        }
+        let client = client
+            .clone()
+            .ok_or("Sign in to Connect to back up to your phone.")?;
+        let cube_id = server_cube_id.ok_or("This Cube isn't registered with Connect yet.")?;
+        if let Some(held) = upload_hold(cache) {
+            return Err(held);
+        }
+        let meta = gather_cube_meta(cache, local_cube_id).ok_or("Failed to read settings file.")?;
+        Ok((client, cube_id, meta))
+    };
+    let (client, cube_id, (cube_meta, cube_uuid, network)) = match preflight() {
+        Ok(v) => v,
+        Err(msg) => {
+            rk.flow = RecoveryKitState::Error {
+                message: msg.to_string(),
+            };
+            return Task::none();
+        }
     };
     let descriptor_blob = wallet
         .as_ref()
         .and_then(|w| descriptor_blob_from_wallet(w, &cube_uuid, &network))
         .map(RecoveredWalletBlob::Vault);
-    // Connect blinding (PR D3 / API A3): the recipients list now serves the
-    // phone key's xpub as an envelope sealed to this Cube's encryption key, so
-    // the seal needs that key to read the recipient before sealing to it.
-    let cube_enc_key = cache.cube_encryption_key.clone();
     let cube_network = cache.chain();
     rk.flow = RecoveryKitState::PhoneSealing { mode };
     Task::perform(
@@ -1984,7 +2247,7 @@ fn start_phone_seal(
             seal_phone_wallet(
                 client,
                 cube_id,
-                cube_enc_key.as_deref(),
+                resolved,
                 cube_network,
                 descriptor_blob,
                 imported,
@@ -2033,10 +2296,18 @@ async fn seal_phone(
     mnemonic: Option<Zeroizing<Vec<String>>>,
     cube_meta: SeedBlobCube,
 ) -> Result<PhoneSealOutcome, String> {
+    let network = network.into();
+    let resolved = prepare_phone_seal(
+        client.clone(),
+        cube_id,
+        cube_enc_key,
+        network.bitcoin_network(),
+    )
+    .await?;
     seal_phone_wallet(
         client,
         cube_id,
-        cube_enc_key,
+        resolved,
         network,
         descriptor_blob.map(RecoveredWalletBlob::Vault),
         None,
@@ -2087,7 +2358,7 @@ fn serialize_wallet_blob(blob: &RecoveredWalletBlob) -> Result<Zeroizing<Vec<u8>
 async fn seal_phone_wallet(
     client: CoincubeClient,
     cube_id: u64,
-    cube_enc_key: Option<&CubeEncryptionKey>,
+    resolved: ResolvedOwnerSelf,
     network: impl Into<crate::chain::ChainId>,
     descriptor_blob: Option<RecoveredWalletBlob>,
     imported: Option<ImportedBackupSource>,
@@ -2097,9 +2368,6 @@ async fn seal_phone_wallet(
     let network = network.into();
     let descriptor_blob =
         resolve_wallet_blob(descriptor_blob, imported, &cube_meta.uuid, network).await?;
-    let recipient = find_owner_self_recipient(&client, cube_id)
-        .await
-        .map_err(|e| e.to_string())?;
     // Fingerprint the exact descriptor being sealed, before it's serialized into
     // the envelope, so the keychain drift slot reflects what the phone now holds.
     let descriptor_fingerprint = descriptor_blob.as_ref().and_then(wallet_blob_fingerprint);
@@ -2107,7 +2375,9 @@ async fn seal_phone_wallet(
         .as_ref()
         .map(serialize_wallet_blob)
         .transpose()?;
-    let include_seed = recipient.tier.map(|t| t.includes_seed()).unwrap_or(false);
+    // The owner confirmed this seed choice on the verification screen (or it
+    // matches the pin they confirmed before).
+    let include_seed = resolved.includes_seed;
     let seed_json = if include_seed {
         let words = mnemonic
             .ok_or_else(|| "This Cube can't back up its seed to your phone.".to_string())?;
@@ -2125,12 +2395,10 @@ async fn seal_phone_wallet(
     } else {
         None
     };
-    seal_and_upload_owner_self(
+    seal_and_upload_owner_self_resolved(
         &client,
         cube_id,
-        cube_enc_key,
-        network.bitcoin_network(),
-        &recipient,
+        &resolved,
         descriptor_json.as_deref().map(Vec::as_slice),
         seed_json,
     )
@@ -2140,6 +2408,7 @@ async fn seal_phone_wallet(
         has_seed: include_seed,
         has_descriptor: descriptor_blob.is_some(),
         descriptor_fingerprint,
+        owner_self_pin: Some(pin_for(&resolved)),
     })
 }
 
@@ -2863,6 +3132,9 @@ fn apply_phone_sealed(cube: &mut settings::CubeSettings, outcome: PhoneSealOutco
         }
     };
     cube.recovery_kit_connect_holds = Some(holds);
+    if let Some(pin) = outcome.owner_self_pin.clone() {
+        cube.owner_self_key_pin = Some(pin);
+    }
     if outcome.descriptor_fingerprint.is_some() {
         apply_descriptor_fingerprint(
             cube,
@@ -4019,6 +4291,7 @@ mod tests {
                     has_seed: seed,
                     has_descriptor: descriptor,
                     descriptor_fingerprint: descriptor.then(|| "kc-fp".to_string()),
+                    owner_self_pin: None,
                 },
             );
             assert_eq!(
@@ -4079,6 +4352,7 @@ mod tests {
                 has_seed: true,
                 has_descriptor: false,
                 descriptor_fingerprint: None,
+                owner_self_pin: None,
             },
         );
         assert_eq!(flagged.recovery_kit_connect_holds, Some(Holds::Unknown));
@@ -4090,6 +4364,7 @@ mod tests {
                 has_seed: true,
                 has_descriptor: false,
                 descriptor_fingerprint: None,
+                owner_self_pin: None,
             },
         );
         assert_eq!(
@@ -4332,6 +4607,7 @@ mod tests {
                     has_seed: true,
                     has_descriptor: sealed.is_some(),
                     descriptor_fingerprint: sealed.map(str::to_string),
+                    owner_self_pin: None,
                 })),
             );
             assert!(!rk.status_loading, "no reload went out");
@@ -4412,6 +4688,7 @@ mod tests {
                     has_seed: seed,
                     has_descriptor: descriptor,
                     descriptor_fingerprint: descriptor.then(|| "kc-fp".to_string()),
+                    owner_self_pin: None,
                 })),
             );
             match &rk.flow {
@@ -4481,6 +4758,7 @@ mod tests {
                 has_seed: false,
                 has_descriptor: true,
                 descriptor_fingerprint: Some("kc-fp".to_string()),
+                owner_self_pin: None,
             })),
         );
         match &rk.flow {
@@ -4508,6 +4786,7 @@ mod tests {
                 has_seed: false,
                 has_descriptor: true,
                 descriptor_fingerprint: Some("kc-fp".to_string()),
+                owner_self_pin: None,
             })),
         );
         assert!(matches!(
@@ -4558,6 +4837,7 @@ mod tests {
                     has_seed: true,
                     has_descriptor: true,
                     descriptor_fingerprint: Some("kc-fp".to_string()),
+                    owner_self_pin: None,
                 }),
                 Err("late failure".to_string()),
             ] {
@@ -4970,6 +5250,33 @@ mod tests {
         }
     }
 
+    /// The phone key as an honest server serves it under blinding (CDSK-79
+    /// D1 refuses a plaintext-only owner-self row): an envelope sealed to this
+    /// Cube's key. Returns the Cube key and the `xpubEnvelope` JSON.
+    fn phone_seal_blinded_key() -> (CubeEncryptionKey, serde_json::Value) {
+        use crate::services::connect::crypto::cube_enc_key::seal_to_cube_pubkey;
+        use coincube_core::miniscript::bitcoin::secp256k1::{PublicKey, SecretKey};
+        use coincube_core::signer::MasterSigner;
+
+        let signer = MasterSigner::from_str(
+            Network::Bitcoin,
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let cube_key = CubeEncryptionKey::derive(&signer, Network::Bitcoin);
+        let recipient = PublicKey::from_slice(&cube_key.public_key()).unwrap();
+        let env = seal_to_cube_pubkey(
+            &recipient,
+            &SecretKey::from_slice(&[0x11; 32]).unwrap(),
+            &[0x22; 12],
+            42,
+            7,
+            phone_seal_xpub().as_bytes(),
+        )
+        .unwrap();
+        (cube_key, serde_json::to_value(env).unwrap())
+    }
+
     fn phone_seal_xpub() -> String {
         use coincube_core::miniscript::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
         use coincube_core::miniscript::bitcoin::secp256k1::Secp256k1;
@@ -4993,7 +5300,7 @@ mod tests {
     #[tokio::test]
     async fn seal_phone_without_vault_uploads_seed_only_and_has_no_fingerprint() {
         let server = MockServer::start();
-        let xpub = phone_seal_xpub();
+        let (cube_key, envelope) = phone_seal_blinded_key();
         let recipients = server.mock(|when, then| {
             when.method(MockMethod::GET)
                 .path("/api/v1/connect/cubes/42/recovery-kit/recipients");
@@ -5006,7 +5313,8 @@ mod tests {
                     "tier": "full_cube",
                     "key": {
                         "id": 7,
-                        "xpub": xpub,
+                        "xpub": "",
+                        "xpubEnvelope": envelope,
                         "derivationPath": "m/48'/0'/0'/2'"
                     }
                 }]
@@ -5034,7 +5342,7 @@ mod tests {
         let outcome = seal_phone(
             CoincubeClient::for_test(server.base_url()),
             42,
-            None,
+            Some(&cube_key),
             Network::Bitcoin,
             None,
             Some(Zeroizing::new(vec!["abandon".to_string(); 12])),
@@ -5056,7 +5364,7 @@ mod tests {
     #[tokio::test]
     async fn seal_phone_without_vault_rejects_vault_only_before_upload() {
         let server = MockServer::start();
-        let xpub = phone_seal_xpub();
+        let (cube_key, envelope) = phone_seal_blinded_key();
         let recipients = server.mock(|when, then| {
             when.method(MockMethod::GET)
                 .path("/api/v1/connect/cubes/42/recovery-kit/recipients");
@@ -5069,7 +5377,8 @@ mod tests {
                     "tier": "vault_only",
                     "key": {
                         "id": 7,
-                        "xpub": xpub,
+                        "xpub": "",
+                        "xpubEnvelope": envelope,
                         "derivationPath": "m/48'/0'/0'/2'"
                     }
                 }]
@@ -5085,7 +5394,7 @@ mod tests {
         let error = seal_phone(
             CoincubeClient::for_test(server.base_url()),
             42,
-            None,
+            Some(&cube_key),
             Network::Bitcoin,
             None,
             Some(Zeroizing::new(vec!["abandon".to_string(); 12])),
@@ -5586,5 +5895,272 @@ mod tests {
             "error must flag the unconfirmed removal: {}",
             err.message
         );
+    }
+}
+
+/// CDSK-79 D1: nothing is sealed to the phone key until the owner has compared
+/// its verification code, or the key matches the one they checked before.
+#[cfg(test)]
+mod owner_self_verify_tests {
+    use super::*;
+    use crate::chain::ChainId;
+    use crate::dir::CoincubeDirectory;
+    use crate::services::connect::crypto::owner_self_key_code;
+    use coincube_core::miniscript::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+    use coincube_core::miniscript::bitcoin::secp256k1::Secp256k1;
+    use std::str::FromStr;
+
+    fn resolved(seed: &[u8], includes_seed: bool) -> ResolvedOwnerSelf {
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(Network::Bitcoin, seed).unwrap();
+        let path = DerivationPath::from_str("m/48'/0'/0'/2'").unwrap();
+        let xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap());
+        ResolvedOwnerSelf {
+            key_id: 7,
+            code: owner_self_key_code(&xpub),
+            xpub,
+            account_derivation: "m/48'/0'/0'/2'".into(),
+            includes_seed,
+        }
+    }
+
+    /// A Cache over a temp datadir holding one Cube, optionally pinned.
+    async fn cache_with_cube(pin: Option<settings::OwnerSelfKeyPin>) -> Cache {
+        let root_path =
+            std::env::temp_dir().join(format!("owner-self-pin-{}", uuid::Uuid::new_v4()));
+        let root = CoincubeDirectory::new(root_path);
+        let mut cube =
+            settings::CubeSettings::new_with_raw_id("cube".into(), "Cube".into(), ChainId::Bitcoin);
+        cube.owner_self_key_pin = pin;
+        crate::app::settings::update_settings_file(
+            &root.network_directory(ChainId::Bitcoin),
+            move |mut s| {
+                s.cubes.push(cube);
+                Some(s)
+            },
+        )
+        .await
+        .unwrap();
+        Cache {
+            datadir_path: root,
+            fiat_chain: ChainId::Bitcoin,
+            ..Cache::default()
+        }
+    }
+
+    fn send(rk: &mut RecoveryKit, cache: &Cache, msg: RecoveryKitMessage) {
+        drop(update_with_imported(
+            rk,
+            msg,
+            cache,
+            "cube",
+            SeedSource::Mnemonic,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    fn preparing(rk: &mut RecoveryKit) {
+        rk.flow = RecoveryKitState::PhonePreparing {
+            mode: RecoveryKitMode::Create,
+            mnemonic: Some(Zeroizing::new(vec!["abandon".into(); 12])),
+        };
+    }
+
+    #[tokio::test]
+    async fn an_unchecked_key_stops_at_the_verification_screen() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let key = resolved(b"owner-self-verify-unchecked-vector-0000000", true);
+        let code = key.code.clone();
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        match &rk.flow {
+            RecoveryKitState::PhoneVerify {
+                resolved,
+                key_changed,
+                code_confirmed,
+                seed_confirmed,
+                mnemonic,
+                ..
+            } => {
+                assert_eq!(resolved.code, code);
+                assert!(!key_changed);
+                assert!(!code_confirmed && !seed_confirmed);
+                assert!(mnemonic.is_some(), "the seed must survive the check");
+            }
+            other => panic!("expected PhoneVerify, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_is_inert_until_code_and_seed_are_confirmed() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let key = resolved(b"owner-self-verify-submit-vector-0000000000", true);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        assert!(matches!(rk.flow, RecoveryKitState::PhoneVerify { .. }));
+
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhoneVerifyCodeConfirmed(true),
+        );
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        assert!(
+            matches!(rk.flow, RecoveryKitState::PhoneVerify { .. }),
+            "a Full-Cube key also needs the seed confirmed"
+        );
+
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhoneVerifySeedConfirmed(true),
+        );
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        // Confirmed: the seal starts, and its preflight (no Connect client in
+        // this fixture) is what stops it.
+        assert!(
+            matches!(rk.flow, RecoveryKitState::Error { ref message } if message.contains("Sign in")),
+            "{:?}",
+            rk.flow
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vault_only_key_needs_only_the_code() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let key = resolved(b"owner-self-verify-vault-only-vector-000000", false);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhoneVerifyCodeConfirmed(true),
+        );
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        assert!(
+            matches!(rk.flow, RecoveryKitState::Error { .. }),
+            "{:?}",
+            rk.flow
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pinned_key_skips_the_check() {
+        let key = resolved(b"owner-self-verify-pinned-vector-0000000000", true);
+        let cache = cache_with_cube(Some(pin_for(&key))).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        // Straight to sealing; the fixture's missing client stops it there.
+        assert!(
+            matches!(rk.flow, RecoveryKitState::Error { ref message } if message.contains("Sign in")),
+            "{:?}",
+            rk.flow
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_key_or_seed_choice_asks_again() {
+        let pinned = resolved(b"owner-self-verify-pinned-vector-0000000000", false);
+        let cache = cache_with_cube(Some(pin_for(&pinned))).await;
+
+        // Same key, but Connect now reports a Full-Cube tier.
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let upgraded = resolved(b"owner-self-verify-pinned-vector-0000000000", true);
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhonePrepared(Ok(upgraded)),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::PhoneVerify {
+                key_changed: true,
+                ..
+            }
+        ));
+
+        // A different key altogether.
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let swapped = resolved(b"owner-self-verify-swapped-vector-000000000", false);
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhonePrepared(Ok(swapped)),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::PhoneVerify {
+                key_changed: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stale_prepared_result_is_ignored() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        let key = resolved(b"owner-self-verify-stale-vector-00000000000", true);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        assert!(matches!(rk.flow, RecoveryKitState::None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_prepare_seals_nothing_and_shows_the_error() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhonePrepared(Err("key not blinded".into())),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::Error { ref message } if message == "key not blinded"
+        ));
+    }
+
+    #[test]
+    fn a_successful_seal_records_the_pin() {
+        let key = resolved(b"owner-self-verify-record-vector-0000000000", true);
+        let mut cube =
+            settings::CubeSettings::new_with_raw_id("cube".into(), "Cube".into(), ChainId::Bitcoin);
+        apply_phone_sealed(
+            &mut cube,
+            PhoneSealOutcome {
+                has_seed: true,
+                has_descriptor: false,
+                descriptor_fingerprint: None,
+                owner_self_pin: Some(pin_for(&key)),
+            },
+        );
+        assert_eq!(cube.owner_self_key_pin, Some(pin_for(&key)));
+    }
+
+    #[test]
+    fn the_verify_state_debug_redacts_the_mnemonic() {
+        let state = RecoveryKitState::PhoneVerify {
+            mode: RecoveryKitMode::Create,
+            mnemonic: Some(Zeroizing::new(vec!["zebra".into(); 12])),
+            resolved: resolved(b"owner-self-verify-debug-vector-00000000000", true),
+            key_changed: false,
+            code_confirmed: false,
+            seed_confirmed: false,
+        };
+        let rendered = format!("{:?}", state);
+        assert!(!rendered.contains("zebra"), "{}", rendered);
+        assert!(!rendered.contains("xpub"), "{}", rendered);
     }
 }

@@ -794,6 +794,16 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The phone recovery key the owner confirmed by comparing verification codes
+/// (CDSK-79 D1). See [`CubeSettings::owner_self_key_pin`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OwnerSelfKeyPin {
+    /// Hex SHA-256 of the key's 78-byte BIP32 serialisation.
+    pub xpub_sha256: String,
+    /// Whether the owner agreed to seal the master seed to it.
+    pub includes_seed: bool,
+}
+
 /// Cubes represent user accounts that can contain multiple features (Vault, Liquid wallet, etc.)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CubeSettings {
@@ -1027,6 +1037,14 @@ pub struct CubeSettings {
     /// writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_kit_connect_holds: Option<ConnectKitHolds>,
+    /// The phone recovery (`owner-self`) key the owner last checked against
+    /// COINCUBE Mobile's verification code (CDSK-79 D1). A later "Protect with
+    /// my phone" seals without asking again only while Connect still serves
+    /// this same key with the same seed choice; any change asks the owner to
+    /// compare codes again. Holds a digest of the xpub, not the xpub. Files
+    /// written before the field existed load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_self_key_pin: Option<OwnerSelfKeyPin>,
     /// Whether the one-time "turn on recovery alerts?" consent prompt has been
     /// answered for this Cube's Vault (PLAN-recovery-alerts-cleanup PR 3). Once
     /// `true` — whether the user accepted or declined — the prompt never fires
@@ -1263,6 +1281,7 @@ impl CubeSettings {
             recovery_kit_password_backed_up: false,
             recovery_kit_file: None,
             recovery_kit_connect_holds: None,
+            owner_self_key_pin: None,
             recovery_alerts_prompt_answered: false,
             spark_stable_balance: None,
             creation_backup_bypass: None,
