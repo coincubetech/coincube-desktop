@@ -4,6 +4,7 @@ pub mod config;
 pub mod connect;
 mod database;
 pub mod datadir;
+pub mod exposure;
 mod jsonrpc;
 #[cfg(feature = "test-utils")]
 pub mod mcp_test_fixture;
@@ -3689,13 +3690,14 @@ mod tests {
             complete_tip_init(&server);
             finish_daemon_shutdown(&server, t);
 
-            // Migrated in place: v10, identity backfilled, encoding kept.
+            // Migrated in place to the current version, identity backfilled,
+            // encoding kept.
             let stored =
                 crate::database::sqlite::preflight::read_stored_identity(&db_path).unwrap();
             assert_eq!(
                 stored,
                 StoredIdentity {
-                    version: 10,
+                    version: crate::database::sqlite::DB_VERSION,
                     chain: ChainId::Bitcoin,
                     network: bitcoin::Network::Bitcoin,
                 }

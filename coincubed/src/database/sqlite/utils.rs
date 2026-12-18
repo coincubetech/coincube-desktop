@@ -1,9 +1,22 @@
-use crate::database::sqlite::{FreshDbOptions, SqliteDbError, DB_VERSION, MAX_DB_VERSION_NO_CHAIN};
+use crate::{
+    database::sqlite::{
+        schema::{DbWallet, EXPOSURE_LEDGER_SCHEMA},
+        FreshDbOptions, SqliteDbError, DB_VERSION, MAX_DB_VERSION_NO_CHAIN,
+    },
+    exposure::{derive_coin_script, DerivedScript, ExposureSource, ScriptExposure},
+};
 
-use std::{convert::TryInto, fs, path, str::FromStr, time};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::{TryFrom, TryInto},
+    fs, path,
+    str::FromStr,
+    time,
+};
 
 use coincube_core::chain::ChainId;
-use miniscript::bitcoin::{self, secp256k1};
+use miniscript::bitcoin::{self, bip32, hashes::Hash, secp256k1};
+use rusqlite::OptionalExtension;
 
 pub const LOOK_AHEAD_LIMIT: u32 = 200;
 
@@ -146,6 +159,9 @@ pub fn create_fresh_db(
             "INSERT INTO version (version) VALUES (?1)",
             rusqlite::params![options.version],
         )?;
+        if options.version >= MIN_DB_VERSION_EXPOSURE_LEDGER {
+            create_exposure_ledger(tx, timestamp, 0)?;
+        }
         if options.version > MAX_DB_VERSION_NO_CHAIN {
             tx.execute(
                 "INSERT INTO tip (network, chain, blockheight, blockhash) VALUES (?1, ?2, NULL, NULL)",
@@ -665,6 +681,266 @@ fn migrate_v9_to_v10(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbErro
     result
 }
 
+/// First database version holding the exposure ledger.
+pub const MIN_DB_VERSION_EXPOSURE_LEDGER: i64 = 11;
+
+/// Create the exposure ledger tables and its scan-completeness record.
+pub fn create_exposure_ledger(
+    tx: &rusqlite::Transaction,
+    started_at: u32,
+    backfill_unresolved: u32,
+) -> rusqlite::Result<()> {
+    tx.execute_batch(EXPOSURE_LEDGER_SCHEMA)?;
+    tx.execute(
+        "INSERT INTO exposure_scan (id, ledger_started_at, backfill_complete, backfill_unresolved) \
+         VALUES (1, ?1, 1, ?2)",
+        rusqlite::params![started_at, backfill_unresolved],
+    )?;
+    Ok(())
+}
+
+/// Append one exposure to the ledger. A script or key already recorded keeps its first record
+/// (the `*_first_record_wins` triggers skip the insert). A plain INSERT, not INSERT OR IGNORE:
+/// the latter would also silently drop a row failing a CHECK constraint.
+pub fn insert_exposure(
+    tx: &rusqlite::Transaction,
+    exposure: &ScriptExposure,
+    exposed_at: u32,
+) -> rusqlite::Result<()> {
+    let txid = exposure.first_exposed_txid[..].to_vec();
+    tx.execute(
+        "INSERT INTO exposed_scripts (script_pubkey, derivation_index, is_change, \
+         first_exposed_txid, exposure_source, exposed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            exposure.script_pubkey.as_bytes(),
+            u32::from(exposure.derivation_index),
+            exposure.is_change,
+            txid,
+            exposure.source.as_str(),
+            exposed_at
+        ],
+    )?;
+    for pubkey in &exposure.pubkeys {
+        tx.execute(
+            "INSERT INTO exposed_pubkeys (xonly_pubkey, first_exposed_txid, \
+             exposure_source, exposed_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![&pubkey[..], txid, exposure.source.as_str(), exposed_at],
+        )?;
+    }
+    Ok(())
+}
+
+/// A coin row as the v10 -> v11 backfill reads it.
+struct BackfillCoin {
+    txid: bitcoin::Txid,
+    vout: u32,
+    derivation_index: bip32::ChildNumber,
+    is_change: bool,
+    block_time: Option<u32>,
+    spend: Option<(bitcoin::Txid, Option<u32>)>,
+}
+
+fn txid_from_column(bytes: Vec<u8>) -> rusqlite::Result<bitcoin::Txid> {
+    let array: [u8; 32] = bytes.try_into().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            "txid must be 32 bytes".into(),
+        )
+    })?;
+    Ok(bitcoin::Txid::from_byte_array(array))
+}
+
+/// The script of a stored coin's output, read from its stored transaction.
+fn stored_output_script(
+    tx: &rusqlite::Transaction,
+    coin: &BackfillCoin,
+) -> rusqlite::Result<Option<bitcoin::ScriptBuf>> {
+    let stored: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT tx FROM transactions WHERE txid = ?1",
+            rusqlite::params![coin.txid[..].to_vec()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .and_then(|bytes| bitcoin::consensus::deserialize::<bitcoin::Transaction>(&bytes).ok())
+        .and_then(|transaction| {
+            transaction
+                .output
+                .get(coin.vout as usize)
+                .map(|output| output.script_pubkey.clone())
+        }))
+}
+
+/// v10 -> v11: add the append-only exposure ledger and backfill it from the coins the
+/// database already holds. Strictly additive: three new tables and four triggers; no existing
+/// table, row or column is touched. One database transaction, so a failure leaves a v10
+/// database exactly as it was.
+///
+/// Backfilled: every coin with a spend transaction (its script and all of its keys, from the
+/// wallet descriptor), every Taproot coin (its output key is on chain at rest), and every coin
+/// sharing a key with a spent one. A coin whose script cannot be derived falls back to its
+/// stored output; a spent one is then counted unresolved, because its keys are unknown, and the
+/// ledger reports incomplete history instead of a possibly understated amount.
+fn migrate_v10_to_v11(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbError> {
+    let secp = secp256k1::Secp256k1::verification_only();
+    let now = curr_timestamp();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    let descs = db_tx_query(&tx, "SELECT * FROM wallets", rusqlite::params![], |row| {
+        DbWallet::try_from(row)
+    })
+    .ok()
+    .and_then(|mut wallets| (wallets.len() == 1).then(|| wallets.pop()).flatten())
+    .map(|wallet| {
+        let (receive, change) = wallet.main_descriptor.branches_public();
+        [receive.clone(), change.clone()]
+    });
+    if descs.is_none() {
+        log::error!(
+            "Exposure ledger backfill: the wallet descriptor could not be read; spent coins are \
+             recorded from their stored outputs and the history is marked incomplete."
+        );
+    }
+
+    let coins = db_tx_query(
+        &tx,
+        "SELECT txid, vout, derivation_index, is_change, blocktime, spend_txid, spend_block_time \
+         FROM coins ORDER BY id",
+        rusqlite::params![],
+        |row| {
+            let index: u32 = row.get(2)?;
+            let spend_txid: Option<Vec<u8>> = row.get(5)?;
+            Ok(BackfillCoin {
+                txid: txid_from_column(row.get(0)?)?,
+                vout: row.get(1)?,
+                derivation_index: bip32::ChildNumber::from(index),
+                is_change: row.get(3)?,
+                block_time: row.get(4)?,
+                spend: spend_txid
+                    .map(|txid| Ok::<_, rusqlite::Error>((txid_from_column(txid)?, row.get(6)?)))
+                    .transpose()?,
+            })
+        },
+    )?;
+
+    let mut unresolved: u32 = 0;
+    let mut exposures: Vec<(ScriptExposure, u32)> = Vec::new();
+    let mut derived_coins: Vec<(&BackfillCoin, DerivedScript)> = Vec::new();
+    for coin in &coins {
+        let derived = descs.as_ref().and_then(|descs| {
+            derive_coin_script(descs, coin.derivation_index, coin.is_change, &secp)
+                .map_err(|e| log::error!("Exposure ledger backfill: {}", e))
+                .ok()
+        });
+        let (script_pubkey, pubkeys) = match &derived {
+            Some(derived) => (
+                derived.script_pubkey.clone(),
+                derived.pubkeys.iter().copied().collect(),
+            ),
+            // The ledger only holds normal derivation indexes; a hardened one is unresolved.
+            None if coin.derivation_index.is_hardened() => {
+                unresolved += 1;
+                continue;
+            }
+            None => match stored_output_script(&tx, coin)? {
+                Some(script) => {
+                    if coin.spend.is_some() {
+                        unresolved += 1;
+                    }
+                    (script, Vec::new())
+                }
+                None => {
+                    if coin.spend.is_some() || descs.is_none() {
+                        unresolved += 1;
+                    }
+                    continue;
+                }
+            },
+        };
+        if let Some((spend_txid, spend_time)) = coin.spend {
+            exposures.push((
+                ScriptExposure {
+                    script_pubkey: script_pubkey.clone(),
+                    derivation_index: coin.derivation_index,
+                    is_change: coin.is_change,
+                    first_exposed_txid: spend_txid,
+                    source: ExposureSource::BackfillSpent,
+                    pubkeys,
+                },
+                spend_time.unwrap_or(now),
+            ));
+        } else if script_pubkey.is_p2tr() {
+            exposures.push((
+                ScriptExposure {
+                    script_pubkey: script_pubkey.clone(),
+                    derivation_index: coin.derivation_index,
+                    is_change: coin.is_change,
+                    first_exposed_txid: coin.txid,
+                    source: ExposureSource::TaprootAtRest,
+                    pubkeys: Vec::new(),
+                },
+                coin.block_time.unwrap_or(now),
+            ));
+        }
+        if let Some(derived) = derived {
+            derived_coins.push((coin, derived));
+        }
+    }
+
+    // Scripts sharing a disclosed key with a spent one.
+    let disclosed: HashMap<[u8; 32], bitcoin::Txid> = exposures
+        .iter()
+        .flat_map(|(exposure, _)| {
+            exposure
+                .pubkeys
+                .iter()
+                .map(move |pk| (*pk, exposure.first_exposed_txid))
+        })
+        .collect();
+    let mut recorded: HashSet<bitcoin::ScriptBuf> = exposures
+        .iter()
+        .map(|(exposure, _)| exposure.script_pubkey.clone())
+        .collect();
+    let mut shared = Vec::new();
+    for (coin, derived) in derived_coins {
+        if recorded.contains(&derived.script_pubkey) {
+            continue;
+        }
+        if let Some(txid) = derived.pubkeys.iter().find_map(|pk| disclosed.get(pk)) {
+            recorded.insert(derived.script_pubkey.clone());
+            shared.push((
+                ScriptExposure {
+                    script_pubkey: derived.script_pubkey,
+                    derivation_index: coin.derivation_index,
+                    is_change: coin.is_change,
+                    first_exposed_txid: *txid,
+                    source: ExposureSource::SharedPubkey,
+                    pubkeys: Vec::new(),
+                },
+                now,
+            ));
+        }
+    }
+
+    create_exposure_ledger(&tx, now, unresolved)?;
+    if unresolved > 0 {
+        tx.execute("UPDATE exposure_scan SET backfill_complete = 0", [])?;
+    }
+    for (exposure, exposed_at) in exposures.iter().chain(shared.iter()) {
+        insert_exposure(&tx, exposure, *exposed_at)?;
+    }
+    tx.execute("UPDATE version SET version = 11", [])?;
+    tx.commit()?;
+    log::info!(
+        "Exposure ledger backfilled: {} script(s), {} unresolved coin(s).",
+        recorded.len(),
+        unresolved
+    );
+    Ok(())
+}
+
 /// Check the database version and if necessary apply the migrations to upgrade it to the current
 /// one. The `bitcoin_txs` parameter is here for the migration from versions 4 and earlier, which
 /// did not store the Bitcoin transactions in database, to versions 5 and later, which do. For a
@@ -737,6 +1013,11 @@ pub fn maybe_apply_migration(
                 log::warn!("Upgrading database from version 9 to version 10.");
                 migrate_v9_to_v10(&mut conn)?;
                 log::warn!("Migration from database version 9 to version 10 successful.");
+            }
+            10 => {
+                log::warn!("Upgrading database from version 10 to version 11.");
+                migrate_v10_to_v11(&mut conn)?;
+                log::warn!("Migration from database version 10 to version 11 successful.");
             }
             _ => return Err(SqliteDbError::UnsupportedVersion(version)),
         }
