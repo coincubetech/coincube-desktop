@@ -840,7 +840,7 @@ section('Page wiring, driven through stand-in DOM objects (no browser)');
    then fires the same events a click, key press or control change would. It proves the
    handlers reach the model and repaint every board; it does not lay anything out. */
 function openPage(hash){
-  const els = {}, handlers = {}, timers = [], activeTimers = new Set(), calls = { theme: null, hash: null };
+  const els = {}, handlers = {}, timers = [], delays = [], activeTimers = new Set(), calls = { theme: null, hash: null };
   const el = id => els[id] || (els[id] = { id, innerHTML: '', textContent: '', style: {}, dataset: {}, classList: { toggle(){} }, querySelector(){ return null; }, getBoundingClientRect(){ return { left: 0, width: 0 }; }, focus(){} });
   el('fixtures').textContent = fixturesSrc[1];
   const page = {
@@ -850,7 +850,7 @@ function openPage(hash){
     location: { hash: hash || '' },
     history: { replaceState(a, b, h){ calls.hash = h; } },
     localStorage: { getItem(){ return null; }, setItem(){} },
-    setTimeout(f){ const id = timers.length + 1; timers.push(f); activeTimers.add(id); return id; },
+    setTimeout(f, ms){ const id = timers.length + 1; timers.push(f); delays.push(ms); activeTimers.add(id); return id; },
     clearTimeout(id){ activeTimers.delete(id); }
   };
   vm.runInNewContext(scriptSrc[1], page, { filename: 'mock.html#mock-script' });
@@ -860,7 +860,7 @@ function openPage(hash){
     return t;
   };
   return {
-    el, calls, timers, activeTimers,
+    el, calls, timers, delays, activeTimers,
     click: dataset => handlers.click({ target: target({ dataset }) }),
     change: props => handlers.change({ target: target(props) }),
     key: key => handlers.keydown({ key })
@@ -980,6 +980,112 @@ check('page live region announces waiting status when verification finishes duri
   assert.ok(p.el('fSet').innerHTML.includes('data-component="coincube-mcp"'), 'Component versions expands on click');
   p.click({ do: 'advance' });
   assert.ok(!p.el('fLaunch').innerHTML.includes('class="toast"') && !p.el('fCube').innerHTML.includes('class="toast"'), 'Next event hides the Updated toast');
+});
+
+section('Late review findings on PR #390 (CDSK-85)');
+check('TestLateFinding1: selecting the Checking, by hand fixture leaves it selected with no auto-advance; only Check for updates starts the 1.6s timer', () => {
+  /* The model: a select lands on `manual` and stays there until something advances it. */
+  const m = at('manual');
+  same(m.state, 'manual', 'ui.state after select'); same(M.fixtureId(m), 'manual', 'fixture after select');
+  /* The page: every way of selecting the fixture leaves it shown and schedules nothing.
+     calls.hash is '#' + M.fixtureId(ui) from the page's own ui, written on every repaint. */
+  const shown = (p, how) => {
+    same(p.calls.hash, '#manual', how + ': page ui.state');
+    same(p.el('stName').textContent, 'Checking, by hand', how + ': heading');
+    assert.ok(p.el('fSet').innerHTML.includes('Checking for updates…'), how + ': Checking board still drawn');
+    same(p.timers.length, 0, how + ': timers ever scheduled'); same(p.activeTimers.size, 0, how + ': timers pending');
+  };
+  shown(openPage('#manual'), 'opened by URL');
+  const rail = openPage(''); rail.click({ state: 'manual' }); shown(rail, 'rail click');
+  rail.click({ state: 'manual' }); shown(rail, 'rail click on the fixture already shown');
+  const pick = openPage('#idle'); pick.change({ id: 'pickSel', value: 'manual' }); shown(pick, 'select control');
+  /* No action other than `check` schedules anything, whether or not it is accepted on this fixture. */
+  ['toggleChip', 'escape', 'later', 'notNow', 'copy', 'download', 'tryAgain', 'restart', 'relaunch', 'backgroundCheck', 'toggleComponents'].forEach(t => {
+    const p = openPage('#manual'); p.click({ do: t });
+    same(p.timers.length, 0, t + ' on the manual fixture: timers scheduled');
+  });
+  ['win', 'plat'].forEach(name => { const p = openPage('#manual'); p.change({ name, value: name === 'win' ? 'narrow' : 'win' }); shown(p, name + ' control'); });
+  const sim = openPage('#manual'); sim.change({ dataset: { env: 'release' }, value: 'same' }); shown(sim, 'simulation control');
+  /* Check for updates is the one action that starts the timer, and it runs for 1.6 seconds. */
+  const p = openPage('#idle');
+  p.click({ do: 'check' });
+  same(p.calls.hash, '#manual', 'Check for updates reaches manual');
+  same(p.timers.length, 1, 'Check for updates schedules one timer'); same(p.delays[0], 1600, 'timer delay in ms'); same(p.activeTimers.size, 1, 'timer pending');
+  /* Selecting the fixture while that timer is pending cancels it, so the fixture stays put. */
+  p.click({ state: 'manual' });
+  same(p.activeTimers.size, 0, 'select cancels the pending timer'); same(p.timers.length, 1, 'select schedules no new timer');
+  same(p.calls.hash, '#manual', 'the fixture is still shown after the cancel');
+  /* Left alone, the timer from a check does advance the page. */
+  const q = openPage('#idle');
+  q.click({ do: 'check' }); same(q.activeTimers.size, 1, 'second page: timer pending');
+  q.timers[0]();
+  same(q.el('stName').textContent, 'Up to date', 'the check timer answers by itself'); same(q.calls.hash, '#idle', 'the page leaves manual when the timer fires');
+  /* The same holds for a manual re-check from the failed-verification screen. */
+  const r = openPage('#verifyfail');
+  r.change({ id: 'autochk', checked: false }); same(r.timers.length, 0, 'toggle schedules nothing');
+  r.click({ do: 'check' });
+  same(r.timers.length, 1, 'manual re-check schedules one timer'); same(r.delays[0], 1600, 're-check timer delay in ms');
+});
+check('TestLateFinding2: staging during signing, send or a Recovery Kit change goes to Restart refused and announces "Update staged." with that operation\'s status; "Update ready to install" only when the state stays ready', () => {
+  const READY = 'Update ready to install';
+  const ops = Object.keys(fixtures.operations);
+  same(list(ops.slice().sort()), list(['kit', 'psbt', 'send']), 'operations covered: signing, send, Recovery Kit change');
+  /* Records every announcement a model makes, so an intermediate one cannot hide behind the last. */
+  const heard = ui => {
+    const log = []; let cur = ui.announce;
+    Object.defineProperty(ui, 'announce', { get(){ return cur; }, set(v){ cur = v; if (v) log.push(v.level + ': ' + v.text); }, enumerable: true, configurable: true });
+    return log;
+  };
+  /* Nothing running: the state stays ready and the ready text is announced, once. */
+  const calm = at('verifying'), calmLog = heard(calm);
+  go(calm, 'advance');
+  same(calm.state, 'ready', 'no operation: state'); same(calm.file, 'staged', 'no operation: file');
+  same(list(calmLog), list(['polite: ' + READY]), 'no operation: announcements');
+  ops.forEach(op => {
+    const f = fixtures.operations[op];
+    /* The operation is already running when verification finishes. */
+    const ui = at('verifying', { op }), log = heard(ui);
+    same(ui.state, 'verifying', op + ': still verifying while the operation runs');
+    go(ui, 'advance');
+    same(ui.state, 'blocked', op + ': state'); same(M.fixtureId(ui), 'blocked.' + op, op + ': fixture'); same(ui.file, 'staged', op + ': file');
+    same(list(log), list(['polite: Update staged. ' + f.status]), op + ': announcements made by stage');
+    same(d(ui).status, f.status, op + ': the announced status is the one on screen');
+    same(d(ui).primary.disabled, true, op + ': Restart to update disabled');
+    /* Leaving blocked later announces that restart is possible, never the ready text. */
+    env(ui, 'op', 'none');
+    same(ui.state, 'ready', op + ': ready when the operation ends');
+    same(list(log.slice(1)), list(['polite: You can restart to update now.']), op + ': announcements when the operation ends');
+    assert.ok(!log.includes('polite: ' + READY), op + ': ready text never announced while held');
+    /* The operation starts during the download instead: same outcome at staging. */
+    const dl = at('downloading'), dlLog = heard(dl);
+    env(dl, 'op', op); go(dl, 'advance'); same(dl.state, 'verifying', op + ': download finished');
+    dlLog.length = 0; go(dl, 'advance');
+    same(dl.state, 'blocked', op + ': state when the operation began during the download');
+    same(list(dlLog), list(['polite: Update staged. ' + f.status]), op + ': announcements when the operation began during the download');
+    /* An operation the view has not seen yet (the race fixture) leaves the state ready, and only
+       then is the ready text used. */
+    const race = at('verifying', { opRace: true, op }), raceLog = heard(race);
+    go(race, 'advance');
+    same(race.state, 'ready', op + ': unseen operation leaves ready');
+    same(list(raceLog), list(['polite: ' + READY]), op + ': announcements for an unseen operation');
+    /* The page puts the same text in the polite live region and leaves the alert region alone. */
+    const p = openPage('#verifying');
+    p.change({ dataset: { env: 'op' }, value: op });
+    p.click({ do: 'advance' });
+    same(p.calls.hash, '#blocked.' + op, op + ': page fixture'); same(p.el('stName').textContent, 'Restart refused', op + ': page heading');
+    same(p.el('live').textContent, 'Update staged. ' + f.status, op + ': live region'); same(p.el('alert').textContent, '', op + ': alert region');
+  });
+  /* The page with nothing running announces ready. */
+  const p = openPage('#verifying');
+  p.click({ do: 'advance' });
+  same(p.calls.hash, '#ready', 'page: ready fixture'); same(p.el('live').textContent, READY, 'page: live region when ready');
+  /* The ready text has one source in the mock script, inside the still-ready branch of stage(). */
+  const src = scriptSrc[1];
+  const body = /function stage\(ui\)\{([\s\S]*?)\n\}\n/.exec(src);
+  assert.ok(body, 'stage() not found in mock.html');
+  same(src.split(`'${READY}'`).length - 1, 1, 'places that announce the ready text');
+  assert.ok(/observeOp\(ui\);\s*if\(ui\.state==='ready'\)\{[^}]*announce\(ui, 'polite', 'Update ready to install'\);\s*\}\s*else\s*\{[^}]*announce\(ui, 'polite', 'Update staged\. '\+FLOWS\[ui\.env\.op\]\.status\);/.test(body[1]),
+    'stage() observes the operation first and announces ready only in the still-ready branch');
 });
 
 section('Spec sections');
