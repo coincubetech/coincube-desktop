@@ -132,4 +132,12 @@ Spec sections
   ok    README records placement, platform guidance, proposals and open questions
   ok    signature scheme is not hardcoded to Ed25519 outside Open questions
 
+Named checks
+=== RUN   TestLateFinding1
+--- PASS: TestLateFinding1 (0.00s)
+test TestLateFinding1 ... ok
+=== RUN   TestLateFinding2
+--- PASS: TestLateFinding2 (0.00s)
+test TestLateFinding2 ... ok
+
 All 104 checks passed.

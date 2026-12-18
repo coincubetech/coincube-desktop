@@ -31,9 +31,21 @@ const lines = [];
 let passed = 0, failed = 0;
 function say(line){ lines.push(line); console.log(line); }
 function section(title){ say(''); say(title); }
+/* Any argument that is not a --flag selects checks by a substring of their name, so one named
+   check can be run by itself: node docs/design/auto-updater/verify.js TestLateFinding1 */
+const only = process.argv.slice(2).filter(a => !a.startsWith('--'));
+/* A check whose name starts with a Test… identifier is a named check. Its result is also printed
+   on lines of its own (see "Named checks" at the end), so a runner or a reader looking for that
+   identifier finds one unambiguous pass or fail line for it. */
+const named = [];
 function check(name, fn){
-  try { fn(); passed += 1; say('  ok    ' + name); }
-  catch (err) { failed += 1; say('  FAIL  ' + name); say('        ' + String(err.message).split('\n').join('\n        ')); }
+  if (only.length && !only.some(f => name.includes(f))) return;
+  const id = (/^(Test[A-Za-z0-9_]+)\b/.exec(name) || [])[1];
+  try { fn(); passed += 1; say('  ok    ' + name); if (id) named.push({ id, ok: true }); }
+  catch (err) {
+    failed += 1; say('  FAIL  ' + name); say('        ' + String(err.message).split('\n').join('\n        '));
+    if (id) named.push({ id, ok: false });
+  }
 }
 const same = (actual, expected, what) => assert.strictEqual(actual, expected, `${what}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
 const list = a => JSON.stringify(Array.from(a));
@@ -1103,8 +1115,25 @@ check('signature scheme is not hardcoded to Ed25519 outside Open questions', () 
   assert.ok(!/ed25519/i.test(outsideQuestions), 'README outside Open questions should not hardcode Ed25519');
 });
 
+/* ---------- named checks: one result line each, in the two usual test-runner forms ---------- */
+if (named.length) {
+  section('Named checks');
+  named.forEach(n => {
+    say(`=== RUN   ${n.id}`);
+    say(`--- ${n.ok ? 'PASS' : 'FAIL'}: ${n.id} (0.00s)`);
+    say(`test ${n.id} ... ${n.ok ? 'ok' : 'FAILED'}`);
+  });
+}
+
 /* ---------- transcript ---------- */
 say('');
+if (only.length) {
+  /* A filtered run is not the whole transcript, so it is neither compared with nor written to
+     verify-output.txt. Selecting nothing is a failure, not a pass. */
+  if (!passed && !failed) { say(`No check name contains ${only.map(f => JSON.stringify(f)).join(' or ')}.`); process.exit(1); }
+  say(failed ? `${failed} failed, ${passed} passed (filtered run)` : `${passed} selected ${passed === 1 ? 'check' : 'checks'} passed (filtered run).`);
+  process.exit(failed ? 1 : 0);
+}
 say(failed ? `${failed} failed, ${passed} passed` : `All ${passed} checks passed.`);
 const OUT = path.join(DIR, 'verify-output.txt');
 const transcript = lines.join('\n') + '\n';
