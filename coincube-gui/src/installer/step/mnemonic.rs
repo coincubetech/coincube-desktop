@@ -7,8 +7,18 @@ use iced::Task;
 use coincube_ui::widget::Element;
 
 use crate::{
+    app::settings,
     hw::HardwareWallets,
-    installer::{context::Context, message::Message, step::Step, view},
+    installer::{
+        context::Context,
+        message::Message,
+        phrase_descriptor::{
+            existing_hidden_cube_error, existing_seed_unnamed_error,
+            existing_seed_unreadable_error, inspect_existing_seed, resumable_pending_restore,
+        },
+        step::{recovery_kit_file_restore::ExistingCube, Step},
+        view,
+    },
     signer::Signer,
 };
 
@@ -58,8 +68,13 @@ pub struct RecoverMnemonic {
     current: usize,
     suggestions: Vec<String>,
     error: Option<String>,
+    can_retry_error: bool,
+    existing_cube: Option<ExistingCube>,
+    signed_in: bool,
+    user_id: Option<u32>,
     skip: bool,
     recover: bool,
+    required: bool,
 }
 
 impl Default for RecoverMnemonic {
@@ -70,8 +85,25 @@ impl Default for RecoverMnemonic {
             current: 0,
             suggestions: Vec::new(),
             error: None,
+            can_retry_error: false,
+            existing_cube: None,
+            signed_in: false,
+            user_id: None,
             skip: false,
             recover: false,
+            required: false,
+        }
+    }
+}
+
+impl RecoverMnemonic {
+    pub fn required(signed_in: bool, user_id: Option<u32>) -> Self {
+        Self {
+            recover: true,
+            required: true,
+            signed_in,
+            user_id,
+            ..Self::default()
         }
     }
 }
@@ -83,9 +115,19 @@ impl From<RecoverMnemonic> for Box<dyn Step> {
 }
 
 impl Step for RecoverMnemonic {
+    fn restore_stage(&self) -> Option<crate::installer::RestoreStage> {
+        self.required
+            .then_some(crate::installer::RestoreStage::Phrase)
+    }
+
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
         match message {
             Message::MnemonicWord(index, value) => {
+                if self.required {
+                    self.error = None;
+                    self.can_retry_error = false;
+                    self.existing_cube = None;
+                }
                 if let Some((word, valid)) = self.words.get_mut(index) {
                     if value.len() >= 3 {
                         let suggestions = self.language.words_by_prefix(&value);
@@ -104,8 +146,8 @@ impl Step for RecoverMnemonic {
                     *word = value;
                 }
             }
-            Message::ImportMnemonic(recover) => self.recover = recover,
-            Message::Skip => {
+            Message::ImportMnemonic(recover) if !self.required => self.recover = recover,
+            Message::Skip if !self.required => {
                 self.skip = true;
                 return Task::perform(async {}, |_| Message::Next);
             }
@@ -115,6 +157,15 @@ impl Step for RecoverMnemonic {
     }
 
     fn apply(&mut self, ctx: &mut Context) -> bool {
+        if self.required {
+            self.error = None;
+            self.can_retry_error = false;
+            self.existing_cube = None;
+        }
+        if self.required && self.words.iter().any(|(_, valid)| !valid) {
+            self.error = Some(coincube_ui::locale::copy("Enter all 12 words.").to_owned());
+            return false;
+        }
         if self.skip {
             // If the user click previous, we dont want the skip to be set to true.
             self.skip = false;
@@ -138,6 +189,67 @@ impl Step for RecoverMnemonic {
         let signer = Signer::new(seed);
         let fingerprint = signer.fingerprint();
 
+        if self.required {
+            match inspect_existing_seed(
+                &ctx.coincube_directory,
+                ctx.bitcoin_config.chain,
+                fingerprint,
+            ) {
+                Ok(None) => {
+                    if ctx.cube_id.is_none() {
+                        ctx.cube_id = Some(uuid::Uuid::new_v4().to_string());
+                    }
+                }
+                Ok(Some(found)) => {
+                    if found.cube.is_none() {
+                        match resumable_pending_restore(
+                            &ctx.coincube_directory,
+                            ctx.bitcoin_config.chain,
+                            &signer,
+                            &found,
+                        ) {
+                            Ok(Some(record)) => {
+                                ctx.cube_id = Some(record.cube_id);
+                            }
+                            Ok(None) => {
+                                ctx.recovered_signer = None;
+                                ctx.cube_id = None;
+                                self.error = Some(existing_seed_unnamed_error());
+                                return false;
+                            }
+                            Err(_) => {
+                                ctx.recovered_signer = None;
+                                ctx.cube_id = None;
+                                self.can_retry_error = true;
+                                self.error = Some(existing_seed_unreadable_error());
+                                return false;
+                            }
+                        }
+                    } else if let Some(cube) = found.cube {
+                        ctx.recovered_signer = None;
+                        ctx.cube_id = None;
+                        if settings::cube_hidden_from_account(
+                            found.connect_owner.as_ref(),
+                            self.signed_in,
+                            self.user_id,
+                        ) {
+                            self.error = Some(existing_hidden_cube_error());
+                        } else {
+                            self.existing_cube = Some(cube);
+                        }
+                        return false;
+                    }
+                }
+                Err(_) => {
+                    ctx.recovered_signer = None;
+                    ctx.cube_id = None;
+                    self.can_retry_error = true;
+                    self.error = Some(existing_seed_unreadable_error());
+                    return false;
+                }
+            }
+        }
+
         if let Some(descriptor) = &ctx.descriptor {
             let info = descriptor.policy();
             let mut descriptor_keys = HashSet::new();
@@ -159,11 +271,31 @@ impl Step for RecoverMnemonic {
         ctx.recovered_signer = Some(Arc::new(signer));
         true
     }
+
+    fn revert(&self, ctx: &mut Context) {
+        if self.required {
+            ctx.recovered_signer = None;
+            ctx.restore_pin = None;
+            ctx.cube_id = None;
+        }
+    }
+
     fn view<'a>(
         &'a self,
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
+        if self.required {
+            return view::required_recovery_phrase(
+                progress,
+                &self.words,
+                self.current,
+                &self.suggestions,
+                self.error.as_ref(),
+                self.can_retry_error,
+                self.existing_cube.as_ref(),
+            );
+        }
         view::recover_mnemonic(
             progress,
             &self.words,

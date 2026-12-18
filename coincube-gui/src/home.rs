@@ -1735,6 +1735,9 @@ impl Home {
                         ViewMessage::RestoreKitFile(KitFileMessage::Show)
                     }
                     RestoreDestination::Phone => ViewMessage::ShowRestorePhone,
+                    RestoreDestination::PhraseAndDescriptor => {
+                        ViewMessage::RestoreFromPhraseAndDescriptor
+                    }
                 };
                 return Task::batch([task, Task::done(Message::View(open))]);
             }
@@ -1930,6 +1933,9 @@ impl Home {
             Message::View(ViewMessage::ShowRestorePhone) => self.show_restore_phone(),
             Message::View(ViewMessage::ShowRecoverVault) => self.show_recover_vault(),
             Message::View(ViewMessage::RestoreFromAnyRecoveryKit) => self.restore_from_any_kit(),
+            Message::View(ViewMessage::RestoreFromPhraseAndDescriptor) => {
+                self.restore_from_phrase_and_descriptor()
+            }
             Message::View(ViewMessage::ShowImportBitcoin) => self.show_import_bitcoin(),
             // Lock recovery name and PIN inputs while its write runs, as words
             // and Cancel are locked.
@@ -2549,6 +2555,7 @@ impl Home {
                     | ViewMessage::CancelRecovery
                     | ViewMessage::RestoreFromRecoveryKit(_)
                     | ViewMessage::RestoreFromAnyRecoveryKit
+                    | ViewMessage::RestoreFromPhraseAndDescriptor
                     | ViewMessage::RestoreWithPhone { .. }
                     | ViewMessage::RestoreWithPhoneOn { .. }
                     | ViewMessage::RecoverVault(
@@ -5159,6 +5166,49 @@ impl Home {
         Task::none()
     }
 
+    fn restore_from_phrase_and_descriptor(&mut self) -> Task<Message> {
+        let leaving_phrase = self.showing_local_restore();
+        if self.creating_cube
+            || !(leaving_phrase || matches!(self.state, State::Cubes { .. } | State::NoCube { .. }))
+        {
+            return Task::none();
+        }
+        if self.network.is_blake2b() {
+            self.error = Some(localized_format!(
+                "This restore brings back Bitcoin Vaults only.",
+                "Esta restauración recupera únicamente Vaults de Bitcoin."
+            ));
+            return Task::none();
+        }
+        // Wait for a verified local Cube count before admitting this restore.
+        if self.cube_usage(self.network).0.is_none() {
+            self.error = Some(localized_format!(
+                "This device's Cubes on {} are still being counted. Try again in a moment.",
+                "Aún se están contando los Cubes de este dispositivo en {}. Inténtalo de nuevo en un momento.",
+                launcher_chrome::network_name(self.network)
+            ));
+            return self.reload();
+        }
+        if !self.can_start_phrase_descriptor_restore() {
+            self.error = Some(self.cube_limit_error());
+            return Task::none();
+        }
+        if leaving_phrase {
+            self.close_local_restore_to_hub();
+        }
+        self.recovery_method_modal = None;
+        self.error = None;
+        Task::done(Message::Install(
+            self.datadir_path.clone(),
+            self.network,
+            UserFlow::RestoreFromPhraseAndDescriptor {
+                signed_in: self.connect_account.authenticated_client().is_some(),
+                user_id: self.connect_account.user.as_ref().map(|user| user.id),
+            },
+            None,
+        ))
+    }
+
     fn restore_from_any_kit(&mut self) -> Task<Message> {
         // The Recovery Kit path: the installer signs in to Connect
         // (or reuses this session) and lists the account's Cubes.
@@ -5183,13 +5233,18 @@ impl Home {
         let datadir_path = self.datadir_path.clone();
         let network = self.network;
         let client = self.connect_account.authenticated_client();
+        let user_id = self.connect_account.user.as_ref().map(|user| user.id);
         Task::perform(
             async move { (datadir_path, network, client) },
             move |(d, n, c)| {
                 Message::Install(
                     d,
                     n,
-                    UserFlow::RecoverInheritedVault { cube_id, full_cube },
+                    UserFlow::RecoverInheritedVault {
+                        cube_id,
+                        full_cube,
+                        user_id,
+                    },
                     c,
                 )
             },
@@ -5203,13 +5258,18 @@ impl Home {
         let datadir_path = self.datadir_path.clone();
         let network = self.network;
         let client = self.connect_account.authenticated_client();
+        let user_id = self.connect_account.user.as_ref().map(|user| user.id);
         Task::perform(
             async move { (datadir_path, network, client) },
             move |(d, n, c)| {
                 Message::Install(
                     d,
                     n,
-                    UserFlow::RecoverOwnCubeWithPhone { cube_id, full_cube },
+                    UserFlow::RecoverOwnCubeWithPhone {
+                        cube_id,
+                        full_cube,
+                        user_id,
+                    },
                     c,
                 )
             },
@@ -7794,9 +7854,15 @@ impl Home {
     /// Import Bitcoin wallet is open while Bitcoin mainnet is current, its
     /// local Cube count has been verified, and it has a free Cube slot on the
     /// plan.
-    fn can_start_bitcoin_import(&self) -> bool {
+    pub(crate) fn can_start_bitcoin_import(&self) -> bool {
         self.network == ChainId::Bitcoin
             && self.cube_usage(ChainId::Bitcoin).0.is_some()
+            && !launcher_catalog::project(self).at_limit()
+    }
+
+    pub(crate) fn can_start_phrase_descriptor_restore(&self) -> bool {
+        !self.network.is_blake2b()
+            && self.cube_usage(self.network).0.is_some()
             && !launcher_catalog::project(self).at_limit()
     }
 
@@ -7963,6 +8029,20 @@ impl Home {
             .on_press_maybe(
                 (!locked && !on_phrase && self.can_start_phrase_restore())
                     .then_some(ViewMessage::RestoreFromPhrase),
+            ),
+        );
+        nav = nav.push(
+            item(
+                RESTORE_PHRASE_DESCRIPTOR_ID,
+                localized_copy("Phrase and descriptor"),
+                self.kit_file_restore_reason()
+                    .map(|why| localized_copy(why).to_owned()),
+                false,
+                ViewMessage::RestoreFromPhraseAndDescriptor,
+            )
+            .on_press_maybe(
+                (!locked && self.can_start_phrase_descriptor_restore())
+                    .then_some(ViewMessage::RestoreFromPhraseAndDescriptor),
             ),
         );
         nav = nav.push_maybe(feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED.then(|| {
@@ -8236,6 +8316,26 @@ impl Home {
                     }),
                     self.can_start_phrase_restore()
                         .then_some(ViewMessage::RestoreFromPhrase),
+                )
+            }
+            // A native seed Cube and its Vault, restored on this device with
+            // no account (CDSK-6). Closed where the recovery phrase is, with
+            // the same reason.
+            HubOption::PhraseAndDescriptor => {
+                let why = self.kit_file_restore_reason();
+                Self::restore_hub_path(
+                    RESTORE_START_PHRASE_DESCRIPTOR_ID,
+                    localized_copy("Recovery phrase plus Vault descriptor"),
+                    localized_copy("Brings back the Cube and its Vault."),
+                    None,
+                    why.map(|why| {
+                        p2_regular(localized_copy(why))
+                            .size(12)
+                            .style(theme::text::warning)
+                            .into()
+                    }),
+                    self.can_start_phrase_descriptor_restore()
+                        .then_some(ViewMessage::RestoreFromPhraseAndDescriptor),
                 )
             }
             HubOption::RecoverVault => Self::restore_hub_path(
@@ -8634,6 +8734,8 @@ const RESTORE_PHONE_ID: &str = "tenshu.restore:nav:phone";
 const RESTORE_START_KIT_ID: &str = "tenshu.restore:start:kit";
 const RESTORE_START_FILE_ID: &str = "tenshu.restore:start:kit-file";
 const RESTORE_ADVANCED_ID: &str = "tenshu.restore:advanced";
+const RESTORE_PHRASE_DESCRIPTOR_ID: &str = "tenshu.restore:nav:phrase-descriptor";
+const RESTORE_START_PHRASE_DESCRIPTOR_ID: &str = "tenshu.restore:start:phrase-descriptor";
 const RESTORE_SWITCH_TO_BITCOIN_ID: &str = "tenshu.restore:switch-to-bitcoin";
 const RESTORE_PHRASE_ID: &str = "tenshu.restore:nav:phrase";
 const RESTORE_START_PHRASE_ID: &str = "tenshu.restore:start:phrase";
@@ -10401,6 +10503,8 @@ pub enum ViewMessage {
     ShowRestorePhone,
     /// Import or restore's Recovery Kit path, with no Cube chosen yet.
     RestoreFromAnyRecoveryKit,
+    /// Local recovery using a phrase and a public Vault descriptor.
+    RestoreFromPhraseAndDescriptor,
     CubeNameEdited(String),
     CreateCube,
     PinInput(pin_input::Message),
@@ -11970,6 +12074,78 @@ mod tests {
         Home::new(test_datadir(), Some(Network::Bitcoin)).0
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_hub_offers_phrase_plus_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut home, _) = Home::new(
+            CoincubeDirectory::new(root.path().to_path_buf()),
+            Some(Network::Bitcoin),
+        );
+        home.state = State::NoCube { create_cube: false };
+        assert!(!home.connect_account.is_authenticated());
+        drop(home.update(Message::View(ViewMessage::ShowRestoreHub)));
+        let labels = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(labels.iter().any(|label| label == "Advanced restore"));
+        drop(home.update(Message::View(ViewMessage::ToggleRestoreAdvanced)));
+        let labels = restore_frame::rendered_labels(home.create_journey_frame()).await;
+        assert!(labels
+            .iter()
+            .any(|label| label == "Recovery phrase plus Vault descriptor"));
+
+        use iced::futures::StreamExt;
+        let task = home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor));
+        let mut stream = iced_runtime::task::into_stream(task).expect("installer launch");
+        let mut launch = None;
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(Message::Install(root, chain, flow, client)) =
+                action
+            {
+                assert!(client.is_none(), "the local path must not forward Connect");
+                assert!(matches!(
+                    &flow,
+                    UserFlow::RestoreFromPhraseAndDescriptor { .. }
+                ));
+                launch = Some((root, chain, flow));
+            }
+        }
+        let (root, chain, flow) = launch.expect("the hub enters the installer");
+        let (installer, _) = crate::installer::Installer::try_new_for_chain(
+            root, chain, flow, false, None, None, None, false, None,
+        )
+        .unwrap();
+        let labels = restore_frame::rendered_labels(installer.view()).await;
+        assert!(labels.iter().any(|label| label == "Phrase"));
+        assert!(labels.iter().any(|label| label == "Descriptor"));
+        assert!(labels.iter().any(|label| label == "PIN"));
+        assert!(labels.iter().any(|label| label == "Done"));
+    }
+
+    #[test]
+    fn phrase_descriptor_hub_entry_enforces_network_and_plan_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut home, _) = Home::new(
+            CoincubeDirectory::new(root.path().to_path_buf()),
+            Some(Network::Bitcoin),
+        );
+        home.state = State::NoCube { create_cube: false };
+        assert!(home.can_start_phrase_descriptor_restore());
+        home.server_cube_limit = Some(0);
+        assert!(!home.can_start_phrase_descriptor_restore());
+        assert!(iced_runtime::task::into_stream(
+            home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor))
+        )
+        .is_none());
+        home.server_cube_limit = Some(10);
+        home.network = ChainId::BitcoinBlake2b;
+        assert!(!home.can_start_phrase_descriptor_restore());
+        assert!(iced_runtime::task::into_stream(
+            home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor))
+        )
+        .is_none());
+        home.network = ChainId::Testnet4;
+        assert!(home.can_start_phrase_descriptor_restore());
+    }
+
     /// A restore that left from the installer's path list opens that path
     /// over the checked list, through the path's own message, and only once.
     #[test]
@@ -11981,6 +12157,10 @@ mod tests {
             (RestoreDestination::Kit, "RestoreFromAnyRecoveryKit"),
             (RestoreDestination::KitFile, "RestoreKitFile(Show)"),
             (RestoreDestination::Phone, "ShowRestorePhone"),
+            (
+                RestoreDestination::PhraseAndDescriptor,
+                "RestoreFromPhraseAndDescriptor",
+            ),
         ] {
             let mut home = home();
             home.open_restore_destination(destination);
@@ -13159,7 +13339,11 @@ mod tests {
             name,
             shown
         );
-        for folded in ["Recovery phrase", "Recover a Vault"] {
+        for folded in [
+            "Recovery phrase",
+            "Recovery phrase plus Vault descriptor",
+            "Recover a Vault",
+        ] {
             assert!(!shown.iter().any(|l| l == folded), "{}: {}", name, folded);
         }
         let _ = home.update(Message::View(ViewMessage::ToggleRestoreAdvanced));
@@ -13167,9 +13351,13 @@ mod tests {
         let advanced: Vec<&str> = open
             .iter()
             .map(String::as_str)
-            .filter(|l| *l == "Recovery phrase" || *l == "Recover a Vault")
+            .filter(|l| {
+                *l == "Recovery phrase"
+                    || *l == "Recovery phrase plus Vault descriptor"
+                    || *l == "Recover a Vault"
+            })
             .collect();
-        let mut expected = vec!["Recovery phrase"];
+        let mut expected = vec!["Recovery phrase", "Recovery phrase plus Vault descriptor"];
         if home.recover_vault_offered() {
             expected.push("Recover a Vault");
         }
@@ -13181,11 +13369,20 @@ mod tests {
             name,
             open
         );
+        assert!(
+            open.iter()
+                .any(|l| l == "Brings back the Cube and its Vault."),
+            "{}: {:?}",
+            name,
+            open
+        );
         let view = render_in(Language::Spanish, || home.restore_hub_view());
         let open = restore_frame::rendered_labels(view).await;
         for label in [
             "Frase de recuperación",
             "Recupera el Cube. Un Vault también necesita su descriptor.",
+            "Frase de recuperación y descriptor del Vault",
+            "Recupera el Cube y su Vault.",
         ] {
             assert!(open.iter().any(|l| l == label), "{}: {:?}", name, open);
         }
@@ -14812,6 +15009,88 @@ mod tests {
         assert!(home.can_start_bitcoin_import());
         let _ = home.update(Message::View(ViewMessage::ShowImportBitcoin));
         assert!(home.pending_bitcoin_import.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phrase_descriptor_restore_requires_verified_local_cube_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "coincube-phrase-desc-count-{}",
+            uuid::Uuid::new_v4()
+        ));
+        write_cubes(
+            &dir,
+            ChainId::Bitcoin,
+            vec![CubeSettings::new("Mainnet Local".into(), ChainId::Bitcoin)],
+        );
+        let btc_config = CoincubeDirectory::new(dir.clone())
+            .network_directory(ChainId::Bitcoin)
+            .path()
+            .join(app::config::DEFAULT_FILE_NAME);
+        app::Config::new(false).to_file(&btc_config).unwrap();
+
+        let mut home = launcher_on(&dir, ChainId::Signet);
+        home.account_tier = AccountTier::Free;
+        let _ = home.update(Message::View(ViewMessage::RestoreFromPhrase));
+        assert!(home.showing_local_restore());
+
+        // Switching from Signet to Bitcoin leaves Bitcoin's local count pending.
+        let probe = home.update(Message::View(ViewMessage::SelectNetwork(ChainId::Bitcoin)));
+        assert_eq!(home.network, ChainId::Bitcoin);
+        assert_eq!(home.cube_usage(ChainId::Bitcoin).0, None);
+        assert!(
+            !home.can_start_phrase_descriptor_restore(),
+            "route must stay closed while Bitcoin local Cube count is unknown"
+        );
+
+        let task = home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor));
+        assert!(
+            home.showing_local_restore(),
+            "unknown count must keep the current local restore open"
+        );
+        assert_eq!(
+            home.error.as_deref(),
+            Some(
+                "This device's Cubes on Bitcoin mainnet are still being counted. Try again in \
+                 a moment."
+            )
+        );
+        assert!(
+            task.units() > 0,
+            "unknown count should request a reload probe"
+        );
+
+        // Once the probe completes at Free limit (1/1), the route stays closed
+        // and reports the plan limit refusal.
+        for result in drain(probe) {
+            let _ = drain(home.update(result));
+        }
+        assert_eq!(home.cube_usage(ChainId::Bitcoin).0, Some(1));
+        assert!(!home.can_start_phrase_descriptor_restore());
+        let blocked =
+            drain(home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor)));
+        assert!(
+            !blocked.iter().any(|m| matches!(m, Message::Install(..))),
+            "at-limit count must refuse launching the installer"
+        );
+
+        // With capacity, verified count admits the route and emits Install.
+        home.server_cube_limit = Some(2);
+        assert!(home.can_start_phrase_descriptor_restore());
+        let admitted =
+            drain(home.update(Message::View(ViewMessage::RestoreFromPhraseAndDescriptor)));
+        assert!(
+            admitted.iter().any(|m| matches!(
+                m,
+                Message::Install(
+                    _,
+                    ChainId::Bitcoin,
+                    UserFlow::RestoreFromPhraseAndDescriptor { .. },
+                    None
+                )
+            )),
+            "verified count with capacity must launch the installer"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

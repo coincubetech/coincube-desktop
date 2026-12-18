@@ -17,6 +17,9 @@ pub(crate) enum HubOption {
     /// Restore from a native seed Cube's 12-word recovery phrase, on this
     /// device with no account (CDSK-5).
     Phrase,
+    /// Restore a native seed Cube and its Vault from the 12-word recovery
+    /// phrase plus a Vault descriptor, on this device with no account (CDSK-6).
+    PhraseAndDescriptor,
     /// Recover a Vault the account is a keyholder for.
     RecoverVault,
 }
@@ -39,22 +42,22 @@ pub(crate) struct HubLayout {
 ///   The plan is not known for sure until then, so it is not read.
 ///
 /// Import Bitcoin wallet closes the main list. Advanced restore always
-/// holds the recovery phrase, then Recover a Vault where this build and
-/// network offer it.
+/// holds the recovery phrase and phrase-plus-descriptor paths, then Recover a
+/// Vault where this build and network offer it.
 pub(crate) fn layout(
     signed_in: bool,
     tier: AccountTier,
     connect_kits: bool,
     recover_vault: bool,
 ) -> HubLayout {
-    use HubOption::{Connect, ImportBitcoin, KitFile, Phrase, RecoverVault};
+    use HubOption::{Connect, ImportBitcoin, KitFile, Phrase, PhraseAndDescriptor, RecoverVault};
     let main = match (signed_in, tier) {
         (true, AccountTier::Pro | AccountTier::Estate) => vec![Connect, KitFile, ImportBitcoin],
         (true, AccountTier::Free) if connect_kits => vec![KitFile, Connect, ImportBitcoin],
         (true, AccountTier::Free) => vec![KitFile, ImportBitcoin],
         (false, _) => vec![KitFile, Connect, ImportBitcoin],
     };
-    let mut advanced = vec![Phrase];
+    let mut advanced = vec![Phrase, PhraseAndDescriptor];
     if recover_vault {
         advanced.push(RecoverVault);
     }
@@ -63,7 +66,9 @@ pub(crate) fn layout(
 
 #[cfg(test)]
 mod tests {
-    use super::HubOption::{Connect, ImportBitcoin, KitFile, Phrase, RecoverVault};
+    use super::HubOption::{
+        Connect, ImportBitcoin, KitFile, Phrase, PhraseAndDescriptor, RecoverVault,
+    };
     use super::*;
 
     const TIERS: [AccountTier; 3] = [AccountTier::Free, AccountTier::Pro, AccountTier::Estate];
@@ -136,22 +141,28 @@ mod tests {
                 let offered = layout(signed_in, tier, false, true);
                 assert_eq!(
                     offered.advanced,
-                    [Phrase, RecoverVault],
+                    [Phrase, PhraseAndDescriptor, RecoverVault],
                     "{} {:?}",
                     signed_in,
                     tier
                 );
                 assert!(!offered.main.contains(&RecoverVault));
                 let closed = layout(signed_in, tier, false, false);
-                assert_eq!(closed.advanced, [Phrase], "{} {:?}", signed_in, tier);
+                assert_eq!(
+                    closed.advanced,
+                    [Phrase, PhraseAndDescriptor],
+                    "{} {:?}",
+                    signed_in,
+                    tier
+                );
                 assert!(!closed.main.contains(&RecoverVault));
             }
         }
     }
 
-    /// The recovery phrase sits under Advanced restore for every plan and
-    /// sign-in state, so Advanced restore always shows, and never in the
-    /// main list.
+    /// The recovery phrase and phrase-plus-descriptor sit under Advanced
+    /// restore for every plan and sign-in state, so Advanced restore always
+    /// shows, and never in the main list.
     #[test]
     fn the_recovery_phrase_is_always_under_advanced_restore() {
         for signed_in in [false, true] {
@@ -168,7 +179,17 @@ mod tests {
                             kits,
                             vault
                         );
+                        assert_eq!(
+                            layout.advanced.get(1),
+                            Some(&PhraseAndDescriptor),
+                            "{} {:?} {} {}",
+                            signed_in,
+                            tier,
+                            kits,
+                            vault
+                        );
                         assert!(!layout.main.contains(&Phrase));
+                        assert!(!layout.main.contains(&PhraseAndDescriptor));
                     }
                 }
             }
@@ -210,7 +231,7 @@ mod tests {
                 layout(signed_in, tier, kits, false),
                 HubLayout {
                     main: main.to_vec(),
-                    advanced: vec![Phrase],
+                    advanced: vec![Phrase, PhraseAndDescriptor],
                 },
                 "{} {:?} {}",
                 signed_in,

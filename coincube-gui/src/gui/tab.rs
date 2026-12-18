@@ -4630,13 +4630,15 @@ impl Tab {
             return Break(Task::none());
         }
 
+        let bitcoin_import_available = l.can_start_bitcoin_import();
+        let phrase_descriptor_available = l.can_start_phrase_descriptor_restore();
         // `coincube_client` is populated when the home
         // already holds an authenticated Connect session (today
         // the Recovery-Kit restore path forwards it so the
         // installer step can skip a redundant email+OTP). Other
         // home entry points pass `None` and the relevant
         // installer step runs its own auth form as before.
-        let (install, command) = match Installer::try_new_for_chain(
+        let (mut install, command) = match Installer::try_new_for_chain(
             datadir.clone(),
             network,
             init,
@@ -4653,6 +4655,7 @@ impl Tab {
                 return Break(Task::none());
             }
         };
+        install.set_restore_nav_availability(bitcoin_import_available, phrase_descriptor_available);
         if !network.is_blake2b() && !datadir.exists() {
             // datadir is created right before launching the installer
             // so logs can go in <datadir_path>/installer.log
@@ -8277,6 +8280,9 @@ async fn save_cube_settings(
 
     match save_result {
         Ok(_) => {
+            if let Some(fp) = cube.master_signer_fingerprint {
+                installer::phrase_descriptor::clear_pending_restore_in_network_dir(network_dir, fp);
+            }
             info!(
                 "Successfully saved cube '{}' on {} network",
                 cube_name, network
@@ -8502,6 +8508,12 @@ async fn find_or_create_cube_for_imported_restore(
                 {
                     return Err("This Cube already has a different or unfinished Bitcoin wallet import. Resume that import before retrying recovery.".into());
                 }
+                if let Some(fp) = cube.master_signer_fingerprint {
+                    installer::phrase_descriptor::clear_pending_restore_in_network_dir(
+                        network_dir,
+                        fp,
+                    );
+                }
                 return Ok(cube.clone());
             }
         }
@@ -8584,6 +8596,12 @@ pub(crate) async fn find_or_create_cube<C: Into<crate::chain::ChainId>>(
             if let Some(cube) =
                 existing_cube_with_vault(&mut settings_data, vault, restored_cube.as_ref())
             {
+                if let Some(fp) = cube.master_signer_fingerprint {
+                    installer::phrase_descriptor::clear_pending_restore_in_network_dir(
+                        network_dir,
+                        fp,
+                    );
+                }
                 return Ok(cube);
             }
 
