@@ -186,6 +186,15 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   end
 
   package = 'windows_package'
+  # cargo-wix is built from crates.io with its lockfile, with the key emptied:
+  # the pinned install-action has no cargo-wix entry and its binstall fallback
+  # needs `unzip`, which the windows-latest image stopped shipping.
+  wix = step.call(package, 'Install cargo-wix')
+  check.call(wix['run'].to_s.strip == 'cargo install --locked cargo-wix --version 0.3.9' && wix.fetch('env', {})['BREEZ_API_KEY'] == '',
+    prefix + 'cargo-wix built from crates.io, locked, without the key')
+  check.call(jobs.fetch(package).fetch('steps').none? { |s| s.fetch('with', {})['tool'].to_s.include?('cargo-wix') },
+    prefix + 'cargo-wix not installed through install-action')
+  order.call(package, ['Install cargo-wix', 'Package Windows MSI'], 'cargo-wix installed before packaging')
   order.call(package, ['Download signed Windows executables', 'Verify executable signatures before packaging', 'Package Windows MSI',
     'Upload unsigned Windows MSI'], 'package verifies signed payload before packaging')
   pre_package = step.call(package, 'Verify executable signatures before packaging')['run']
