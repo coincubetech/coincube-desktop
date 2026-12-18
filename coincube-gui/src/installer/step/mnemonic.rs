@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use coincube_core::{bip39, signer::MasterSigner};
 use iced::Task;
+use zeroize::{Zeroize, Zeroizing};
 
 use coincube_ui::widget::Element;
 
@@ -99,12 +100,34 @@ impl Default for RecoverMnemonic {
 impl RecoverMnemonic {
     pub fn required(signed_in: bool, user_id: Option<u32>) -> Self {
         Self {
-            recover: true,
-            required: true,
+            language: bip39::Language::English,
+            words: Default::default(),
+            current: 0,
+            suggestions: Vec::new(),
+            error: None,
+            can_retry_error: false,
+            existing_cube: None,
             signed_in,
             user_id,
-            ..Self::default()
+            skip: false,
+            recover: true,
+            required: true,
         }
+    }
+
+    fn clear_phrase(&mut self) {
+        for (word, valid) in &mut self.words {
+            word.zeroize();
+            *valid = false;
+        }
+        self.suggestions.zeroize();
+        self.current = 0;
+    }
+}
+
+impl Drop for RecoverMnemonic {
+    fn drop(&mut self) {
+        self.clear_phrase();
     }
 }
 
@@ -123,6 +146,7 @@ impl Step for RecoverMnemonic {
     fn update(&mut self, _hws: &mut HardwareWallets, message: Message) -> Task<Message> {
         match message {
             Message::MnemonicWord(index, value) => {
+                self.suggestions.zeroize();
                 if self.required {
                     self.error = None;
                     self.can_retry_error = false;
@@ -143,6 +167,7 @@ impl Step for RecoverMnemonic {
                         *valid = false;
                     }
                     self.current = index;
+                    word.zeroize();
                     *word = value;
                 }
             }
@@ -172,13 +197,15 @@ impl Step for RecoverMnemonic {
             return true;
         }
 
-        let words: Vec<String> = self
-            .words
-            .iter()
-            .filter_map(|(s, valid)| if *valid { Some(s.clone()) } else { None })
-            .collect();
+        let phrase = Zeroizing::new(
+            self.words
+                .iter()
+                .filter_map(|(s, valid)| if *valid { Some(s.as_str()) } else { None })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
 
-        let seed = match MasterSigner::from_str(ctx.bitcoin_config.network, &words.join(" ")) {
+        let seed = match MasterSigner::from_str(ctx.bitcoin_config.network, &phrase) {
             Ok(seed) => seed,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -272,12 +299,21 @@ impl Step for RecoverMnemonic {
         true
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
+        self.clear_phrase();
         if self.required {
             ctx.recovered_signer = None;
             ctx.restore_pin = None;
             ctx.cube_id = None;
         }
+    }
+
+    fn clear_sensitive(&mut self) {
+        self.clear_phrase();
+    }
+
+    fn stop(&mut self) {
+        self.clear_phrase();
     }
 
     fn view<'a>(
@@ -304,5 +340,112 @@ impl Step for RecoverMnemonic {
             self.recover,
             self.error.as_ref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chain::ChainId, dir::CoincubeDirectory};
+
+    // Keep a handle to the real recovery step while the installer owns it as
+    // a trait object, so lifecycle checks can inspect the words after exit.
+    struct SharedRecovery(Arc<Mutex<RecoverMnemonic>>);
+
+    impl Step for SharedRecovery {
+        fn clear_sensitive(&mut self) {
+            self.0.lock().unwrap().clear_sensitive();
+        }
+
+        fn view<'a>(
+            &'a self,
+            _hws: &'a HardwareWallets,
+            _progress: (usize, usize),
+        ) -> Element<'a, Message> {
+            iced::widget::text("").into()
+        }
+    }
+
+    fn staged_phrase() -> RecoverMnemonic {
+        let mut step = RecoverMnemonic::required(false, None);
+        for (slot, word) in step
+            .words
+            .iter_mut()
+            .zip(bip39::Mnemonic::from_entropy(&[7; 16]).unwrap().words())
+        {
+            *slot = (word.to_owned(), true);
+        }
+        step.suggestions.push("synthetic suggestion".to_owned());
+        step
+    }
+
+    #[test]
+    fn recover_mnemonic_clears_words_when_installer_finishes_or_closes() {
+        for finish in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut installer, _) = crate::installer::Installer::new(
+                CoincubeDirectory::new(dir.path().to_path_buf()),
+                coincube_core::miniscript::bitcoin::Network::Bitcoin,
+                crate::installer::UserFlow::RestoreFromPhraseAndDescriptor {
+                    signed_in: false,
+                    user_id: None,
+                },
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+            let phrase = Arc::new(Mutex::new(staged_phrase()));
+            installer.steps[0] = Box::new(SharedRecovery(phrase.clone()));
+            installer.current = installer.steps.len() - 1;
+            if finish {
+                drop(installer.update(Message::Installed(None, Ok(None))));
+            } else {
+                installer.stop();
+            }
+            let step = phrase.lock().unwrap();
+            assert!(step
+                .words
+                .iter()
+                .all(|(word, valid)| word.is_empty() && !valid));
+            assert!(step.suggestions.is_empty());
+        }
+    }
+
+    #[test]
+    fn recover_mnemonic_clears_words_on_revert() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::new_for_chain(
+            ChainId::Bitcoin,
+            CoincubeDirectory::new(dir.path().to_path_buf()),
+            None,
+            None,
+        );
+        let mut step = staged_phrase();
+        assert!(step.apply(&mut ctx));
+        step.revert(&mut ctx);
+
+        assert!(step
+            .words
+            .iter()
+            .all(|(word, valid)| word.is_empty() && !valid));
+        assert!(step.suggestions.is_empty());
+        assert!(ctx.recovered_signer.is_none());
+        assert!(ctx.restore_pin.is_none());
+        assert!(ctx.cube_id.is_none());
+    }
+
+    #[test]
+    fn recover_mnemonic_clears_words_on_stop() {
+        let mut step = staged_phrase();
+        step.stop();
+        assert!(step
+            .words
+            .iter()
+            .all(|(word, valid)| word.is_empty() && !valid));
+        assert!(step.suggestions.is_empty());
     }
 }

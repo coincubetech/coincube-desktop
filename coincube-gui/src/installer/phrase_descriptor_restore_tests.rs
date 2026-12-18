@@ -1291,11 +1291,11 @@ async fn second_phrase_descriptor_restore_stops_and_preserves_first_cube_pin() {
 
     let first = restore(&root, &fixture.to_string(), &connect, &esplora).await;
     let files_after_first = mnemonic_entries(&root, chain);
-    assert_eq!(files_after_first.len(), 1);
+    assert_eq!(files_after_first.len(), 2);
     let fp = first.cube.master_signer_fingerprint.unwrap();
 
     // A second run of phrase+descriptor restore stops on Step 0 and names the
-    // first Cube without minting a second id or writing a second file.
+    // first Cube without minting a second id or writing additional files.
     let mut second = installer(&root);
     enter_phrase(&mut second);
     assert_eq!(second.current, 0);
@@ -1310,7 +1310,7 @@ async fn second_phrase_descriptor_restore_stops_and_preserves_first_cube_pin() {
         labels
     );
 
-    // No second ciphertext was written, and the first Cube's PIN still unlocks it.
+    // No additional ciphertext was written, and the first Cube's PIN still unlocks it.
     assert_eq!(mnemonic_entries(&root, chain), files_after_first);
     assert!(matches!(
         unlock_cube_with_pin(&root, &first.cube, PIN),
@@ -1431,8 +1431,7 @@ async fn retry_with_same_cube_id_replaces_its_own_seed_file() {
         ctx
     };
 
-    // Retry 1 (different target filename): replaces the seed-only file with the
-    // descriptor-tagged file for the same Cube id, leaving exactly one file.
+    // Retry 1: retains a master seed alongside the descriptor-tagged file.
     let wallet_id_1 = WalletId {
         timestamp: Some(1_730_000_001),
         descriptor_checksum: fixture.to_string().split('#').nth(1).unwrap().to_string(),
@@ -1446,7 +1445,7 @@ async fn retry_with_same_cube_id_replaces_its_own_seed_file() {
     .expect("retry of the same Cube id must replace its prior file");
 
     let after_first_retry = mnemonic_entries(&root, chain);
-    assert_eq!(after_first_retry.len(), 1);
+    assert_eq!(after_first_retry.len(), 2);
     assert!(after_first_retry[0]
         .file_name()
         .unwrap()
@@ -1519,6 +1518,194 @@ fn unreadable_settings_and_other_chains_behave_safely() {
     assert_eq!(inst2.current, 1);
     assert!(inst2.context.cube_id.is_some());
     assert!(inst2.context.recovered_signer.is_some());
+}
+
+#[tokio::test]
+async fn fresh_phrase_descriptor_restore_keeps_seed_after_vault_delete() {
+    // Exercise phrase/descriptor/PIN staging and the production seed writer,
+    // Cube writer and Vault delete. Supply no device secret for this synthetic
+    // PIN-only fixture so the regression needs neither a node nor a keychain.
+    let _guard = crate::app::session::test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(is_empty_dir(dir.path()));
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    assert_eq!(inst.current, 1);
+    enter_descriptor(&mut inst, &fixture.to_string());
+    assert_eq!(inst.current, 2);
+    enter_pin(&mut inst);
+    assert_eq!(inst.current, 3);
+    let mut name = WalletAlias::restore_cube();
+    name.load_context(&inst.context);
+    drop(name.update(&mut inst.hws, Message::WalletAliasEdited(CUBE_NAME.into())));
+    assert!(name.apply(&mut inst.context));
+    let wallet_id = WalletId::generate(&fixture);
+    persist_recovered_signer_with_secret_loader(
+        &inst.context,
+        inst.context.recovered_signer.as_ref().unwrap(),
+        &wallet_id,
+        chain,
+        || Ok(None),
+    )
+    .unwrap();
+    let wallet = WalletSettings {
+        name: wallet_name(&fixture),
+        alias: Some(CUBE_NAME.into()),
+        descriptor_checksum: wallet_id.descriptor_checksum.clone(),
+        pinned_at: wallet_id.timestamp,
+        keys: Vec::new(),
+        hardware_wallets: Vec::new(),
+        start_internal_bitcoind: Some(false),
+        pending_rescan: None,
+        keychain_keys_recorded: false,
+    };
+    let fingerprint = signer_from(&phrase(), Network::Bitcoin).fingerprint();
+    let network_dir = root.network_directory(chain);
+    let saved_wallet = wallet.clone();
+    update_settings_file(&network_dir, move |mut settings| {
+        settings.wallets.push(saved_wallet);
+        Some(settings)
+    })
+    .await
+    .unwrap();
+    let vault = crate::app::settings::VaultIdentity::new(wallet_id, Some(&fixture));
+    let cube = crate::gui::tab::find_or_create_cube(
+        &network_dir,
+        Some(&vault),
+        &wallet.alias,
+        chain,
+        None,
+        crate::gui::tab::installer_exit_identity(&inst),
+        crate::gui::tab::installer_exit_seed(&inst).as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(Some(&cube.id), inst.context.cube_id.as_ref());
+    let cube_id = cube.id;
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
+
+    crate::delete::delete_wallet(&network_dir, &wallet)
+        .await
+        .map_err(|e| e.to_string())
+        .expect("delete the restored Vault");
+    // Reopen using only the saved Cube and on-disk seed, with no installer or
+    // unlocked-session signer available to hide a missing seed file.
+    drop(inst);
+    crate::app::session::close_cube(&cube_id);
+    let settings = crate::app::settings::Settings::from_file(&network_dir).unwrap();
+    assert!(settings.wallets.is_empty());
+    assert_eq!(mnemonic_entries(&root, chain).len(), 1);
+    let cube = settings.cubes.iter().find(|c| c.id == cube_id).unwrap();
+    let seed_path = MasterSigner::mnemonics_folder_for_chain(root.path(), chain)
+        .join(format!("mnemonic-{fingerprint}.txt"));
+    assert!(
+        seed_path.is_file(),
+        "the Cube master seed survives Vault delete"
+    );
+    let seed = crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fingerprint,
+        PIN,
+        &cube_id,
+    )
+    .expect("the restore PIN decrypts the surviving seed");
+    assert_eq!(
+        seed.words(),
+        signer_from(&phrase(), Network::Bitcoin).mnemonic()
+    );
+    assert_eq!(cube.master_signer_fingerprint, Some(fingerprint));
+}
+
+#[tokio::test]
+#[ignore = "requires OS keychain access for the full installer and Cube PIN unlock"]
+async fn fresh_phrase_descriptor_restore_keeps_seed_after_vault_delete_with_keychain() {
+    let _guard = crate::app::session::test_guard();
+    let connect = MockServer::start_async().await;
+    let esplora = esplora_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let restored = restore(
+        &root,
+        &single_key_vault(Network::Bitcoin).to_string(),
+        &connect,
+        &esplora,
+    )
+    .await;
+    let cube_id = restored.cube.id.clone();
+    let network_dir = root.network_directory(ChainId::Bitcoin);
+    crate::delete::delete_wallet(&network_dir, &restored.settings)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    drop(restored);
+    crate::app::session::close_cube(&cube_id);
+    let settings = crate::app::settings::Settings::from_file(&network_dir).unwrap();
+    let cube = settings
+        .cubes
+        .iter()
+        .find(|cube| cube.id == cube_id)
+        .unwrap();
+    assert!(matches!(
+        unlock_cube_with_pin(&root, cube, PIN),
+        crate::services::unlock::PinOutcome::Unlock(_)
+    ));
+}
+
+#[tokio::test]
+async fn phrase_descriptor_pending_seed_files_follow_the_retry_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+    let mut first = installer(&root);
+    enter_phrase(&mut first);
+    enter_descriptor(&mut first, &fixture.to_string());
+    enter_pin(&mut first);
+    let cube_id = first.context.cube_id.clone().unwrap();
+    let mut wallet_id = WalletId::generate(&fixture);
+    persist_recovered_signer_with_secret_loader(&first.context, &signer, &wallet_id, chain, || {
+        Ok(None)
+    })
+    .unwrap();
+    drop(first);
+
+    let mut retry = installer(&root);
+    enter_phrase(&mut retry);
+    assert_eq!(retry.current, 1, "both pending seed files permit resuming");
+    assert_eq!(retry.context.cube_id.as_ref(), Some(&cube_id));
+    enter_descriptor(&mut retry, &fixture.to_string());
+    enter_pin(&mut retry);
+    let new_pin = "1357";
+    retry.context.restore_pin = Some(zeroize::Zeroizing::new(new_pin.to_owned()));
+    wallet_id.timestamp = wallet_id.timestamp.map(|timestamp| timestamp + 1);
+    persist_recovered_signer_with_secret_loader(&retry.context, &signer, &wallet_id, chain, || {
+        Ok(None)
+    })
+    .unwrap();
+
+    let pending = phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.cube_id, cube_id);
+    assert_eq!(pending.mnemonic_files.len(), 2);
+    let files = mnemonic_entries(&root, chain);
+    assert_eq!(files.len(), 2, "the superseded Vault seed was removed");
+    for path in files {
+        assert!(pending
+            .mnemonic_files
+            .contains(&path.file_name().unwrap().to_str().unwrap().to_owned()));
+        let bytes = std::fs::read(path).unwrap();
+        let plaintext = coincube_core::seed_crypt::decrypt_with(&bytes, new_pin, &cube_id, None)
+            .expect("both seed files must use the retry PIN and original Cube id");
+        assert_eq!(plaintext.as_slice(), phrase().to_string().as_bytes());
+        assert!(coincube_core::seed_crypt::decrypt_with(&bytes, PIN, &cube_id, None).is_err());
+    }
 }
 
 #[tokio::test]
@@ -2374,7 +2561,7 @@ async fn interrupted_restore_after_seed_write_resumes_on_relaunch_even_with_new_
     }
     assert!(attempt1.steps[attempt1.current].restore_done());
     let original_cube_id = attempt1.context.cube_id.clone().unwrap();
-    assert_eq!(mnemonic_entries(&root, chain).len(), 1);
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
     let pending = phrase_descriptor::read_pending_restore(&root, chain, fp)
         .unwrap()
         .expect("pending restore marker must be persisted before Cube save");
@@ -2456,7 +2643,7 @@ async fn interrupted_restore_after_seed_write_resumes_on_relaunch_even_with_new_
     .await
     .unwrap();
     assert_eq!(cube.id, original_cube_id);
-    assert_eq!(mnemonic_entries(&root, chain).len(), 1);
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
     assert!(
         phrase_descriptor::read_pending_restore(&root, chain, fp)
             .unwrap()
@@ -2518,8 +2705,8 @@ fn concurrent_persist_recovered_signer_serializes_same_phrase_writes() {
     );
     assert_eq!(
         mnemonic_entries(&root, chain).len(),
-        1,
-        "concurrent restores must never leave two seed files for the same phrase"
+        2,
+        "only the winning restore's Vault and master seed files may remain"
     );
     let _ = signer;
 }

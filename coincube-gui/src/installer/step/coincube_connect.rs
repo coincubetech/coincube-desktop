@@ -303,7 +303,7 @@ impl Step for CoincubeConnectStep {
         }
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         ctx.use_coincube_connect = false;
         ctx.connect_jwt = None;
         ctx.connect_account_signed_in = false;

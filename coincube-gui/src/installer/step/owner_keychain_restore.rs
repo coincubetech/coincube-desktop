@@ -292,7 +292,7 @@ impl Step for OwnerKeychainRestoreStep {
         true
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         if matches!(self.scope, RestoreScope::Full) {
             ctx.recovered_signer = None;
             // Drop the original Cube identity stamped in `apply` (Full scope
