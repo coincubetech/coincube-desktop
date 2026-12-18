@@ -95,11 +95,18 @@ plaintext) and/or `xpubEnvelope` (`services/coincube/mod.rs:1878-1897`,
 
 **Verified.**
 
-- AAD = label ‖ `0x03` ‖ `cube_id` ‖ `key_id`. A retargeted envelope fails the tag
-  (`cube_enc_key.rs` tests `retargeting_the_cube_id_breaks_the_tag`,
-  `retargeting_the_key_id_breaks_the_tag`,
-  `an_xpub_envelope_cannot_be_opened_as_a_descriptor_or_seed`, and the `kat_*`
-  pins shared with `api:crypto/ecies_test.go` `TestSealMatchesSpecKAT`).
+- AAD = label ‖ `0x03` ‖ `cube_id` ‖ `key_id`. Retargeting to another Cube
+  fails authentication for both envelope bindings. A row-bound envelope also
+  fails authentication on a different key row. Enrolment envelopes bind
+  `key_id = 0`, however, so the resolver can open one on another row in the
+  same Cube if the xpub passes that row's post-open validation (§3.1 Limits).
+  `cube_enc_key.rs` tests cover Cube and key ID binding
+  (`retargeting_the_cube_id_breaks_the_tag`, `retargeting_the_key_id_breaks_the_tag`),
+  domain separation (`an_xpub_envelope_cannot_be_opened_as_a_descriptor_or_seed`)
+  and the `kat_*` pins shared with `api:crypto/ecies_test.go`
+  `TestSealMatchesSpecKAT`. `key_resolve.rs` tests cover the enrolment fallback
+  (`a_fresh_enrol_envelope_opens_on_a_real_row`,
+  `a_fresh_enrol_envelope_is_still_bound_to_its_cube`).
 - After opening, the xpub's network and its depth against the declared path are
   checked (`key_resolve.rs` tests `wrong_network_is_rejected`,
   `depth_must_match_the_declared_derivation_path`).
