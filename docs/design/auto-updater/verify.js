@@ -545,13 +545,23 @@ check('Try again after a failed install is held by the same guard', () => {
   const ui = at('rolledback', { op: 'kit' });
   go(ui, 'tryAgain'); same(M.fixtureId(ui), 'blocked.kit', 'fixture');
 });
-check('verification finishing during a sensitive operation holds restart and does not announce ready', () => {
+check('TestLateFinding2: staging announces the operation status when blocked, and ready only when it stays ready', () => {
+  const ready = at('verifying', { op: 'none' });
+  const readyN = ready.announce.n;
+  go(ready, 'advance');
+  same(ready.state, 'ready', 'ready when no operation is running');
+  same(ready.announce.n, readyN + 1, 'one staging announcement');
+  same(ready.announce.level, 'polite', 'ready politeness');
+  same(ready.announce.text, 'Update ready to install', 'ready announcement');
   Object.keys(fixtures.operations).forEach(op => {
     const f = fixtures.operations[op];
     const ui = at('verifying', { op });
+    const n = ui.announce.n;
     go(ui, 'advance');
+    same(ui.state, 'blocked', op + ' state');
     same(M.fixtureId(ui), 'blocked.' + op, op + ' fixture'); same(ui.file, 'staged', op + ' staged');
     same(d(ui).primary.disabled, true, op + ' Restart disabled');
+    same(ui.announce.n, n + 1, op + ' one staging announcement, without a transient ready message');
     same(ui.announce.level, 'polite', op + ' politeness');
     same(ui.announce.text, 'Update staged. ' + f.status, op + ' waiting announcement');
     assert.ok(ui.announce.text !== 'Update ready to install', op + ' must not announce ready while held');
@@ -840,7 +850,7 @@ section('Page wiring, driven through stand-in DOM objects (no browser)');
    then fires the same events a click, key press or control change would. It proves the
    handlers reach the model and repaint every board; it does not lay anything out. */
 function openPage(hash){
-  const els = {}, handlers = {}, timers = [], activeTimers = new Set(), calls = { theme: null, hash: null };
+  const els = {}, handlers = {}, timers = [], timerDelays = [], activeTimers = new Set(), calls = { theme: null, hash: null };
   const el = id => els[id] || (els[id] = { id, innerHTML: '', textContent: '', style: {}, dataset: {}, classList: { toggle(){} }, querySelector(){ return null; }, getBoundingClientRect(){ return { left: 0, width: 0 }; }, focus(){} });
   el('fixtures').textContent = fixturesSrc[1];
   const page = {
@@ -850,7 +860,7 @@ function openPage(hash){
     location: { hash: hash || '' },
     history: { replaceState(a, b, h){ calls.hash = h; } },
     localStorage: { getItem(){ return null; }, setItem(){} },
-    setTimeout(f){ const id = timers.length + 1; timers.push(f); activeTimers.add(id); return id; },
+    setTimeout(f, delay){ const id = timers.length + 1; timers.push(f); timerDelays.push(delay); activeTimers.add(id); return id; },
     clearTimeout(id){ activeTimers.delete(id); }
   };
   vm.runInNewContext(scriptSrc[1], page, { filename: 'mock.html#mock-script' });
@@ -860,7 +870,7 @@ function openPage(hash){
     return t;
   };
   return {
-    el, calls, timers, activeTimers,
+    el, calls, timers, timerDelays, activeTimers,
     click: dataset => handlers.click({ target: target({ dataset }) }),
     change: props => handlers.change({ target: target(props) }),
     key: key => handlers.keydown({ key })
@@ -935,10 +945,11 @@ check('simulation strip: Next event plays the 24-hour reminder, Background check
   same(p.el('stName').textContent, 'Security check failed', 'Try again with a failing re-check'); same(p.el('alert').textContent, 'This update failed a security check', 'assertive announcement');
   assert.ok(!p.el('fSet').innerHTML.includes('Restart to update'), 'no restart offered');
 });
-check('Checking fixture stays selected without auto-advancing; Check for updates uses a timer that select or Next event cancels', () => {
+check('TestLateFinding1: selecting manual stays put; only Check for updates starts the 1.6s auto-advance, which selection or Next event cancels', () => {
   const p = openPage('');
   p.click({ state: 'manual' });
   same(p.el('stName').textContent, 'Checking, by hand', 'rail selects manual');
+  same(p.calls.hash, '#manual', 'rail selection leaves the model in manual');
   same(p.timers.length, 0, 'rail selection starts no auto-advance timer');
   p.change({ name: 'win', value: 'narrow' });
   p.change({ name: 'plat', value: 'win' });
@@ -948,20 +959,32 @@ check('Checking fixture stays selected without auto-advancing; Check for updates
   p.change({ id: 'pickSel', value: 'idle' });
   p.change({ id: 'pickSel', value: 'manual' });
   same(p.el('stName').textContent, 'Checking, by hand', 'select picks manual');
+  same(p.calls.hash, '#manual', 'dropdown selection leaves the model in manual');
   same(p.timers.length, 0, 'select picking manual starts no timer');
   p.click({ do: 'advance' });
   same(p.el('stName').textContent, 'Update available', 'Next event still advances from the manual fixture');
   p.click({ state: 'idle' });
   p.click({ do: 'check' });
   same(p.activeTimers.size, 1, 'Check for updates starts one timer');
+  same(list(p.timerDelays), list([1600]), 'Check for updates schedules the 1.6s auto-advance');
   p.change({ dataset: { env: 'release' }, value: 'newer' });
   same(p.activeTimers.size, 1, 'changing simulation env keeps the single running timer');
+  same(p.timers.length, 1, 'changing simulation env starts no new timer');
   p.click({ state: 'manual' });
   same(p.activeTimers.size, 0, 'selecting the manual fixture cancels the pending check timer');
+  same(p.calls.hash, '#manual', 'rail cancellation leaves the model in manual');
+  p.click({ state: 'idle' });
+  p.click({ do: 'check' });
+  same(p.activeTimers.size, 1, 'another Check for updates starts a timer');
+  p.change({ id: 'pickSel', value: 'manual' });
+  same(p.activeTimers.size, 0, 'dropdown selection cancels the pending check timer');
+  same(p.calls.hash, '#manual', 'dropdown cancellation leaves the model in manual');
+  same(p.timers.length, 2, 'neither selection schedules a replacement timer');
   p.click({ state: 'verifyfail' });
   p.change({ id: 'autochk', checked: false });
   p.click({ do: 'check' });
   same(p.activeTimers.size, 1, 'manual re-check in verifyfail starts a timer');
+  same(list(p.timerDelays), list([1600, 1600, 1600]), 'only the three check actions scheduled auto-advance');
   p.click({ do: 'advance' });
   same(p.activeTimers.size, 0, 'Next event clears the pending timer');
 });
