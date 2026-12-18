@@ -1921,6 +1921,7 @@ impl Installer {
         // A rejected admission owns no wallet to delete. An admitted
         // proposal may have partial durable state: preserve it and its
         // tombstone for inspection rather than guessing at rollback.
+        let mut wallet_cleanup_ok = true;
         if let Some(wallet_id) = wallet_id.as_ref().filter(|_| may_cleanup) {
             let network_directory = self
                 .context
@@ -1932,6 +1933,7 @@ impl Installer {
             if let Err(e) = Handle::current()
                 .block_on(delete::delete_failed_install(&network_directory, wallet_id))
             {
+                wallet_cleanup_ok = false;
                 error!(
                     "Failed to completely clean the network directory (path: '{}'): {}",
                     network_directory.path().to_string_lossy(),
@@ -1952,22 +1954,9 @@ impl Installer {
                 }
             }
         }
-        if may_cleanup {
+        if may_cleanup && wallet_cleanup_ok {
             if let Some(signer) = &self.context.recovered_signer {
-                if matches!(
-                    phrase_descriptor::inspect_existing_seed(
-                        &self.context.coincube_directory,
-                        self.context.bitcoin_config.chain,
-                        signer.fingerprint(),
-                    ),
-                    Ok(None)
-                ) {
-                    phrase_descriptor::clear_pending_restore(
-                        &self.context.coincube_directory,
-                        self.context.bitcoin_config.chain,
-                        signer.fingerprint(),
-                    );
-                }
+                cleanup_failed_pending_restore(&self.context, signer);
             }
         }
         self.steps
@@ -2810,6 +2799,75 @@ fn verify_same_cube_seed_file(
     Ok(())
 }
 
+/// Roll back pending seed files owned by this exact failed, unsaved restore
+/// attempt so a post-seed-write failure does not strand `mnemonic-{fp}.txt`
+/// and `.pending-restore-{fp}.json` and block switching to another restore path
+/// (e.g., Recovery Kit or Phone recovery with a different Cube UUID).
+fn cleanup_failed_pending_restore(ctx: &Context, signer: &Signer) {
+    let chain = ctx.bitcoin_config.chain;
+    let _seed_lock = match lock_recovered_seed_write(&ctx.coincube_directory, chain) {
+        Ok(lock) => lock,
+        Err(err) => {
+            warn!("Skipping failed-restore pending seed cleanup (lock unavailable): {err}");
+            return;
+        }
+    };
+    let fingerprint = signer.fingerprint();
+    match phrase_descriptor::inspect_existing_seed(&ctx.coincube_directory, chain, fingerprint) {
+        Ok(None) => {
+            phrase_descriptor::clear_pending_restore(&ctx.coincube_directory, chain, fingerprint);
+        }
+        Ok(Some(found))
+            if found.cube.is_none()
+                && ctx.restore_source.is_some()
+                && !ctx.seed_cube_id().is_empty() =>
+        {
+            if let Ok(Some(record)) = phrase_descriptor::resumable_pending_restore(
+                &ctx.coincube_directory,
+                chain,
+                signer,
+                &found,
+            ) {
+                if record.cube_id == ctx.seed_cube_id() {
+                    let mut all_removed = true;
+                    for path in &found.mnemonic_files {
+                        allow_seed_file_overwrite(path);
+                        match std::fs::remove_file(path) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                all_removed = false;
+                                error!(
+                                    "Failed to remove pending restore seed '{}': {}",
+                                    path.display(),
+                                    err
+                                );
+                            }
+                        }
+                    }
+                    if all_removed
+                        && matches!(
+                            phrase_descriptor::inspect_existing_seed(
+                                &ctx.coincube_directory,
+                                chain,
+                                fingerprint,
+                            ),
+                            Ok(None)
+                        )
+                    {
+                        phrase_descriptor::clear_pending_restore(
+                            &ctx.coincube_directory,
+                            chain,
+                            fingerprint,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Inspect existing Cubes and mnemonic files for `recovered.fingerprint()` on
 /// `ctx.bitcoin_config.chain`. Stops before any write when another Cube or
 /// another Cube's seed file already holds that fingerprint; returns any
@@ -2818,6 +2876,16 @@ fn verify_same_cube_seed_file(
 fn verify_recovered_seed_write_allowed(
     ctx: &Context,
     recovered: &Signer,
+) -> Result<VerifiedExistingSeedFiles, Error> {
+    verify_recovered_seed_write_allowed_with_secret_loader(ctx, recovered, || {
+        seed_device_secret(ctx)
+    })
+}
+
+fn verify_recovered_seed_write_allowed_with_secret_loader(
+    ctx: &Context,
+    recovered: &Signer,
+    load_secret: impl FnOnce() -> Result<Option<coincube_core::seed_crypt::DeviceSecret>, Error>,
 ) -> Result<VerifiedExistingSeedFiles, Error> {
     let found = phrase_descriptor::inspect_existing_seed(
         &ctx.coincube_directory,
@@ -2880,7 +2948,7 @@ fn verify_recovered_seed_write_allowed(
         }
     }
     let password = seed_password(ctx)?;
-    let device_secret = seed_device_secret(ctx)?;
+    let device_secret = load_secret()?;
     for path in &found.mnemonic_files {
         verify_same_cube_seed_file(
             path,
@@ -2989,7 +3057,7 @@ fn persist_recovered_signer_with_secret_loader(
     signer: &Signer,
     wallet_id: &WalletId,
     chain: crate::chain::ChainId,
-    load_secret: impl FnOnce() -> Result<Option<coincube_core::seed_crypt::DeviceSecret>, Error>,
+    load_secret: impl Fn() -> Result<Option<coincube_core::seed_crypt::DeviceSecret>, Error>,
 ) -> Result<(), Error> {
     let _seed_lock =
         lock_recovered_seed_write(&ctx.coincube_directory, chain).map_err(|e| match e {
@@ -3001,10 +3069,13 @@ fn persist_recovered_signer_with_secret_loader(
     // been written for this `wallet_id`, so a race refusal maps to
     // `Error::Unexpected` so `handle_install_failure` cleans up this attempt's
     // `daemon.toml`.
-    let existing = verify_recovered_seed_write_allowed(ctx, signer).map_err(|e| match e {
-        Error::DuplicateSeed(refusal) => Error::Unexpected(refusal.to_string()),
-        other => other,
-    })?;
+    let existing =
+        verify_recovered_seed_write_allowed_with_secret_loader(ctx, signer, &load_secret).map_err(
+            |e| match e {
+                Error::DuplicateSeed(refusal) => Error::Unexpected(refusal.to_string()),
+                other => other,
+            },
+        )?;
     let timestamp = wallet_id
         .timestamp
         .expect("Every new wallet have now a timestamp");
@@ -3022,17 +3093,16 @@ fn persist_recovered_signer_with_secret_loader(
         ctx.coincube_directory.path(),
         chain,
     );
-    let target_filename = coincube_core::signer::MnemonicFileName {
+    let vault_seed_name = coincube_core::signer::MnemonicFileName {
         fingerprint: signer.fingerprint(),
         descriptor_info: Some((wallet_id.descriptor_checksum.clone(), timestamp)),
-    };
-    let target_name = target_filename.to_string();
-    let target_path = mnemonics_folder.join(&target_name);
-    // A newly restored Cube needs the same independent master-seed file as a
-    // normal Cube: deleting its Vault removes the descriptor-tagged sibling.
-    let master_seed_name = (ctx.restore_source == Some(RestoreSource::PhraseAndDescriptor)
-        && !existing.saved_cube_exists)
-        .then(|| {
+    }
+    .to_string();
+    let vault_seed_path = mnemonics_folder.join(&vault_seed_name);
+    // Any newly restored Cube needs an independent master-seed file alongside
+    // its Vault seed: deleting the Vault removes the descriptor-tagged sibling.
+    let master_seed_name =
+        (ctx.restore_source.is_some() && !existing.saved_cube_exists).then(|| {
             coincube_core::signer::MnemonicFileName {
                 fingerprint: signer.fingerprint(),
                 descriptor_info: None,
@@ -3042,9 +3112,9 @@ fn persist_recovered_signer_with_secret_loader(
     let master_seed_path = master_seed_name
         .as_ref()
         .map(|name| mnemonics_folder.join(name));
-    let mut target_names = vec![target_name.clone()];
+    let mut owned_seed_names = vec![vault_seed_name];
     if let Some(name) = &master_seed_name {
-        target_names.push(name.clone());
+        owned_seed_names.push(name.clone());
     }
     let track_pending =
         ctx.restore_source.is_some() && !existing.saved_cube_exists && !cube_id.is_empty();
@@ -3055,7 +3125,7 @@ fn persist_recovered_signer_with_secret_loader(
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
             .collect();
-        for name in &target_names {
+        for name in &owned_seed_names {
             if !tracked.contains(name) {
                 tracked.push(name.clone());
             }
@@ -3063,9 +3133,9 @@ fn persist_recovered_signer_with_secret_loader(
         record_pending_restore_files(&ctx.coincube_directory, chain, signer, cube_id, tracked)?;
     }
 
-    if existing.paths.iter().any(|p| p == &target_path) {
+    if existing.paths.contains(&vault_seed_path) {
         replace_seed_file_atomically(
-            &target_path,
+            &vault_seed_path,
             signer,
             password.as_str(),
             cube_id,
@@ -3115,7 +3185,7 @@ fn persist_recovered_signer_with_secret_loader(
     // descriptor-tagged file and relies on its original seed file surviving).
     if ctx.restore_source.is_some() && !existing.saved_cube_exists {
         for old_path in existing.paths {
-            if old_path != target_path && Some(&old_path) != master_seed_path.as_ref() {
+            if old_path != vault_seed_path && Some(&old_path) != master_seed_path.as_ref() {
                 allow_seed_file_overwrite(&old_path);
                 std::fs::remove_file(&old_path).map_err(|e| {
                     Error::Unexpected(format!("Failed to replace prior mnemonic file: {}", e))
@@ -3130,7 +3200,7 @@ fn persist_recovered_signer_with_secret_loader(
             chain,
             signer,
             cube_id,
-            target_names,
+            owned_seed_names,
         )?;
     }
 

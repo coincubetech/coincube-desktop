@@ -1708,6 +1708,103 @@ async fn phrase_descriptor_pending_seed_files_follow_the_retry_pin() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_install_after_seed_write_cleans_up_pending_master_seed_and_allows_other_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+
+    let mut inst = installer(&root);
+    enter_phrase(&mut inst);
+    enter_descriptor(&mut inst, &fixture.to_string());
+    enter_pin(&mut inst);
+    let wallet_id = WalletId::generate(&fixture);
+    persist_recovered_signer_with_secret_loader(&inst.context, &signer, &wallet_id, chain, || {
+        Ok(None)
+    })
+    .unwrap();
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
+    assert!(phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .is_some());
+
+    // Simulate a post-seed-write failure (e.g. settings write failure) handled
+    // by `handle_install_failure`. Both the Vault seed and the pending master
+    // seed + marker must be cleaned up so alternate restore flows are unblocked.
+    tokio::task::block_in_place(|| {
+        drop(inst.update(Message::Installed(
+            Some(wallet_id),
+            Err(Error::Unexpected(
+                "simulated post-seed-write failure".into(),
+            )),
+        )));
+    });
+    assert!(
+        mnemonic_entries(&root, chain).is_empty(),
+        "failed fresh restore must not leave an orphan master seed on disk"
+    );
+    assert!(
+        phrase_descriptor::read_pending_restore(&root, chain, fp)
+            .unwrap()
+            .is_none(),
+        "failed fresh restore must clear its pending-restore marker"
+    );
+
+    // An alternate restore (e.g. PasswordKit with its own Connect Cube UUID)
+    // must now succeed without hitting DuplicateSeed(UnnamedSeed).
+    let mut kit_ctx = Context::new_for_chain(chain, root.clone(), None, None);
+    let kit_cube_id = uuid::Uuid::new_v4().to_string();
+    kit_ctx.cube_id = Some(kit_cube_id.clone());
+    kit_ctx.restore_source = Some(RestoreSource::PasswordKit);
+    kit_ctx.recovered_signer = Some(Arc::new(signer_from(&phrase(), Network::Bitcoin)));
+    kit_ctx.restore_pin = Some(zeroize::Zeroizing::new(PIN.to_owned()));
+    let kit_wallet_id = WalletId::generate(&fixture);
+    persist_recovered_signer_with_secret_loader(
+        &kit_ctx,
+        kit_ctx.recovered_signer.as_ref().unwrap(),
+        &kit_wallet_id,
+        chain,
+        || Ok(None),
+    )
+    .expect("alternate restore with a different Cube UUID must succeed after cleanup");
+
+    // PasswordKit full restore also writes both the Vault seed and master seed,
+    // so deleting the Vault preserves a decryptable Cube master seed.
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
+    let network_dir = root.network_directory(chain);
+    let wallet = WalletSettings {
+        name: wallet_name(&fixture),
+        alias: Some(CUBE_NAME.into()),
+        descriptor_checksum: kit_wallet_id.descriptor_checksum.clone(),
+        pinned_at: kit_wallet_id.timestamp,
+        keys: Vec::new(),
+        hardware_wallets: Vec::new(),
+        start_internal_bitcoind: Some(false),
+        pending_rescan: None,
+        keychain_keys_recorded: false,
+    };
+    crate::delete::delete_wallet(&network_dir, &wallet)
+        .await
+        .map_err(|e| e.to_string())
+        .expect("delete restored PasswordKit Vault");
+    assert_eq!(mnemonic_entries(&root, chain).len(), 1);
+    let surviving = crate::services::unlock::open_seed_by_fingerprint(
+        root.path(),
+        chain,
+        fp,
+        PIN,
+        &kit_cube_id,
+    )
+    .expect("PasswordKit Cube master seed survives Vault delete");
+    assert_eq!(
+        surviving.words(),
+        signer_from(&phrase(), Network::Bitcoin).mnemonic()
+    );
+}
+
 #[tokio::test]
 async fn saved_cube_same_id_restore_keeps_existing_seed_only_file_intact() {
     let _guard = crate::app::session::test_guard();
