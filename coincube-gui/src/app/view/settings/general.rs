@@ -592,10 +592,22 @@ fn recovery_overview<'a>(
 }
 
 pub const KIT_PRIMARY_ID: &str = "tenshu.settings.backup.kit";
+pub const KIT_FILE_ID: &str = "tenshu.settings.backup.kit-file";
 pub const KIT_REMOVE_ID: &str = "tenshu.settings.backup.kit-remove";
 pub const KIT_CONNECT_ID: &str = "tenshu.settings.backup.kit-connect";
 pub const RECOVERY_TOOLS_ID: &str = "tenshu.settings.backup.recovery-tools";
 pub const ALERTS_MANAGE_ID: &str = "tenshu.settings.backup.alerts";
+
+/// Secondary action that starts the local `.cubekit` file wizard directly
+/// when Connect status is unavailable, stale, or signed out (CDSK-13).
+fn local_kit_file_button(imported_state_unknown: bool) -> Element<'static, Message> {
+    page::button(
+        KIT_FILE_ID,
+        CopyText::KitSaveFile.get(),
+        (!imported_state_unknown)
+            .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::StartFile).into()),
+    )
+}
 
 /// What this device has recorded about the Cube's kits, from the cache's
 /// mirror of `settings.json`. The same record as
@@ -653,6 +665,7 @@ pub(crate) fn recovery_kit_row<'a>(
         &device_kit_record(cache),
         rk.status_loading,
     );
+    let imported_state_unknown = cache.has_imported_bitcoin && live.is_none();
     let row = kit_row_head(&facts);
     if !cache.connect_authenticated && !cache.restorable_connect_session {
         let row = row
@@ -664,7 +677,8 @@ pub(crate) fn recovery_kit_row<'a>(
                 KIT_PRIMARY_ID,
                 localized_copy("Sign in"),
                 Some(Message::OpenConnectSignIn),
-            ));
+            ))
+            .control(local_kit_file_button(imported_state_unknown));
         return (row.into(), false);
     }
     if let Some((label, action)) = unregistered_cube_action(cache) {
@@ -673,7 +687,8 @@ pub(crate) fn recovery_kit_row<'a>(
                 page::Status::Unknown,
                 localized_copy("Reconnect required"),
             ))
-            .control(page::button(KIT_PRIMARY_ID, label, Some(action)));
+            .control(page::button(KIT_PRIMARY_ID, label, Some(action)))
+            .control(local_kit_file_button(imported_state_unknown));
         return (row.into(), false);
     }
     recovery_kit_card(
@@ -682,7 +697,7 @@ pub(crate) fn recovery_kit_row<'a>(
         rk.status_loading,
         rk.status_stale,
         drift,
-        cache.has_imported_bitcoin && live.is_none(),
+        imported_state_unknown,
         kit_badge(facts),
         rk.connect_copy_control(&crate::app::settings::network_to_api_string(cache.chain())),
         cache.chain(),
@@ -1633,12 +1648,14 @@ fn recovery_kit_card<'a>(
 
     let mut accent = false;
     if status.is_none() || stale {
-        row = row.control(page::button(
-            KIT_PRIMARY_ID,
-            localized_copy("Refresh status"),
-            (!loading)
-                .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::LoadStatus).into()),
-        ));
+        row = row
+            .control(page::button(
+                KIT_PRIMARY_ID,
+                localized_copy("Refresh status"),
+                (!loading)
+                    .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::LoadStatus).into()),
+            ))
+            .control(local_kit_file_button(imported_state_unknown));
     } else {
         let action = badge.settings_action();
         let mode = kit_action_mode(action, &overview, primary_mode);
@@ -4484,6 +4501,47 @@ mod tests {
         );
         assert!(page.contains("No kit") && page.contains(NO_KIT_PHRASE_LINE));
         assert!(!page.contains("Not checked"));
+    }
+
+    #[test]
+    fn local_kit_file_action_shown_without_connect_status() {
+        let label = CopyText::KitSaveFile.get();
+        let file_id = iced::advanced::widget::Id::new(KIT_FILE_ID);
+
+        // Signed out.
+        let signed_out = signed_out_cache();
+        let page = signed_out_backup_page(&signed_out, "kit-file-signed-out");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Signed in, unregistered.
+        let mut unregistered = signed_in_cache();
+        unregistered.current_cube_server_id = None;
+        unregistered.connect_registered = false;
+        let page = backup_page(&unregistered, &RecoveryKit::new(), "kit-file-unregistered");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Signed in, status unavailable (None).
+        let signed_in = signed_in_cache();
+        let page = backup_page(&signed_in, &RecoveryKit::new(), "kit-file-no-status");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Signed in, status stale.
+        let mut stale_kit = kit_with(Some(status(true, true, None, None)));
+        stale_kit.status_stale = true;
+        let page = backup_page(&signed_in, &stale_kit, "kit-file-stale");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Disabled when imported wallet state is unknown.
+        let mut imported_unknown = signed_out_cache();
+        imported_unknown.has_imported_bitcoin = true;
+        imported_unknown.current_descriptor_fingerprint = None;
+        let page = signed_out_backup_page(&imported_unknown, "kit-file-imported-unknown");
+        assert!(page.contains(label));
+        assert!(!page.has_focus(file_id));
     }
 
     #[test]

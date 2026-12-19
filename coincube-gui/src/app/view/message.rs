@@ -1131,6 +1131,9 @@ pub enum RecoveryKitMessage {
     /// Connect updates that kit; any other Cube makes a kit file, which
     /// needs nothing from Connect (CDSK-13).
     Start(RecoveryKitMode),
+    /// Start the local `.cubekit` file wizard directly without requiring
+    /// Connect status, session, or Cube registration (CDSK-13).
+    StartFile,
     /// User hit "Cancel" or back-arrow inside the wizard — drop
     /// transient state (PIN, password, decrypted mnemonic) and
     /// return to the card view.
@@ -1333,6 +1336,7 @@ impl std::fmt::Debug for RecoveryKitMessage {
                 .field(generation)
                 .finish(),
             Self::Start(m) => f.debug_tuple("Start").field(m).finish(),
+            Self::StartFile => write!(f, "StartFile"),
             Self::Cancel => write!(f, "Cancel"),
             Self::PinInput(_) => f.debug_tuple("PinInput").field(&"<redacted>").finish(),
             Self::VerifyPin => write!(f, "VerifyPin"),

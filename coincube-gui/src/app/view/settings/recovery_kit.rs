@@ -351,17 +351,21 @@ pub fn kit_file_view(kit: &crate::home::kit_step::KitFlow) -> Element<'_, Messag
     let leave = idle.then(|| wrap(RecoveryKitMessage::Cancel));
     let (left, right) = if kit.file_saved() {
         (
-            page::plain_button(
+            page::button(
+                "tenshu.kit.file.save-another",
                 CopyText::KitSaveAnotherCopy.get(),
-                ActionKind::Secondary,
                 save,
             ),
-            page::plain_button(CopyText::BackToSettings.get(), ActionKind::Primary, leave),
+            page::primary(
+                "tenshu.kit.file.done",
+                CopyText::BackToSettings.get(),
+                leave,
+            ),
         )
     } else {
         (
-            page::plain_button(CopyText::Cancel.get(), ActionKind::Secondary, leave),
-            page::plain_button(CopyText::KitSaveFile.get(), ActionKind::Primary, save),
+            page::button("tenshu.kit.file.cancel", CopyText::Cancel.get(), leave),
+            page::primary("tenshu.kit.file.save", CopyText::KitSaveFile.get(), save),
         )
     };
     content
@@ -753,5 +757,58 @@ mod tests {
                 "The copy sealed to your phone (COINCUBE Mobile)",
             ]
         );
+    }
+
+    #[test]
+    fn kit_file_view_buttons_join_focus_order_when_idle_and_disable_when_busy() {
+        use crate::app::view::shared::landing::capture;
+        use crate::home::kit_step::{KitFileSaved, KitFlow};
+        use iced::advanced::widget::Id;
+
+        for (saved, busy, ids) in [
+            (
+                false,
+                false,
+                ["tenshu.kit.file.cancel", "tenshu.kit.file.save"],
+            ),
+            (
+                false,
+                true,
+                ["tenshu.kit.file.cancel", "tenshu.kit.file.save"],
+            ),
+            (
+                true,
+                false,
+                ["tenshu.kit.file.save-another", "tenshu.kit.file.done"],
+            ),
+            (
+                true,
+                true,
+                ["tenshu.kit.file.save-another", "tenshu.kit.file.done"],
+            ),
+        ] {
+            let flow = KitFlow {
+                file: saved.then(|| KitFileSaved {
+                    at: 1,
+                    folder: "USB Drive".into(),
+                }),
+                file_busy: busy,
+                ..KitFlow::default()
+            };
+            let inspection = capture::inspect(
+                "kit-file-focus",
+                kit_file_view(&flow),
+                (1024, 768),
+                "dark",
+                theme::Theme::dark(),
+            );
+            for id in ids {
+                assert_eq!(
+                    inspection.has_focus(Id::new(id)),
+                    !busy,
+                    "saved={saved} busy={busy} id={id}"
+                );
+            }
+        }
     }
 }

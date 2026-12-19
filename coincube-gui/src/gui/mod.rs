@@ -5944,6 +5944,7 @@ impl GUI {
             msg @ crate::app::view::Message::Settings(
                 crate::app::view::SettingsMessage::RecoveryKit(
                     crate::app::view::RecoveryKitMessage::Start(_)
+                    | crate::app::view::RecoveryKitMessage::StartFile
                     | crate::app::view::RecoveryKitMessage::StartConnectCopy(_)
                     | crate::app::view::RecoveryKitMessage::Remove,
                 )

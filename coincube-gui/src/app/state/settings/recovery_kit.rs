@@ -510,6 +510,10 @@ pub struct RecoveryKit {
     /// The account's Cubes from the last `list_cubes()`, `None` until one
     /// answered. Feeds [`hosted_kit_slot`].
     connect_cubes: Option<Vec<ConnectCubeKit>>,
+    /// Whether the last `list_cubes()` reported a Connect kit for this Cube.
+    /// Feeds [`hosted_kit_slot`] when detailed `status` has not caught up yet;
+    /// cleared when fresh status loads or the Cube list is dropped.
+    connect_target_has_kit: bool,
     /// Incremented by each `list_cubes()` request; older answers are dropped.
     connect_cubes_generation: u64,
     /// "Save to Connect…" was pressed and the slot is being checked again:
@@ -635,7 +639,8 @@ impl RecoveryKit {
     /// The slot check for this Cube's Connect copy on `network` (the API
     /// network string).
     pub fn connect_slot(&self, network: &str) -> HostedKitSlot {
-        let target_has = status_has_connect_kit(self.status.as_ref());
+        let target_has =
+            status_has_connect_kit(self.status.as_ref()) || self.connect_target_has_kit;
         let slot = hosted_kit_slot(
             self.plan_kit_limit,
             self.connect_cubes.as_deref(),
@@ -769,9 +774,16 @@ fn apply_connect_cubes(
                     .any(|cube| cube.id == id && cube.has_recovery_kit)
             });
             rk.connect_cubes = Some(cubes);
+            rk.connect_target_has_kit = listed_kit;
             rk.connect_refused = false;
             rk.connect_cubes_failed = false;
             let Some(mode) = recheck else {
+                // If Connect's Cube list already reports a kit for this Cube
+                // that detailed status does not show yet, refresh status so
+                // the row catches up instead of treating the kit as absent.
+                if listed_kit && !status_has_connect_kit(rk.status.as_ref()) {
+                    return load_status(rk, client.cloned(), server_cube_id);
+                }
                 return Task::none();
             };
             // Another flow opened while the check ran. Its start clears the
@@ -820,6 +832,9 @@ fn apply_connect_cubes(
         }
         Err(e) => {
             tracing::warn!("list_cubes for the Connect kit slot failed: {}", e);
+            // The cached count is no longer trusted after a failed refresh.
+            rk.connect_cubes = None;
+            rk.connect_target_has_kit = false;
             rk.connect_cubes_failed = true;
             match recheck {
                 Some(_) => Task::done(Message::View(view::Message::ShowError(kit_toast(
@@ -862,6 +877,7 @@ impl RecoveryKit {
             chained_password_halves: None,
             plan_kit_limit: None,
             connect_cubes: None,
+            connect_target_has_kit: false,
             connect_cubes_generation: 0,
             connect_recheck: None,
             connect_refused: false,
@@ -892,9 +908,49 @@ impl RecoveryKit {
         self.connect_recheck = None;
     }
 
+    /// Drop the signed-in account's Connect slot cache and invalidate any
+    /// `list_cubes()` request still in flight for the previous session.
+    pub(crate) fn clear_connect_slot_state(&mut self) {
+        self.plan_kit_limit = None;
+        self.connect_cubes = None;
+        self.connect_target_has_kit = false;
+        self.connect_cubes_generation = self.connect_cubes_generation.wrapping_add(1);
+        self.connect_recheck = None;
+        self.connect_refused = false;
+        self.connect_cubes_failed = false;
+    }
+
     #[cfg(test)]
     pub(crate) fn connect_cubes_generation_for_tests(&self) -> u64 {
         self.connect_cubes_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_connect_slot_for_tests(
+        &mut self,
+        limit: Option<u32>,
+        cubes: Vec<ConnectCubeKit>,
+        target_has_kit: bool,
+        refused: bool,
+        failed: bool,
+    ) -> u64 {
+        self.plan_kit_limit = limit;
+        self.connect_cubes = Some(cubes);
+        self.connect_target_has_kit = target_has_kit;
+        self.connect_refused = refused;
+        self.connect_cubes_failed = failed;
+        self.connect_recheck = Some(RecoveryKitMode::Create);
+        self.connect_cubes_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_slot_cache_empty_for_tests(&self) -> bool {
+        self.plan_kit_limit.is_none()
+            && self.connect_cubes.is_none()
+            && !self.connect_target_has_kit
+            && self.connect_recheck.is_none()
+            && !self.connect_refused
+            && !self.connect_cubes_failed
     }
 
     /// Where the Recovery Kit action keeps the kit. A Cube with a kit on
@@ -1020,6 +1076,20 @@ pub fn update_with_imported(
             rk,
             mode,
             rk.kit_action_destination(),
+            RecoveryKitScope {
+                cache,
+                local_cube_id,
+            },
+            seed_source,
+            client.as_ref(),
+            server_cube_id,
+            imported.as_ref(),
+        ),
+
+        RecoveryKitMessage::StartFile => start_recovery_kit(
+            rk,
+            RecoveryKitMode::Create,
+            KitDestination::File,
             RecoveryKitScope {
                 cache,
                 local_cube_id,
@@ -1222,6 +1292,7 @@ fn apply_kit_status(
         Ok(Some(s)) => {
             rk.status = Some(s);
             rk.status_stale = false;
+            rk.connect_target_has_kit = false;
         }
         Ok(None) => {
             // 404 — no kit on the server; render card in
@@ -1236,6 +1307,7 @@ fn apply_kit_status(
                 owner_self: None,
             });
             rk.status_stale = false;
+            rk.connect_target_has_kit = false;
         }
         Err(e) => {
             tracing::warn!("get_recovery_kit_status failed: {}", e);
@@ -1836,6 +1908,7 @@ fn reload_after_change(
     let status = load_status(rk, client.clone(), server_cube_id);
     if client.is_some() {
         rk.connect_cubes = None;
+        rk.connect_target_has_kit = false;
     }
     Task::batch([status, load_connect_cubes(rk, client)])
 }
@@ -2179,6 +2252,7 @@ fn submit_password(
         .and_then(|w| descriptor_blob_from_wallet(w, &cube_uuid, &network))
         .map(RecoveredWalletBlob::Vault);
 
+    let report_slot_refusal = !status_has_connect_kit(rk.status.as_ref());
     rk.flow = RecoveryKitState::Uploading { pending };
 
     let mnemonic = mnemonic_clone_opt;
@@ -2201,9 +2275,9 @@ fn submit_password(
             )
             .await
         },
-        |res| {
+        move |res| {
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
-                KitUploadError::upload_message(res),
+                KitUploadError::upload_message(res, report_slot_refusal),
             )))
         },
     )
@@ -3299,12 +3373,22 @@ impl KitUploadError {
         }
     }
 
-    /// The message a password upload's answer becomes.
-    fn upload_message(res: Result<RecoveryKitUploadOutcome, Self>) -> RecoveryKitMessage {
+    /// The message a password upload's answer becomes. A new Connect copy on a
+    /// Cube with no Connect kit switches the row to its plan refusal on 403
+    /// `RECOVERY_KIT_LIMIT_REACHED`; an update on a Cube that already holds a
+    /// Connect kit keeps the error path so the failure is not silently hidden.
+    fn upload_message(
+        res: Result<RecoveryKitUploadOutcome, Self>,
+        report_slot_refusal: bool,
+    ) -> RecoveryKitMessage {
         match res {
             Ok(outcome) => RecoveryKitMessage::UploadResult(Ok(outcome)),
-            Err(Self::LimitReached(_)) => RecoveryKitMessage::UploadLimitReached,
-            Err(Self::Other(message)) => RecoveryKitMessage::UploadResult(Err(message)),
+            Err(Self::LimitReached(_)) if report_slot_refusal => {
+                RecoveryKitMessage::UploadLimitReached
+            }
+            Err(Self::LimitReached(message) | Self::Other(message)) => {
+                RecoveryKitMessage::UploadResult(Err(message))
+            }
         }
     }
 
@@ -7448,10 +7532,13 @@ mod connect_slot_tests {
         assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
         uploading(&mut kit);
 
-        let message = KitUploadError::upload_message(Err(KitUploadError::from_connect(&refusal(
-            403,
-            "RECOVERY_KIT_LIMIT_REACHED",
-        ))));
+        let message = KitUploadError::upload_message(
+            Err(KitUploadError::from_connect(&refusal(
+                403,
+                "RECOVERY_KIT_LIMIT_REACHED",
+            ))),
+            true,
+        );
         assert!(matches!(message, RecoveryKitMessage::UploadLimitReached));
         let task = run(&mut kit, message);
         assert_eq!(task.units(), 0, "no error toast");
@@ -7498,7 +7585,8 @@ mod connect_slot_tests {
             refusal(409, "RECOVERY_KIT_LIMIT_REACHED"),
             refusal(500, "INTERNAL"),
         ] {
-            let message = KitUploadError::upload_message(Err(KitUploadError::from_connect(&error)));
+            let message =
+                KitUploadError::upload_message(Err(KitUploadError::from_connect(&error)), true);
             let RecoveryKitMessage::UploadResult(Err(text)) = &message else {
                 panic!("{}: expected the error path", error);
             };
@@ -7626,5 +7714,299 @@ mod connect_slot_tests {
             assert_eq!(CopyText::KitConnectCopyAction.get(), "Guardar en Connect…");
             assert_eq!(CopyText::KitConnectChecking.get(), "Comprobando tu plan…");
         });
+    }
+
+    // ── PR #441 CodeRabbit review regressions ───────────────────────────
+
+    #[test]
+    fn start_file_starts_from_fresh_recovery_kit_without_connect_status() {
+        use crate::home::kit_step::KitFlowMessage;
+        let saved = super::tests::SavedCube::new(settings::CubeSettings::new(
+            "Family".to_string(),
+            Network::Bitcoin,
+        ));
+        let mut kit = RecoveryKit::new();
+        assert!(kit.status.is_none());
+
+        // StartFile works from a fresh RecoveryKit::new() with no client,
+        // no server Cube ID, and no status response, and seals a real file.
+        let _ = saved.update(&mut kit, RecoveryKitMessage::StartFile);
+        assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+        assert_eq!(kit.destination, KitDestination::File);
+        let _ = saved.update(&mut kit, RecoveryKitMessage::PinVerified(Ok(words())));
+        for message in [
+            RecoveryKitMessage::PasswordChanged(Zeroizing::new(PASSWORD.into())),
+            RecoveryKitMessage::ConfirmChanged(Zeroizing::new(PASSWORD.into())),
+            RecoveryKitMessage::AcknowledgeToggled(true),
+        ] {
+            let _ = saved.update(&mut kit, message);
+        }
+        let mut answers = saved.answers(&mut kit, RecoveryKitMessage::SubmitPassword);
+        assert!(matches!(kit.flow, RecoveryKitState::SealingFile { .. }));
+        assert_eq!(answers.len(), 1);
+        let sealed = answers.remove(0);
+        assert!(matches!(
+            sealed,
+            RecoveryKitMessage::KitFileSealed(_, Ok(_))
+        ));
+        let _ = saved.update(&mut kit, sealed);
+        assert!(matches!(kit.flow, RecoveryKitState::KitFile { .. }));
+        let RecoveryKitState::KitFile { kit: file, .. } = &kit.flow else {
+            panic!("expected kit file step");
+        };
+        let generation = file.generation;
+        let task = saved.update(
+            &mut kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile),
+        );
+        assert_eq!(task.units(), 1, "the save dialog opens");
+        saved.send(
+            &mut kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(
+                generation,
+                Ok(Some("USB Drive".into())),
+            )),
+        );
+        assert!(saved.saved().recovery_kit_file.is_some());
+
+        // StartFile also succeeds when Connect status is stale or loading.
+        for (stale, loading) in [(true, false), (false, true)] {
+            let mut kit = RecoveryKit::new();
+            kit.status_stale = stale;
+            kit.status_loading = loading;
+            let _ = saved.update(&mut kit, RecoveryKitMessage::StartFile);
+            assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+            assert_eq!(kit.destination, KitDestination::File);
+        }
+
+        // Conflicting wallet sources still block StartFile.
+        let mut kit = RecoveryKit::new();
+        let task = reject_kit_update(&mut kit, &RecoveryKitMessage::StartFile, true);
+        assert!(task.is_some());
+        assert!(matches!(kit.flow, RecoveryKitState::Error { .. }));
+
+        // Connect-backed actions remain gated when status is missing/stale/loading.
+        for msg in [
+            RecoveryKitMessage::Start(RecoveryKitMode::Create),
+            RecoveryKitMessage::StartConnectCopy(RecoveryKitMode::Create),
+            RecoveryKitMessage::Remove,
+            RecoveryKitMessage::ConfirmRemove,
+        ] {
+            let mut kit = RecoveryKit::new();
+            let task = reject_kit_update(&mut kit, &msg, false);
+            assert!(task.is_some(), "expected status gate to reject action");
+        }
+    }
+
+    #[test]
+    fn failed_list_refresh_clears_cached_cubes_and_offers_retry_when_limit_positive() {
+        // Cached full list on Pro: refresh failure clears it so the row offers retry.
+        let mut kit = kit(no_kit(), Some(3), Some(three_used()));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let generation = kit.connect_cubes_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(kit.connect_cubes, None);
+        assert!(!kit.connect_target_has_kit);
+        assert!(kit.connect_cubes_failed);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+
+        // Limit 0 stays refused even after a failed list refresh.
+        let mut free_kit = kit_with_limit(Some(0), Some(vec![]));
+        let generation = free_kit.connect_cubes_generation;
+        let _ = run(
+            &mut free_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(
+            free_kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 0 }
+        );
+
+        // Server-side refusal still outranks a failed refresh.
+        let mut refused_kit = kit_with_limit(Some(3), Some(three_used()));
+        refused_kit.connect_refused = true;
+        let generation = refused_kit.connect_cubes_generation;
+        let _ = run(
+            &mut refused_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(
+            refused_kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+    }
+
+    fn kit_with_limit(limit: Option<u32>, cubes: Option<Vec<ConnectCubeKit>>) -> RecoveryKit {
+        kit(no_kit(), limit, cubes)
+    }
+
+    #[test]
+    fn existing_kit_update_limit_reached_stays_on_upload_error_path() {
+        let mut kit = kit(connect_kit(), Some(3), Some(three_used()));
+        uploading(&mut kit);
+        let message = KitUploadError::upload_message(
+            Err(KitUploadError::from_connect(&refusal(
+                403,
+                "RECOVERY_KIT_LIMIT_REACHED",
+            ))),
+            false,
+        );
+        assert!(matches!(message, RecoveryKitMessage::UploadResult(Err(_))));
+        let task = run(&mut kit, message);
+        assert_eq!(task.units(), 1, "error toast shown for refused update");
+        assert!(matches!(kit.flow, RecoveryKitState::PasswordEntry { .. }));
+        assert!(!kit.connect_refused);
+    }
+
+    #[test]
+    fn background_list_matching_target_kit_allows_row_and_refreshes_status() {
+        let cache = signed_in_cache();
+        let client = CoincubeClient::with_base_url("http://127.0.0.1:1".into());
+
+        // Target Cube 7 gained a kit elsewhere using the last slot; detailed
+        // status still says no kit. Background list must not falsely refuse
+        // and must trigger a detailed status refresh when a client is present.
+        let mut kit = self::kit(no_kit(), Some(3), Some(vec![]));
+        let generation = kit.connect_cubes_generation;
+        let task = update(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(1, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(7, MAINNET, true),
+                ]),
+                generation,
+            ),
+            &cache,
+            "local-id",
+            SeedSource::Mnemonic,
+            Some(client.clone()),
+            Some(7),
+            None,
+        );
+        assert_eq!(task.units(), 1, "triggers detailed status refresh");
+        assert!(kit.status_loading);
+        assert!(kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+
+        // Fresh status clears `connect_target_has_kit`.
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        assert!(!kit.connect_target_has_kit);
+
+        // A kit on a different Cube (99) must NOT match target Cube 7.
+        let mut other = self::kit(no_kit(), Some(3), Some(vec![]));
+        let generation = other.connect_cubes_generation;
+        let task = update(
+            &mut other,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(1, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(99, MAINNET, true),
+                ]),
+                generation,
+            ),
+            &cache,
+            "local-id",
+            SeedSource::Mnemonic,
+            Some(client),
+            Some(7),
+            None,
+        );
+        assert_eq!(task.units(), 0, "no status refresh for foreign Cube kit");
+        assert!(!other.connect_target_has_kit);
+        assert_eq!(
+            other.connect_slot(MAINNET),
+            HostedKitSlot::Refused { limit: 3, used: 3 }
+        );
+        assert_eq!(
+            other.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+    }
+
+    #[test]
+    fn clear_connect_slot_state_drops_cache_and_invalidates_inflight_list() {
+        let mut kit = self::kit(no_kit(), Some(3), Some(three_used()));
+        kit.connect_target_has_kit = true;
+        kit.connect_refused = true;
+        kit.connect_cubes_failed = true;
+        kit.connect_recheck = Some(RecoveryKitMode::Create);
+        let stale_generation = kit.connect_cubes_generation;
+
+        kit.clear_connect_slot_state();
+        assert!(kit.connect_slot_cache_empty_for_tests());
+        assert_ne!(kit.connect_cubes_generation, stale_generation);
+
+        // Stale list response from the prior account is dropped.
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(three_used()), stale_generation),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(kit.connect_slot_cache_empty_for_tests());
+    }
+
+    #[test]
+    fn cancel_own_screen_flow_preserves_busy_kit_file_save_and_resets_idle() {
+        use crate::home::kit_step::KitFlowMessage;
+        let saved = super::tests::SavedCube::new(settings::CubeSettings::new(
+            "Family".to_string(),
+            Network::Bitcoin,
+        ));
+        let mut settings_state = super::super::SettingsState::new(
+            "Family".into(),
+            crate::app::settings::fiat::PriceSetting::default(),
+            crate::app::settings::unit::UnitSetting::default(),
+        );
+        settings_state.recovery_kit.status = Some(no_kit());
+        seal_a_kit_file(&saved, &mut settings_state.recovery_kit);
+        let RecoveryKitState::KitFile { kit: file, .. } = &settings_state.recovery_kit.flow else {
+            panic!("expected kit file step");
+        };
+        let generation = file.generation;
+        let _ = saved.update(
+            &mut settings_state.recovery_kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile),
+        );
+        let RecoveryKitState::KitFile { kit: file, .. } = &settings_state.recovery_kit.flow else {
+            panic!("expected busy kit file step");
+        };
+        assert!(file.busy());
+
+        // Busy save survives tab-switch cancel and records the save on completion.
+        settings_state.cancel_own_screen_flow();
+        assert!(matches!(
+            settings_state.recovery_kit.flow,
+            RecoveryKitState::KitFile { .. }
+        ));
+        saved.send(
+            &mut settings_state.recovery_kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(
+                generation,
+                Ok(Some("USB Drive".into())),
+            )),
+        );
+        assert!(saved.saved().recovery_kit_file.is_some());
+
+        // Idle KitFile is reset by cancel_own_screen_flow.
+        let RecoveryKitState::KitFile { kit: file, .. } = &settings_state.recovery_kit.flow else {
+            panic!("expected kit file step after save completion");
+        };
+        assert!(!file.busy());
+        settings_state.cancel_own_screen_flow();
+        assert!(matches!(
+            settings_state.recovery_kit.flow,
+            RecoveryKitState::None
+        ));
     }
 }

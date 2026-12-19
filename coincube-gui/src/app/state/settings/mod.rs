@@ -236,13 +236,19 @@ impl SettingsState {
         ) {
             crate::services::passkey::reauth::cancel();
         }
-        if !matches!(
-            self.recovery_kit.flow,
-            recovery_kit::RecoveryKitState::None
-                | recovery_kit::RecoveryKitState::Uploading { .. }
-                | recovery_kit::RecoveryKitState::PhoneSealing { .. }
-                | recovery_kit::RecoveryKitState::Removing
-        ) {
+        let kit_file_busy = matches!(
+            &self.recovery_kit.flow,
+            recovery_kit::RecoveryKitState::KitFile { kit, .. } if kit.busy()
+        );
+        if !kit_file_busy
+            && !matches!(
+                self.recovery_kit.flow,
+                recovery_kit::RecoveryKitState::None
+                    | recovery_kit::RecoveryKitState::Uploading { .. }
+                    | recovery_kit::RecoveryKitState::PhoneSealing { .. }
+                    | recovery_kit::RecoveryKitState::Removing
+            )
+        {
             self.recovery_kit.reset_flow();
         }
     }
