@@ -1805,6 +1805,82 @@ async fn failed_install_after_seed_write_cleans_up_pending_master_seed_and_allow
     );
 }
 
+#[test]
+fn failed_install_cleanup_clears_orphan_marker_and_preserves_seeds_when_wallet_delete_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+
+    // Case A: no seed files on disk, stale pending-restore marker present.
+    // Even when wallet directory cleanup fails (`wallet_cleanup_ok = false`),
+    // clearing the stale marker is safe because no seed files exist.
+    let mut inst_a = installer(&root);
+    enter_phrase(&mut inst_a);
+    let cube_id_a = inst_a.context.cube_id.clone().unwrap();
+    record_pending_restore_files(&root, chain, &signer, &cube_id_a, vec![]).unwrap();
+    assert!(mnemonic_entries(&root, chain).is_empty());
+    assert!(phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .is_some());
+
+    cleanup_failed_pending_restore(&inst_a.context, &signer, false);
+    assert!(
+        phrase_descriptor::read_pending_restore(&root, chain, fp)
+            .unwrap()
+            .is_none(),
+        "stale pending-restore marker must be cleared when no seed files exist even if wallet cleanup failed"
+    );
+
+    // Case B: pending seed files + marker exist on disk. When wallet cleanup
+    // fails, keep both seed files and marker intact for same-Cube retry; when
+    // wallet cleanup succeeds, remove both seed files and clear the marker.
+    let mut inst_b = installer(&root);
+    enter_phrase(&mut inst_b);
+    enter_descriptor(&mut inst_b, &fixture.to_string());
+    enter_pin(&mut inst_b);
+    let wallet_id = WalletId::generate(&fixture);
+    persist_recovered_signer_with_secret_loader(
+        &inst_b.context,
+        &signer,
+        &wallet_id,
+        chain,
+        || Ok(None),
+    )
+    .unwrap();
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
+    assert!(phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .is_some());
+
+    cleanup_failed_pending_restore(&inst_b.context, &signer, false);
+    assert_eq!(
+        mnemonic_entries(&root, chain).len(),
+        2,
+        "pending seed files must be preserved when wallet cleanup failed"
+    );
+    assert!(
+        phrase_descriptor::read_pending_restore(&root, chain, fp)
+            .unwrap()
+            .is_some(),
+        "pending-restore marker must be preserved while pending seed files remain on disk"
+    );
+
+    cleanup_failed_pending_restore(&inst_b.context, &signer, true);
+    assert!(
+        mnemonic_entries(&root, chain).is_empty(),
+        "pending seed files must be removed when wallet cleanup succeeds"
+    );
+    assert!(
+        phrase_descriptor::read_pending_restore(&root, chain, fp)
+            .unwrap()
+            .is_none(),
+        "pending-restore marker must be cleared after pending seed files are removed"
+    );
+}
+
 #[tokio::test]
 async fn saved_cube_same_id_restore_keeps_existing_seed_only_file_intact() {
     let _guard = crate::app::session::test_guard();

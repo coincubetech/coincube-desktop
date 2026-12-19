@@ -1954,9 +1954,9 @@ impl Installer {
                 }
             }
         }
-        if may_cleanup && wallet_cleanup_ok {
+        if may_cleanup {
             if let Some(signer) = &self.context.recovered_signer {
-                cleanup_failed_pending_restore(&self.context, signer);
+                cleanup_failed_pending_restore(&self.context, signer, wallet_cleanup_ok);
             }
         }
         self.steps
@@ -2803,7 +2803,7 @@ fn verify_same_cube_seed_file(
 /// attempt so a post-seed-write failure does not strand `mnemonic-{fp}.txt`
 /// and `.pending-restore-{fp}.json` and block switching to another restore path
 /// (e.g., Recovery Kit or Phone recovery with a different Cube UUID).
-fn cleanup_failed_pending_restore(ctx: &Context, signer: &Signer) {
+fn cleanup_failed_pending_restore(ctx: &Context, signer: &Signer, wallet_cleanup_ok: bool) {
     let chain = ctx.bitcoin_config.chain;
     let _seed_lock = match lock_recovered_seed_write(&ctx.coincube_directory, chain) {
         Ok(lock) => lock,
@@ -2818,7 +2818,8 @@ fn cleanup_failed_pending_restore(ctx: &Context, signer: &Signer) {
             phrase_descriptor::clear_pending_restore(&ctx.coincube_directory, chain, fingerprint);
         }
         Ok(Some(found))
-            if found.cube.is_none()
+            if wallet_cleanup_ok
+                && found.cube.is_none()
                 && ctx.restore_source.is_some()
                 && !ctx.seed_cube_id().is_empty() =>
         {
