@@ -1522,89 +1522,51 @@ fn unreadable_settings_and_other_chains_behave_safely() {
 
 #[tokio::test]
 async fn fresh_phrase_descriptor_restore_keeps_seed_after_vault_delete() {
-    // Exercise phrase/descriptor/PIN staging and the production seed writer,
-    // Cube writer and Vault delete. Supply no device secret for this synthetic
-    // PIN-only fixture so the regression needs neither a node nor a keychain.
     let _guard = crate::app::session::test_guard();
+    let connect = MockServer::start_async().await;
+    let esplora = esplora_server().await;
     let dir = tempfile::tempdir().unwrap();
     assert!(is_empty_dir(dir.path()));
     let root = CoincubeDirectory::new(dir.path().to_path_buf());
     let chain = ChainId::Bitcoin;
     let fixture = single_key_vault(Network::Bitcoin);
-    let mut inst = installer(&root);
-    enter_phrase(&mut inst);
-    assert_eq!(inst.current, 1);
-    enter_descriptor(&mut inst, &fixture.to_string());
-    assert_eq!(inst.current, 2);
-    enter_pin(&mut inst);
-    assert_eq!(inst.current, 3);
-    let mut name = WalletAlias::restore_cube();
-    name.load_context(&inst.context);
-    drop(name.update(&mut inst.hws, Message::WalletAliasEdited(CUBE_NAME.into())));
-    assert!(name.apply(&mut inst.context));
-    let wallet_id = WalletId::generate(&fixture);
-    persist_recovered_signer_with_secret_loader(
-        &inst.context,
-        inst.context.recovered_signer.as_ref().unwrap(),
-        &wallet_id,
-        chain,
-        || Ok(None),
-    )
-    .unwrap();
-    let wallet = WalletSettings {
-        name: wallet_name(&fixture),
-        alias: Some(CUBE_NAME.into()),
-        descriptor_checksum: wallet_id.descriptor_checksum.clone(),
-        pinned_at: wallet_id.timestamp,
-        keys: Vec::new(),
-        hardware_wallets: Vec::new(),
-        start_internal_bitcoind: Some(false),
-        pending_rescan: None,
-        keychain_keys_recorded: false,
-    };
-    let fingerprint = signer_from(&phrase(), Network::Bitcoin).fingerprint();
-    let network_dir = root.network_directory(chain);
-    let saved_wallet = wallet.clone();
-    update_settings_file(&network_dir, move |mut settings| {
-        settings.wallets.push(saved_wallet);
-        Some(settings)
-    })
-    .await
-    .unwrap();
-    let vault = crate::app::settings::VaultIdentity::new(wallet_id, Some(&fixture));
-    let cube = crate::gui::tab::find_or_create_cube(
-        &network_dir,
-        Some(&vault),
-        &wallet.alias,
-        chain,
-        None,
-        crate::gui::tab::installer_exit_identity(&inst),
-        crate::gui::tab::installer_exit_seed(&inst).as_ref(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(Some(&cube.id), inst.context.cube_id.as_ref());
-    let cube_id = cube.id;
-    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
+    let expected_signer = signer_from(&phrase(), Network::Bitcoin);
+    let fingerprint = expected_signer.fingerprint();
+    let expected_words = expected_signer.mnemonic();
 
-    crate::delete::delete_wallet(&network_dir, &wallet)
+    let restored = restore(&root, &fixture.to_string(), &connect, &esplora).await;
+    let cube_id = restored.cube.id.clone();
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
+    assert_eq!(restored.cube.master_signer_fingerprint, Some(fingerprint));
+
+    let network_dir = root.network_directory(chain);
+    crate::delete::delete_wallet(&network_dir, &restored.settings)
         .await
         .map_err(|e| e.to_string())
         .expect("delete the restored Vault");
     // Reopen using only the saved Cube and on-disk seed, with no installer or
     // unlocked-session signer available to hide a missing seed file.
-    drop(inst);
+    drop(restored);
     crate::app::session::close_cube(&cube_id);
+
     let settings = crate::app::settings::Settings::from_file(&network_dir).unwrap();
     assert!(settings.wallets.is_empty());
     assert_eq!(mnemonic_entries(&root, chain).len(), 1);
-    let cube = settings.cubes.iter().find(|c| c.id == cube_id).unwrap();
     let seed_path = MasterSigner::mnemonics_folder_for_chain(root.path(), chain)
         .join(format!("mnemonic-{fingerprint}.txt"));
     assert!(
         seed_path.is_file(),
         "the Cube master seed survives Vault delete"
     );
+    let cube = settings.cubes.iter().find(|c| c.id == cube_id).unwrap();
+    assert_eq!(cube.master_signer_fingerprint, Some(fingerprint));
+
+    match unlock_cube_with_pin(&root, cube, PIN) {
+        crate::services::unlock::PinOutcome::Unlock(unlocked) => {
+            assert_eq!(unlocked.words(), expected_words);
+        }
+        other => panic!("expected Unlock outcome with restore PIN, got {:?}", other),
+    }
     let seed = crate::services::unlock::open_seed_by_fingerprint(
         root.path(),
         chain,
@@ -1613,46 +1575,7 @@ async fn fresh_phrase_descriptor_restore_keeps_seed_after_vault_delete() {
         &cube_id,
     )
     .expect("the restore PIN decrypts the surviving seed");
-    assert_eq!(
-        seed.words(),
-        signer_from(&phrase(), Network::Bitcoin).mnemonic()
-    );
-    assert_eq!(cube.master_signer_fingerprint, Some(fingerprint));
-}
-
-#[tokio::test]
-#[ignore = "requires OS keychain access for the full installer and Cube PIN unlock"]
-async fn fresh_phrase_descriptor_restore_keeps_seed_after_vault_delete_with_keychain() {
-    let _guard = crate::app::session::test_guard();
-    let connect = MockServer::start_async().await;
-    let esplora = esplora_server().await;
-    let dir = tempfile::tempdir().unwrap();
-    let root = CoincubeDirectory::new(dir.path().to_path_buf());
-    let restored = restore(
-        &root,
-        &single_key_vault(Network::Bitcoin).to_string(),
-        &connect,
-        &esplora,
-    )
-    .await;
-    let cube_id = restored.cube.id.clone();
-    let network_dir = root.network_directory(ChainId::Bitcoin);
-    crate::delete::delete_wallet(&network_dir, &restored.settings)
-        .await
-        .map_err(|e| e.to_string())
-        .unwrap();
-    drop(restored);
-    crate::app::session::close_cube(&cube_id);
-    let settings = crate::app::settings::Settings::from_file(&network_dir).unwrap();
-    let cube = settings
-        .cubes
-        .iter()
-        .find(|cube| cube.id == cube_id)
-        .unwrap();
-    assert!(matches!(
-        unlock_cube_with_pin(&root, cube, PIN),
-        crate::services::unlock::PinOutcome::Unlock(_)
-    ));
+    assert_eq!(seed.words(), expected_words);
 }
 
 #[tokio::test]
