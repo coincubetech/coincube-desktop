@@ -112,7 +112,7 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
         ),
         (
             WorldviewMode::Luke,
-            "Luke",
+            "Monetary Maximalist",
             CopyText::NoSpamShallPass.get(),
             "tenshu.preferences.worldview.luke",
         ),
@@ -1920,7 +1920,7 @@ mod tests {
             (
                 WorldviewMode::Luke,
                 vec![
-                    "Network names in Luke",
+                    "Network names in Monetary Maximalist",
                     "Spamcoin (BTC)",
                     "Bitcoin (XBT)",
                     "No Spamcoin detected. Excellent.",
@@ -2049,7 +2049,7 @@ mod tests {
                 );
                 assert!(mounted.contains("Samurai"));
                 assert!(mounted.contains("Suitcoiner"));
-                assert!(mounted.contains("Luke"));
+                assert!(mounted.contains("Monetary Maximalist"));
                 // The probe sees the page's controls: the three worldview
                 // segments are focusable, and no control is an artwork one.
                 for id in [
