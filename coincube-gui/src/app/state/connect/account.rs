@@ -1827,6 +1827,9 @@ pub struct ConnectAccountPanel {
     /// newer plan, yet a failed newer fetch doesn't discard an older
     /// successful one.
     applied_plan_seq: u64,
+    /// True when the latest plan fetch failed and no plan has loaded yet, so
+    /// Backup can offer a retry instead of staying on "Checking your plan…".
+    plan_fetch_failed: bool,
     /// Billing history entries.
     pub billing_history: Option<Vec<BillingHistoryEntry>>,
     /// Whether the billing history sub-view is shown.
@@ -1975,6 +1978,7 @@ impl ConnectAccountPanel {
             checkout_seq: 0,
             plan_seq: 0,
             applied_plan_seq: 0,
+            plan_fetch_failed: false,
             billing_history: None,
             show_billing_history: false,
             show_plan_comparison: false,
@@ -2084,6 +2088,11 @@ impl ConnectAccountPanel {
             (None, PlanTier::Estate) => 10,
             (None, _) => 0,
         })
+    }
+
+    /// True when the latest plan fetch failed while no plan is loaded.
+    pub fn plan_fetch_failed(&self) -> bool {
+        self.plan.is_none() && self.plan_fetch_failed
     }
 
     /// True when the account carries the Estate-only `inheritanceEscrow`
@@ -2280,6 +2289,7 @@ impl ConnectAccountPanel {
         self.pending_session_end_tokens = None;
         self.user = None;
         self.plan = None;
+        self.plan_fetch_failed = false;
         self.features = None;
         self.awaiting_session_load = false;
         // The adopted session may be another account: nothing about the old
@@ -4243,7 +4253,14 @@ impl ConnectAccountPanel {
         // an older good answer.
         if gen == self.session_generation && seq > self.applied_plan_seq && plan.is_some() {
             self.applied_plan_seq = seq;
+            self.plan_fetch_failed = false;
             self.apply_loaded_plan(plan);
+        } else if gen == self.session_generation
+            && plan.is_none()
+            && seq >= self.plan_seq
+            && self.plan.is_none()
+        {
+            self.plan_fetch_failed = true;
         }
         iced::Task::none()
     }
@@ -5238,6 +5255,7 @@ impl ConnectAccountPanel {
         // Sequenced when sent, like every other plan fetch, so it
         // never outranks a reload sent after it.
         self.plan_seq = self.plan_seq.wrapping_add(1);
+        self.plan_fetch_failed = false;
         let seq = self.plan_seq;
         let client = self.client.clone();
         iced::Task::perform(
@@ -6579,6 +6597,7 @@ impl ConnectAccountPanel {
         self.session_changed();
         self.user = None;
         self.plan = None;
+        self.plan_fetch_failed = false;
         self.verified_devices = None;
         self.login_activity = None;
         self.review_sign_out = false;
@@ -9272,6 +9291,7 @@ impl ConnectAccountPanel {
     pub fn plan_fetch_task(&mut self) -> iced::Task<Message> {
         let gen = self.session_generation;
         self.plan_seq = self.plan_seq.wrapping_add(1);
+        self.plan_fetch_failed = false;
         let seq = self.plan_seq;
         let client = self.client.clone();
         iced::Task::perform(
@@ -9315,6 +9335,9 @@ impl ConnectAccountPanel {
             if let Some(cycle) = plan.as_ref().and_then(|p| p.billing_cycle) {
                 self.selected_billing_cycle = cycle;
             }
+        }
+        if plan.is_some() {
+            self.plan_fetch_failed = false;
         }
         self.plan = plan;
         self.leave_hidden_duress_route();
@@ -19263,5 +19286,39 @@ mod connect_kit_limit_tests {
             panel(PlanTier::Pro, PlanStatus::PastDue, None).connect_kit_limit(),
             Some(0)
         );
+    }
+
+    #[test]
+    fn plan_fetch_failed_tracks_only_latest_failure_when_no_plan_is_loaded() {
+        let mut p = ConnectAccountPanel::new();
+        let gen = p.session_generation;
+        assert!(!p.plan_fetch_failed());
+
+        let _ = p.plan_fetch_task();
+        let seq1 = p.plan_seq;
+        let _ = p.plan_fetch_task();
+        let seq2 = p.plan_seq;
+
+        // An older failed response does not mark the newer in-flight fetch failed.
+        let _ = p.apply_connect_plan_reload(None, gen, seq1);
+        assert!(!p.plan_fetch_failed());
+
+        // The latest failure while no plan is loaded marks it failed.
+        let _ = p.apply_connect_plan_reload(None, gen, seq2);
+        assert!(p.plan_fetch_failed());
+
+        // Starting a new fetch clears the failure.
+        let _ = p.plan_fetch_task();
+        let seq3 = p.plan_seq;
+        assert!(!p.plan_fetch_failed());
+
+        // Loading a plan clears it, and a later failed refresh keeps it false.
+        let loaded = panel(PlanTier::Pro, PlanStatus::Active, Some(3)).plan;
+        let _ = p.apply_connect_plan_reload(loaded, gen, seq3);
+        assert!(!p.plan_fetch_failed());
+        let _ = p.plan_fetch_task();
+        let seq4 = p.plan_seq;
+        let _ = p.apply_connect_plan_reload(None, gen, seq4);
+        assert!(!p.plan_fetch_failed());
     }
 }

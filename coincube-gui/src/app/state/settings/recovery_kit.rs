@@ -547,6 +547,9 @@ pub struct RecoveryKit {
     /// (`PlanEntitlements::recovery_kit_limit`, 0 for a lapsed plan), `None`
     /// while the plan is not loaded. Set by the App before each update.
     pub plan_kit_limit: Option<u32>,
+    /// True when the latest plan fetch failed and no plan has loaded yet.
+    /// Lets Backup offer a retry while keeping uploads gated until a plan loads.
+    pub plan_fetch_failed: bool,
     /// The account's Cubes from the last `list_cubes()`, `None` until one
     /// answered. Feeds [`hosted_kit_slot`].
     connect_cubes: Option<Vec<ConnectCubeKit>>,
@@ -679,8 +682,8 @@ impl RecoveryKit {
     /// The slot check for this Cube's Connect copy on `network` (the API
     /// network string).
     pub fn connect_slot(&self, network: &str) -> HostedKitSlot {
-        let target_has =
-            status_has_connect_kit(self.status.as_ref()) || self.connect_target_has_kit;
+        let status_has = status_has_connect_kit(self.status.as_ref());
+        let target_has = status_has || self.connect_target_has_kit;
         let slot = hosted_kit_slot(
             self.plan_kit_limit,
             self.connect_cubes.as_deref(),
@@ -688,8 +691,8 @@ impl RecoveryKit {
             target_has,
         );
         match slot {
-            // Connect's own refusal outranks a count it disagrees with.
-            _ if self.connect_refused && !target_has => {
+            // Connect's own refusal outranks a count or cached list match it disagrees with.
+            _ if self.connect_refused && !status_has => {
                 let limit = self.plan_kit_limit.unwrap_or(0);
                 let used = match slot {
                     HostedKitSlot::Refused { used, .. } => used,
@@ -715,10 +718,12 @@ impl RecoveryKit {
         }
         match self.connect_slot(network) {
             HostedKitSlot::Allowed => ConnectCopyControl::Offer,
-            // The plan is loaded but the Cube list failed: nothing is being
-            // checked. The press lists the Cubes again before anything opens.
+            // The plan is loaded but the Cube list failed, or the plan request
+            // failed while no plan is loaded: offer a retry without allowing an
+            // unchecked upload.
             HostedKitSlot::Unknown
-                if self.connect_cubes_failed && self.plan_kit_limit.is_some() =>
+                if (self.connect_cubes_failed && self.plan_kit_limit.is_some())
+                    || (self.plan_fetch_failed && self.plan_kit_limit.is_none()) =>
             {
                 ConnectCopyControl::Offer
             }
@@ -899,6 +904,10 @@ fn apply_upload_limit_reached(rk: &mut RecoveryKit) -> Task<Message> {
     }
     rk.reset_flow();
     rk.connect_refused = true;
+    rk.connect_target_has_kit = false;
+    // Invalidate any `list_cubes()` started before Connect refused the upload
+    // so an older response cannot clear this refusal.
+    rk.connect_cubes_generation = rk.connect_cubes_generation.wrapping_add(1);
     Task::none()
 }
 
@@ -916,6 +925,7 @@ impl RecoveryKit {
             also_phone_seal: false,
             chained_password_halves: None,
             plan_kit_limit: None,
+            plan_fetch_failed: false,
             connect_cubes: None,
             connect_target_has_kit: false,
             connect_cubes_generation: 0,
@@ -948,10 +958,15 @@ impl RecoveryKit {
         self.connect_recheck = None;
     }
 
+    pub(crate) fn has_pending_connect_recheck(&self) -> bool {
+        self.connect_recheck.is_some()
+    }
+
     /// Drop the signed-in account's Connect slot cache and invalidate any
     /// `list_cubes()` request still in flight for the previous session.
     pub(crate) fn clear_connect_slot_state(&mut self) {
         self.plan_kit_limit = None;
+        self.plan_fetch_failed = false;
         self.connect_cubes = None;
         self.connect_target_has_kit = false;
         self.connect_cubes_generation = self.connect_cubes_generation.wrapping_add(1);
@@ -8323,6 +8338,97 @@ mod connect_slot_tests {
             settings_state.recovery_kit.flow,
             RecoveryKitState::None
         ));
+    }
+
+    #[test]
+    fn failed_plan_fetch_offers_retry_without_allowing_unchecked_upload() {
+        let mut kit = kit(no_kit(), None, Some(vec![]));
+        kit.plan_fetch_failed = true;
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Unknown);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+
+        // Tapping Save to Connect starts a recheck, but without a loaded plan
+        // a Cube list response keeps the wizard closed.
+        let generation = tap(&mut kit);
+        assert!(kit.has_pending_connect_recheck());
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn latched_upload_refusal_overrides_cached_target_kit_match() {
+        let mut kit = kit(no_kit(), Some(3), Some(three_used()));
+        kit.connect_target_has_kit = true;
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+        uploading(&mut kit);
+
+        let _ = run(&mut kit, RecoveryKitMessage::UploadLimitReached);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert!(kit.connect_refused);
+        assert!(!kit.connect_target_has_kit);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+
+        // Even if a stale cached target flag were still set while detailed
+        // status reports no kit, the latched refusal still wins.
+        kit.connect_target_has_kit = true;
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+
+        // Detailed status holding a kit keeps the existing update error path.
+        let mut existing = self::kit(connect_kit(), Some(3), Some(three_used()));
+        uploading(&mut existing);
+        let msg = KitUploadError::upload_message(
+            Err(KitUploadError::from_connect(&refusal(
+                403,
+                "RECOVERY_KIT_LIMIT_REACHED",
+            ))),
+            false,
+        );
+        assert!(matches!(msg, RecoveryKitMessage::UploadResult(Err(_))));
+    }
+
+    #[test]
+    fn upload_refusal_invalidates_pre_refusal_cube_lists() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let pre_refusal_gen = kit.connect_cubes_generation;
+        uploading(&mut kit);
+
+        let _ = run(&mut kit, RecoveryKitMessage::UploadLimitReached);
+        assert!(kit.connect_refused);
+        assert_ne!(kit.connect_cubes_generation, pre_refusal_gen);
+
+        // A list started before the refusal must not clear it.
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), pre_refusal_gen),
+        );
+        assert!(kit.connect_refused);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+
+        // Only a fresh list requested after the refusal clears it.
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let post_refusal_gen = kit.connect_cubes_generation;
+        assert_ne!(post_refusal_gen, pre_refusal_gen);
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), post_refusal_gen),
+        );
+        assert!(!kit.connect_refused);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
     }
 }
 

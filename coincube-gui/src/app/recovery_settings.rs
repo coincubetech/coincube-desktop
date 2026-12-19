@@ -45,6 +45,12 @@ impl App {
         // The Connect copy's slot check reads the plan as it is now.
         self.panels.global_settings.recovery_kit.plan_kit_limit =
             self.panels.connect.account.connect_kit_limit();
+        self.panels.global_settings.recovery_kit.plan_fetch_failed =
+            self.panels.connect.account.plan_fetch_failed();
+        let is_load_status = matches!(msg, view::RecoveryKitMessage::LoadStatus);
+        let is_start_connect = matches!(msg, view::RecoveryKitMessage::StartConnectCopy(_));
+        let plan_failed_before = self.panels.connect.account.is_authenticated()
+            && self.panels.connect.account.plan_fetch_failed();
         // A delayed `list_cubes()` answer must never open the Recovery Kit
         // wizard over another active own-screen flow (such as Recovery Phrase
         // or Vault Descriptor); drop any pending recheck while letting the
@@ -61,7 +67,7 @@ impl App {
                 .recovery_kit
                 .clear_connect_recheck();
         }
-        crate::app::state::settings::recovery_kit::update_with_imported(
+        let task = crate::app::state::settings::recovery_kit::update_with_imported(
             &mut self.panels.global_settings.recovery_kit,
             msg,
             &self.cache,
@@ -71,7 +77,22 @@ impl App {
             server_cube_id,
             wallet,
             imported,
-        )
+        );
+        if plan_failed_before
+            && (is_load_status
+                || (is_start_connect
+                    && self
+                        .panels
+                        .global_settings
+                        .recovery_kit
+                        .has_pending_connect_recheck()))
+        {
+            let plan_retry = self.panels.connect.account.plan_fetch_task();
+            self.panels.global_settings.recovery_kit.plan_fetch_failed =
+                self.panels.connect.account.plan_fetch_failed();
+            return Task::batch([task, plan_retry]);
+        }
+        task
     }
 
     /// Backup › Advanced › Vault descriptor. Reads the loaded Vault and

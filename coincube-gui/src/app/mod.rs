@@ -7253,6 +7253,8 @@ impl App {
         // also when the plan loads after the kit's status did (CDSK-13).
         self.panels.global_settings.recovery_kit.plan_kit_limit =
             self.panels.connect.account.connect_kit_limit();
+        self.panels.global_settings.recovery_kit.plan_fetch_failed =
+            self.panels.connect.account.plan_fetch_failed();
         task
     }
 

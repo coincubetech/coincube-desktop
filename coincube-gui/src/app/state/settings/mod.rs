@@ -892,4 +892,90 @@ mod connect_recheck_invalidation_tests {
             Some(OwnScreenFlow::VaultDescriptor)
         );
     }
+
+    #[test]
+    fn failed_plan_fetch_retries_from_backup_load_status_and_save_to_connect() {
+        use crate::app::view::ConnectAccountMessage;
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app::shell_tests::bitcoin_app(root.path());
+        app.panels.connect.account.client.set_token("test-token");
+        app.panels.connect.account.step =
+            crate::app::state::connect::account::ConnectFlowStep::Dashboard;
+        app.panels.connect.account.user = Some(crate::services::coincube::User {
+            id: 1,
+            email: "alice@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        app.panels.connect.cube.server_cube_id = Some(7);
+        app.panels.global_settings.recovery_kit.status = Some(no_kit_status());
+        let list_gen = app
+            .panels
+            .global_settings
+            .recovery_kit
+            .connect_cubes_generation_for_tests();
+        let _ = recovery_kit::update(
+            &mut app.panels.global_settings.recovery_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), list_gen),
+            &app.cache,
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        );
+
+        // Drive an initial failed plan reload through the account panel.
+        let gen = app.panels.connect.account.session_generation();
+        let _ = app.panels.connect.account.plan_fetch_task();
+        let _ = app.update(Message::View(view::Message::ConnectAccount(
+            ConnectAccountMessage::PlanReloaded(None, gen, u64::MAX),
+        )));
+        assert!(app.panels.connect.account.plan_fetch_failed());
+        assert!(app.panels.global_settings.recovery_kit.plan_fetch_failed);
+        assert_eq!(
+            app.panels
+                .global_settings
+                .recovery_kit
+                .connect_copy_control(MAINNET),
+            ConnectCopyControl::Offer
+        );
+
+        // StartConnectCopy retries the failed plan request and clears the flag.
+        let task = app.update(Message::View(view::Message::Settings(
+            SettingsMessage::RecoveryKit(RecoveryKitMessage::StartConnectCopy(
+                RecoveryKitMode::Create,
+            )),
+        )));
+        assert!(app
+            .panels
+            .global_settings
+            .recovery_kit
+            .has_pending_connect_recheck());
+        assert_eq!(task.units(), 2, "list_cubes and plan retry tasks spawned");
+        assert!(!app.panels.connect.account.plan_fetch_failed());
+        assert!(!app.panels.global_settings.recovery_kit.plan_fetch_failed);
+
+        // Fail again and confirm LoadStatus also triggers a plan retry.
+        app.panels
+            .global_settings
+            .recovery_kit
+            .clear_connect_recheck();
+        let _ = app.update(Message::View(view::Message::ConnectAccount(
+            ConnectAccountMessage::PlanReloaded(None, gen, u64::MAX),
+        )));
+        assert!(app.panels.connect.account.plan_fetch_failed());
+        let task = app.update(Message::View(view::Message::Settings(
+            SettingsMessage::RecoveryKit(RecoveryKitMessage::LoadStatus),
+        )));
+        assert!(task.units() >= 1, "LoadStatus retries failed plan fetch");
+        assert!(!app.panels.connect.account.plan_fetch_failed());
+        assert!(!app.panels.global_settings.recovery_kit.plan_fetch_failed);
+    }
 }
