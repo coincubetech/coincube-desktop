@@ -42,6 +42,25 @@ impl App {
                     },
                 )
             });
+        // The Connect copy's slot check reads the plan as it is now.
+        self.panels.global_settings.recovery_kit.plan_kit_limit =
+            self.panels.connect.account.connect_kit_limit();
+        // A delayed `list_cubes()` answer must never open the Recovery Kit
+        // wizard over another active own-screen flow (such as Recovery Phrase
+        // or Vault Descriptor); drop any pending recheck while letting the
+        // answer still refresh the row's cached Cubes.
+        if matches!(msg, view::RecoveryKitMessage::ConnectCubesLoaded(..))
+            && self
+                .panels
+                .global_settings
+                .active_own_screen_flow()
+                .is_some()
+        {
+            self.panels
+                .global_settings
+                .recovery_kit
+                .clear_connect_recheck();
+        }
         crate::app::state::settings::recovery_kit::update_with_imported(
             &mut self.panels.global_settings.recovery_kit,
             msg,
@@ -61,6 +80,12 @@ impl App {
         &mut self,
         msg: view::VaultDescriptorMessage,
     ) -> Task<Message> {
+        if matches!(msg, view::VaultDescriptorMessage::Start) {
+            self.panels
+                .global_settings
+                .recovery_kit
+                .clear_connect_recheck();
+        }
         crate::app::state::settings::vault_descriptor::update(
             &mut self.panels.global_settings.vault_descriptor,
             msg,

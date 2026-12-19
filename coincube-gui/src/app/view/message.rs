@@ -1127,7 +1127,9 @@ pub enum RecoveryKitMessage {
     ),
     /// User clicked the card CTA — enter the wizard in the given
     /// mode. Kicks off PIN entry for mnemonic cubes or jumps
-    /// straight to password entry for passkey cubes.
+    /// straight to password entry for passkey cubes. A Cube with a kit on
+    /// Connect updates that kit; any other Cube makes a kit file, which
+    /// needs nothing from Connect (CDSK-13).
     Start(RecoveryKitMode),
     /// User hit "Cancel" or back-arrow inside the wizard — drop
     /// transient state (PIN, password, decrypted mnemonic) and
@@ -1208,6 +1210,28 @@ pub enum RecoveryKitMessage {
     /// handler can tell whether the password kit was already torn down before
     /// the failure and drop the now-stale local fingerprint slot accordingly.
     RemoveResult(Result<(), RemoveFailure>),
+    /// "Save to Connect…" on the Recovery Kit row (CDSK-13). Re-reads the
+    /// account's Cubes and re-checks the plan's Connect kit slot before the
+    /// wizard opens in the given mode.
+    StartConnectCopy(RecoveryKitMode),
+    /// Async result of `list_cubes()`, reduced to what the Connect kit slot
+    /// check reads. The generation drops answers a newer load replaced.
+    ConnectCubesLoaded(
+        Result<Vec<crate::app::state::settings::recovery_kit::ConnectCubeKit>, String>,
+        u64,
+    ),
+    /// Connect refused the upload with 403 `RECOVERY_KIT_LIMIT_REACHED`: no
+    /// Connect kit slot is free on this network for the plan.
+    UploadLimitReached,
+    /// The kit file's seal finished (CDSK-13): the sealed kit and the
+    /// fingerprint of the wallet descriptor it holds, if any. The generation
+    /// drops the answer of a flow that was cancelled or replaced.
+    KitFileSealed(
+        u64,
+        Result<(Box<crate::services::recovery::PackedKit>, Option<String>), String>,
+    ),
+    /// The kit file step: "Save kit file…" and the save's answer.
+    KitFile(crate::home::kit_step::KitFlowMessage),
 }
 
 /// Failure payload from the removal flow ([`remove_backups`]). The password
@@ -1356,6 +1380,20 @@ impl std::fmt::Debug for RecoveryKitMessage {
             Self::Remove => write!(f, "Remove"),
             Self::ConfirmRemove => write!(f, "ConfirmRemove"),
             Self::RemoveResult(r) => f.debug_tuple("RemoveResult").field(r).finish(),
+            Self::StartConnectCopy(m) => f.debug_tuple("StartConnectCopy").field(m).finish(),
+            Self::ConnectCubesLoaded(r, generation) => f
+                .debug_tuple("ConnectCubesLoaded")
+                .field(r)
+                .field(generation)
+                .finish(),
+            Self::UploadLimitReached => write!(f, "UploadLimitReached"),
+            // A sealed kit is ciphertext, but nothing needs it in a log.
+            Self::KitFileSealed(generation, r) => f
+                .debug_tuple("KitFileSealed")
+                .field(generation)
+                .field(&r.as_ref().map(|_| "<sealed>"))
+                .finish(),
+            Self::KitFile(m) => f.debug_tuple("KitFile").field(m).finish(),
         }
     }
 }

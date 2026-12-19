@@ -7249,6 +7249,10 @@ impl App {
         if let Some(panel) = self.panels.split_hub.as_mut() {
             panel.drop_stale_error(&self.cache);
         }
+        // The Recovery Kit row's Connect copy reads the plan as it is now,
+        // also when the plan loads after the kit's status did (CDSK-13).
+        self.panels.global_settings.recovery_kit.plan_kit_limit =
+            self.panels.connect.account.connect_kit_limit();
         task
     }
 
