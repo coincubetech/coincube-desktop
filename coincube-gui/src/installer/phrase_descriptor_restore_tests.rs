@@ -1857,7 +1857,15 @@ fn failed_install_cleanup_clears_orphan_marker_and_preserves_seeds_when_wallet_d
     let mut inst_a = installer(&root);
     enter_phrase(&mut inst_a);
     let cube_id_a = inst_a.context.cube_id.clone().unwrap();
-    record_pending_restore_files(&root, chain, &signer, &cube_id_a, vec![]).unwrap();
+    record_pending_restore_files(
+        &root,
+        chain,
+        &signer,
+        &cube_id_a,
+        &inst_a.context.restore_attempt_id,
+        vec![],
+    )
+    .unwrap();
     assert!(mnemonic_entries(&root, chain).is_empty());
     assert!(phrase_descriptor::read_pending_restore(&root, chain, fp)
         .unwrap()
@@ -1916,6 +1924,196 @@ fn failed_install_cleanup_clears_orphan_marker_and_preserves_seeds_when_wallet_d
             .is_none(),
         "pending-restore marker must be cleared after pending seed files are removed"
     );
+}
+
+#[test]
+fn staged_new_seed_file_write_never_leaves_partial_target_or_overwrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+    let folder =
+        coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(root.path(), chain);
+    let filename = coincube_core::signer::MnemonicFileName {
+        fingerprint: fp,
+        descriptor_info: None,
+    }
+    .to_string();
+    let target = folder.join(&filename);
+
+    // Injected staging failure must leave neither the target nor any temp file.
+    let err = store_new_seed_file_atomically_with_writer(
+        &target,
+        &signer,
+        PIN,
+        "cube-atomic",
+        None,
+        |file, _| {
+            use std::io::Write;
+            let _ = file.write_all(b"partial");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "injected disk full",
+            ))
+        },
+    )
+    .expect_err("injected write failure must propagate");
+    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+    assert!(
+        !target.exists(),
+        "failed write must not publish target file"
+    );
+    assert!(
+        mnemonic_entries(&root, chain).is_empty(),
+        "failed write must clean up staged temp files"
+    );
+
+    // Normal atomic write publishes the encrypted seed and cleans up temp files.
+    store_new_seed_file_atomically(&target, &signer, PIN, "cube-atomic", None).unwrap();
+    let original_bytes = std::fs::read(&target).unwrap();
+    assert_eq!(mnemonic_entries(&root, chain), vec![target.clone()]);
+
+    // Existing target must never be overwritten.
+    let exists_err = store_new_seed_file_atomically(&target, &signer, PIN, "cube-atomic", None)
+        .expect_err("existing seed file must return AlreadyExists");
+    assert_eq!(exists_err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&target).unwrap(), original_bytes);
+    assert_eq!(mnemonic_entries(&root, chain), vec![target]);
+}
+
+#[test]
+fn failed_install_cleanup_does_not_remove_newer_attempt_for_same_cube() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let fixture = single_key_vault(Network::Bitcoin);
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+
+    let mut inst_a = installer(&root);
+    enter_phrase(&mut inst_a);
+    let shared_cube_id = inst_a.context.cube_id.clone().unwrap();
+
+    let mut inst_b = installer(&root);
+    enter_phrase(&mut inst_b);
+    inst_b.context.cube_id = Some(shared_cube_id.clone());
+    enter_descriptor(&mut inst_b, &fixture.to_string());
+    enter_pin(&mut inst_b);
+    assert_ne!(
+        inst_a.context.restore_attempt_id,
+        inst_b.context.restore_attempt_id
+    );
+
+    // Case 1: Attempt B has already written its marker before any seed file exists.
+    // Attempt A's delayed cleanup must leave Attempt B's marker intact.
+    record_pending_restore_files(
+        &root,
+        chain,
+        &signer,
+        &shared_cube_id,
+        &inst_b.context.restore_attempt_id,
+        vec![],
+    )
+    .unwrap();
+    cleanup_failed_pending_restore(&inst_a.context, &signer, true);
+    let marker = phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .expect("Attempt A must not clear Attempt B's orphan marker");
+    assert_eq!(
+        marker.attempt_id.as_deref(),
+        Some(inst_b.context.restore_attempt_id.as_str())
+    );
+
+    // Case 2: Attempt B persists its seed files + marker for the same Cube id.
+    let wallet_id = WalletId::generate(&fixture);
+    persist_recovered_signer_with_secret_loader(
+        &inst_b.context,
+        &signer,
+        &wallet_id,
+        chain,
+        || Ok(None),
+    )
+    .unwrap();
+    assert_eq!(mnemonic_entries(&root, chain).len(), 2);
+
+    // Attempt A fails later and tries to clean up with the same cube_id and signer.
+    cleanup_failed_pending_restore(&inst_a.context, &signer, true);
+    assert_eq!(
+        mnemonic_entries(&root, chain).len(),
+        2,
+        "Attempt A must not remove Attempt B's pending seed files"
+    );
+    let marker = phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .expect("Attempt A must not clear Attempt B's pending-restore marker");
+    assert_eq!(
+        marker.attempt_id.as_deref(),
+        Some(inst_b.context.restore_attempt_id.as_str())
+    );
+
+    // Attempt B itself can still clean up its own files and marker.
+    cleanup_failed_pending_restore(&inst_b.context, &signer, true);
+    assert!(mnemonic_entries(&root, chain).is_empty());
+    assert!(phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn pending_restore_marker_uses_v2_and_cleans_up_legacy_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let network_dir = root.network_directory(chain);
+    network_dir.init().unwrap();
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+
+    let v2_path = phrase_descriptor::pending_restore_path(&network_dir, fp);
+    let legacy_path = phrase_descriptor::legacy_pending_restore_path(&network_dir, fp);
+    assert_ne!(v2_path, legacy_path);
+
+    // Pre-existing legacy marker without attempt_id stays readable on upgrade.
+    let legacy_json = serde_json::json!({
+        "cube_id": "cube-legacy",
+        "fingerprint": fp.to_string(),
+        "master_pubkey_sha256": phrase_descriptor::master_pubkey_sha256(&signer),
+        "mnemonic_files": ["seed.txt"],
+    });
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    let read_legacy = phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .expect("legacy pending-restore marker must remain readable");
+    assert_eq!(read_legacy.cube_id, "cube-legacy");
+    assert!(read_legacy.attempt_id.is_none());
+
+    // Writing a new marker writes v2 and removes the legacy marker so an older
+    // desktop cannot resume and delete the standalone master seed.
+    let v2_record = phrase_descriptor::PendingRestoreSeed {
+        cube_id: "cube-v2".to_owned(),
+        attempt_id: Some("attempt-v2".to_owned()),
+        fingerprint: fp.to_string(),
+        master_pubkey_sha256: phrase_descriptor::master_pubkey_sha256(&signer),
+        mnemonic_files: vec!["seed.txt".to_owned()],
+    };
+    phrase_descriptor::write_pending_restore(&root, chain, fp, &v2_record).unwrap();
+    assert!(v2_path.exists(), "v2 marker must be written");
+    assert!(
+        !legacy_path.exists(),
+        "writing v2 marker must remove legacy marker"
+    );
+    let read_v2 = phrase_descriptor::read_pending_restore(&root, chain, fp)
+        .unwrap()
+        .expect("v2 pending-restore marker must be readable");
+    assert_eq!(read_v2.cube_id, "cube-v2");
+    assert_eq!(read_v2.attempt_id.as_deref(), Some("attempt-v2"));
+
+    // Clear removes both v2 and legacy paths.
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    phrase_descriptor::clear_pending_restore(&root, chain, fp);
+    assert!(!v2_path.exists());
+    assert!(!legacy_path.exists());
 }
 
 #[tokio::test]

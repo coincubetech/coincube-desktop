@@ -1922,6 +1922,8 @@ impl Installer {
         // proposal may have partial durable state: preserve it and its
         // tombstone for inspection rather than guessing at rollback.
         let mut wallet_cleanup_ok = true;
+        #[cfg(feature = "mcp-proposals")]
+        let mut release_creation_lease = false;
         if let Some(wallet_id) = wallet_id.as_ref().filter(|_| may_cleanup) {
             let network_directory = self
                 .context
@@ -1946,17 +1948,21 @@ impl Installer {
                 );
                 #[cfg(feature = "mcp-proposals")]
                 {
-                    // Keep the shared lease during cleanup. Ordinary
-                    // native setup may retry the same Context afterward.
-                    if let Ok(mut lease) = self.context.creation_lease.lock() {
-                        lease.take();
-                    }
+                    release_creation_lease = true;
                 }
             }
         }
         if may_cleanup {
             if let Some(signer) = &self.context.recovered_signer {
                 cleanup_failed_pending_restore(&self.context, signer, wallet_cleanup_ok);
+            }
+        }
+        #[cfg(feature = "mcp-proposals")]
+        if release_creation_lease {
+            // Keep the shared lease until both wallet and pending-restore
+            // cleanup complete. Ordinary native setup may retry the same Context afterward.
+            if let Ok(mut lease) = self.context.creation_lease.lock() {
+                lease.take();
             }
         }
         self.steps
@@ -2813,9 +2819,23 @@ fn cleanup_failed_pending_restore(ctx: &Context, signer: &Signer, wallet_cleanup
         }
     };
     let fingerprint = signer.fingerprint();
+    let owns_pending_marker = |record: &phrase_descriptor::PendingRestoreSeed| {
+        record.cube_id == ctx.seed_cube_id()
+            && record.attempt_id.as_deref() == Some(ctx.restore_attempt_id.as_str())
+    };
     match phrase_descriptor::inspect_existing_seed(&ctx.coincube_directory, chain, fingerprint) {
         Ok(None) => {
-            phrase_descriptor::clear_pending_restore(&ctx.coincube_directory, chain, fingerprint);
+            if let Ok(Some(record)) =
+                phrase_descriptor::read_pending_restore(&ctx.coincube_directory, chain, fingerprint)
+            {
+                if owns_pending_marker(&record) {
+                    phrase_descriptor::clear_pending_restore(
+                        &ctx.coincube_directory,
+                        chain,
+                        fingerprint,
+                    );
+                }
+            }
         }
         Ok(Some(found))
             if wallet_cleanup_ok
@@ -2829,7 +2849,7 @@ fn cleanup_failed_pending_restore(ctx: &Context, signer: &Signer, wallet_cleanup
                 signer,
                 &found,
             ) {
-                if record.cube_id == ctx.seed_cube_id() {
+                if owns_pending_marker(&record) {
                     let mut all_removed = true;
                     for path in &found.mnemonic_files {
                         allow_seed_file_overwrite(path);
@@ -3020,15 +3040,121 @@ fn replace_seed_file_atomically(
     Ok(())
 }
 
+/// Stage a new encrypted seed file in a private temporary file and publish it
+/// to `target_path` without overwriting an existing file. Any write or publish
+/// failure removes the temp file and never leaves a truncated `target_path`.
+fn store_new_seed_file_atomically(
+    target_path: &std::path::Path,
+    signer: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    store_new_seed_file_atomically_with_writer(
+        target_path,
+        signer,
+        password,
+        cube_id,
+        device_secret,
+        |file, sealed| {
+            file.write_all(sealed)?;
+            file.sync_all()
+        },
+    )
+}
+
+fn store_new_seed_file_atomically_with_writer(
+    target_path: &std::path::Path,
+    signer: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+    write_staged: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let folder = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Seed file path has no parent directory",
+        )
+    })?;
+    if !folder.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700).recursive(true).create(folder)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(folder)?;
+    }
+    match std::fs::symlink_metadata(target_path) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Seed file already exists",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let plaintext = zeroize::Zeroizing::new(signer.mnemonic().join(" "));
+    let sealed =
+        coincube_core::seed_crypt::encrypt(plaintext.as_bytes(), password, cube_id, device_secret)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    let tmp_path = folder.join(format!(".tmp-mnemonic-{}", uuid::Uuid::new_v4()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o400);
+        }
+        let mut file = options.open(&tmp_path)?;
+        write_staged(&mut file, &sealed)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let publish_res = match std::fs::hard_link(&tmp_path, target_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            match std::fs::symlink_metadata(target_path) {
+                Ok(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Seed file already exists",
+                )),
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::rename(&tmp_path, target_path)
+                }
+                Err(meta_err) => Err(meta_err),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_file(&tmp_path);
+    publish_res?;
+    coincube_core::signer::restrict_permissions(target_path)?;
+    Ok(())
+}
+
 fn record_pending_restore_files(
     coincube_directory: &CoincubeDirectory,
     chain: crate::chain::ChainId,
     signer: &Signer,
     cube_id: &str,
+    attempt_id: &str,
     tracked_files: Vec<String>,
 ) -> Result<(), Error> {
     let record = phrase_descriptor::PendingRestoreSeed {
         cube_id: cube_id.to_owned(),
+        attempt_id: Some(attempt_id.to_owned()),
         fingerprint: signer.fingerprint().to_string(),
         master_pubkey_sha256: phrase_descriptor::master_pubkey_sha256(signer),
         mnemonic_files: tracked_files,
@@ -3131,7 +3257,14 @@ fn persist_recovered_signer_with_secret_loader(
                 tracked.push(name.clone());
             }
         }
-        record_pending_restore_files(&ctx.coincube_directory, chain, signer, cube_id, tracked)?;
+        record_pending_restore_files(
+            &ctx.coincube_directory,
+            chain,
+            signer,
+            cube_id,
+            &ctx.restore_attempt_id,
+            tracked,
+        )?;
     }
 
     if existing.paths.contains(&vault_seed_path) {
@@ -3143,17 +3276,14 @@ fn persist_recovered_signer_with_secret_loader(
             device_secret.as_ref(),
         )?;
     } else {
-        signer
-            .store_encrypted_for_chain(
-                &ctx.coincube_directory,
-                chain,
-                &wallet_id.descriptor_checksum,
-                timestamp,
-                password.as_str(),
-                cube_id,
-                device_secret.as_ref(),
-            )
-            .map_err(|e| Error::Unexpected(format!("Failed to store encrypted mnemonic: {}", e)))?;
+        store_new_seed_file_atomically(
+            &vault_seed_path,
+            signer,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+        )
+        .map_err(|e| Error::Unexpected(format!("Failed to store encrypted mnemonic: {}", e)))?;
     }
 
     if let Some(path) = &master_seed_path {
@@ -3201,6 +3331,7 @@ fn persist_recovered_signer_with_secret_loader(
             chain,
             signer,
             cube_id,
+            &ctx.restore_attempt_id,
             owned_seed_names,
         )?;
     }
@@ -3219,34 +3350,27 @@ pub(crate) fn persist_cube_master_seed(
     cube_id: &str,
     device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
 ) -> Result<(), Error> {
-    match signer.store_encrypted_seed_only_for_chain(
-        coincube_directory,
+    let filename = coincube_core::signer::MnemonicFileName {
+        fingerprint: signer.fingerprint(),
+        descriptor_info: None,
+    };
+    let path = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
+        coincube_directory.path(),
         chain,
-        password,
-        cube_id,
-        device_secret,
-    ) {
+    )
+    .join(filename.to_string());
+    match store_new_seed_file_atomically(&path, signer, password, cube_id, device_secret) {
         Ok(()) => Ok(()),
-        Err(coincube_core::signer::SignerError::MnemonicStorage(ref error))
-            if error.kind() == std::io::ErrorKind::AlreadyExists =>
-        {
-            let filename = coincube_core::signer::MnemonicFileName {
-                fingerprint: signer.fingerprint(),
-                descriptor_info: None,
-            };
-            let path = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
-                coincube_directory.path(),
-                chain,
-            )
-            .join(filename.to_string());
-            let bytes = std::fs::read(path).map_err(|e| {
-                Error::Unexpected(format!("Failed to read existing Cube master seed: {e}"))
+        Err(ref error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                Error::Unexpected(format!("Failed to read existing Cube master seed: {}", e))
             })?;
             let plaintext =
                 coincube_core::seed_crypt::decrypt_with(&bytes, password, cube_id, device_secret)
                     .map_err(|e| {
                     Error::Unexpected(format!(
-                        "Existing seed file conflicted with unlock credentials: {e}"
+                        "Existing seed file conflicted with unlock credentials: {}",
+                        e
                     ))
                 })?;
             let expected = zeroize::Zeroizing::new(signer.mnemonic().join(" "));
@@ -3258,7 +3382,8 @@ pub(crate) fn persist_cube_master_seed(
             Ok(())
         }
         Err(error) => Err(Error::Unexpected(format!(
-            "Failed to store Cube master seed: {error}"
+            "Failed to store Cube master seed: {}",
+            error
         ))),
     }
 }
@@ -3316,7 +3441,14 @@ fn persist_no_descriptor_install(ctx: &Context) -> Result<(), Error> {
         if !tracked.iter().any(|n| n == &target_name) {
             tracked.push(target_name.clone());
         }
-        record_pending_restore_files(&ctx.coincube_directory, chain, recovered, cube_id, tracked)?;
+        record_pending_restore_files(
+            &ctx.coincube_directory,
+            chain,
+            recovered,
+            cube_id,
+            &ctx.restore_attempt_id,
+            tracked,
+        )?;
     }
 
     if existing.resumed_pending && existing.paths.iter().any(|p| p == &target_path) {
@@ -3360,6 +3492,7 @@ fn persist_no_descriptor_install(ctx: &Context) -> Result<(), Error> {
             chain,
             recovered,
             cube_id,
+            &ctx.restore_attempt_id,
             vec![target_name],
         )?;
     }
