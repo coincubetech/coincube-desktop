@@ -2069,18 +2069,20 @@ impl ConnectAccountPanel {
     }
 
     /// The plan's Connect kit limit per network for a new kit (CDSK-13),
-    /// `None` until the plan loads. A lapsed plan counts as Free (0). A paid
-    /// tier whose entitlements omit the limit reads its published one (Pro
-    /// 3, Estate 10), as Billing does. Connect still decides each upload.
+    /// `None` until the plan loads. A lapsed plan counts as Free (0). When
+    /// entitlements omit the limit (`None`), a paid tier reads its published
+    /// one (Pro 3, Estate 10, others 0), as Billing does; an explicit `Some(0)`
+    /// is preserved as zero slots. Connect still decides each upload.
     pub fn connect_kit_limit(&self) -> Option<u32> {
         let plan = self.plan.as_ref()?;
         if matches!(self.plan_lifecycle(), PlanLifecycle::Expired) {
             return Some(0);
         }
         Some(match (plan.entitlements.recovery_kit_limit, plan.tier()) {
-            (0, PlanTier::Pro) => 3,
-            (0, PlanTier::Estate) => 10,
-            (limit, _) => limit,
+            (Some(limit), _) => limit,
+            (None, PlanTier::Pro) => 3,
+            (None, PlanTier::Estate) => 10,
+            (None, _) => 0,
         })
     }
 
@@ -19178,7 +19180,11 @@ mod connect_kit_limit_tests {
     use super::*;
     use crate::services::coincube::PlanEntitlements;
 
-    fn panel(tier: PlanTier, status: PlanStatus, recovery_kit_limit: u32) -> ConnectAccountPanel {
+    fn panel(
+        tier: PlanTier,
+        status: PlanStatus,
+        recovery_kit_limit: Option<u32>,
+    ) -> ConnectAccountPanel {
         let mut panel = ConnectAccountPanel::new();
         panel.plan = Some(ConnectPlan {
             plan: tier,
@@ -19206,25 +19212,55 @@ mod connect_kit_limit_tests {
     fn connect_kit_limit_reads_the_plan_and_counts_lapsed_as_free() {
         assert_eq!(ConnectAccountPanel::new().connect_kit_limit(), None);
         assert_eq!(
-            panel(PlanTier::Free, PlanStatus::Active, 0).connect_kit_limit(),
+            panel(PlanTier::Free, PlanStatus::Active, Some(0)).connect_kit_limit(),
             Some(0)
         );
         assert_eq!(
-            panel(PlanTier::Pro, PlanStatus::Active, 3).connect_kit_limit(),
+            panel(PlanTier::Free, PlanStatus::Active, None).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, Some(3)).connect_kit_limit(),
             Some(3)
         );
         assert_eq!(
-            panel(PlanTier::Estate, PlanStatus::Active, 10).connect_kit_limit(),
+            panel(PlanTier::Estate, PlanStatus::Active, Some(10)).connect_kit_limit(),
             Some(10)
         );
         // Entitlements that omit the limit read the tier's published one.
         assert_eq!(
-            panel(PlanTier::Pro, PlanStatus::Active, 0).connect_kit_limit(),
+            panel(PlanTier::Pro, PlanStatus::Active, None).connect_kit_limit(),
             Some(3)
+        );
+        assert_eq!(
+            panel(PlanTier::Estate, PlanStatus::Active, None).connect_kit_limit(),
+            Some(10)
+        );
+        // Explicit zero is preserved rather than replaced by a tier default.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, Some(0)).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Estate, PlanStatus::Active, Some(0)).connect_kit_limit(),
+            Some(0)
+        );
+        // Non-default positive limits are preserved verbatim.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, Some(5)).connect_kit_limit(),
+            Some(5)
+        );
+        assert_eq!(
+            panel(PlanTier::Free, PlanStatus::Active, Some(2)).connect_kit_limit(),
+            Some(2)
         );
         // Past due with no grace: the plan lapsed, so new kits get Free's 0.
         assert_eq!(
-            panel(PlanTier::Pro, PlanStatus::PastDue, 3).connect_kit_limit(),
+            panel(PlanTier::Pro, PlanStatus::PastDue, Some(3)).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::PastDue, None).connect_kit_limit(),
             Some(0)
         );
     }

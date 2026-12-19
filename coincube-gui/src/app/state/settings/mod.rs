@@ -811,7 +811,7 @@ mod connect_recheck_invalidation_tests {
             status: PlanStatus::Active,
             renewal_at: None,
             entitlements: PlanEntitlements {
-                recovery_kit_limit: 3,
+                recovery_kit_limit: Some(3),
                 ..PlanEntitlements::default()
             },
             billing_cycle: None,
