@@ -124,8 +124,12 @@ Page wiring, driven through stand-in DOM objects (no browser)
   ok    Checking fixture stays selected without auto-advancing; Check for updates uses a timer that select or Next event cancels
   ok    page live region announces waiting status when verification finishes during an operation, and Next event hides the Updated toast
 
+Late review findings on PR #390 (CDSK-85)
+  ok    TestLateFinding1: selecting manual leaves ui.state==='manual' with no auto-advance; only check starts the 1.6s timer
+  ok    TestLateFinding2: stage announces staged+status when blocked by an operation and ready text only when state stays ready
+
 Spec sections
   ok    README records placement, platform guidance, proposals and open questions
   ok    signature scheme is not hardcoded to Ed25519 outside Open questions
 
-All 102 checks passed.
+All 104 checks passed.
