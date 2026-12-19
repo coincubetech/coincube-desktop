@@ -39,7 +39,11 @@ use super::escrow::{
 use crate::services::coincube::{
     CoincubeClient, CoincubeError, InheritanceEnvelopeWire, RecoveryKitRecipient,
 };
-use crate::services::connect::crypto::{resolve_key_xpub, CubeEncryptionKey, KeyResolveError};
+use crate::services::connect::crypto::{
+    owner_self_key_code, resolve_key_xpub, ConnectKeyRow, CubeEncryptionKey, KeyResolveError,
+    VerificationCode,
+};
+use coincube_core::miniscript::bitcoin::bip32::Xpub;
 
 /// Errors from owner self-recovery detection + sealing.
 #[derive(Debug)]
@@ -56,6 +60,12 @@ pub enum OwnerSelfError {
     /// to open it with — [`KeyResolveError::Locked`]), the row carried neither
     /// shape, or the plaintext failed validation.
     UnreadableRecipientKey(KeyResolveError),
+    /// The recipient row carried only a plaintext xpub, no envelope sealed to
+    /// this Cube's key (CDSK-79 D1). The owner-self key is attached to the
+    /// Cube, so an honest server always serves an envelope for it; a bare
+    /// plaintext column is either a legacy row or a substitution, and the seed
+    /// is never sealed to it.
+    RecipientKeyNotBlinded,
     /// A `seed_json`/tier mismatch: the recipient's tier wants the seed but the
     /// caller didn't supply it (or vice-versa).
     TierMismatch,
@@ -92,6 +102,11 @@ impl std::fmt::Display for OwnerSelfError {
                 "Your phone recovery key is unreadable ({}). Create the recovery key again in \
                  COINCUBE Mobile, then check again.",
                 e
+            ),
+            Self::RecipientKeyNotBlinded => write!(
+                f,
+                "Your phone recovery key was sent without its encryption, so it can't be \
+                 trusted. Create the recovery key again in COINCUBE Mobile, then check again."
             ),
             Self::TierMismatch => write!(
                 f,
@@ -140,6 +155,139 @@ pub async fn find_owner_self_recipient(
     rows.into_iter()
         .find(|r| r.is_owner_self())
         .ok_or(OwnerSelfError::NoRecipient)
+}
+
+/// An `owner-self` recipient resolved to a concrete key, ready for the owner
+/// to check against their phone before anything is sealed to it (CDSK-79 D1).
+///
+/// Connect relays this key and its tier. It also holds the Cube encryption
+/// pubkey, so it could mint a valid envelope for an xpub of its own: the
+/// envelope proves nothing about *who* chose the key. What anchors it is
+/// [`Self::code`], a short verification code the phone shows for its own
+/// key, compared by the owner, and afterwards [`Self::pin_digest`], which the
+/// Desktop stores so later re-seals to the same key skip the comparison.
+#[derive(Clone)]
+pub struct ResolvedOwnerSelf {
+    pub key_id: u64,
+    pub xpub: Xpub,
+    pub account_derivation: String,
+    /// Whether the recipient's registered tier escrows the master seed. Reported
+    /// by Connect, so the owner confirms it on the verification screen.
+    pub includes_seed: bool,
+    pub code: VerificationCode,
+}
+
+impl ResolvedOwnerSelf {
+    /// Hex SHA-256 of the xpub's 78-byte BIP32 serialisation: what the local
+    /// pin stores (no plaintext xpub at rest).
+    pub fn pin_digest(&self) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(self.xpub.encode()))
+    }
+}
+
+impl std::fmt::Debug for ResolvedOwnerSelf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedOwnerSelf")
+            .field("key_id", &self.key_id)
+            .field("includes_seed", &self.includes_seed)
+            .field("code", &self.code.as_str())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Turn the registered `owner-self` row into a [`ResolvedOwnerSelf`]: role
+/// check, a key present, an **envelope** (a plaintext-only row is refused with
+/// [`OwnerSelfError::RecipientKeyNotBlinded`]), a well-formed derivation, and
+/// an xpub that opens under this Cube's key and matches the Cube's network.
+pub fn resolve_owner_self_recipient(
+    recipient: &RecoveryKitRecipient,
+    cube_id: u64,
+    cube_enc_key: Option<&CubeEncryptionKey>,
+    network: Network,
+) -> Result<ResolvedOwnerSelf, OwnerSelfError> {
+    // Defense in depth: only ever seal the owner's recovery material — which
+    // includes the master seed — to the cube's own `owner-self` recovery key.
+    if !recipient.is_owner_self() {
+        return Err(OwnerSelfError::NoRecipient);
+    }
+    let key = recipient
+        .key
+        .as_ref()
+        .ok_or(OwnerSelfError::RecipientMissingKey)?;
+    // CC-DESK-002 fail-fast, before any envelope is opened: a malformed
+    // derivation path is the *row's* problem and is reported as such.
+    validate_account_derivation(&key.derivation_path).map_err(|_| {
+        OwnerSelfError::Escrow(EscrowError::BadKeyholderDerivation {
+            key_id: key.id,
+            path: key.derivation_path.clone(),
+        })
+    })?;
+    if key.envelope().is_none() {
+        // A row with neither shape keeps its existing "unreadable" report.
+        if key.plaintext_xpub().is_empty() {
+            return Err(OwnerSelfError::UnreadableRecipientKey(
+                KeyResolveError::Missing,
+            ));
+        }
+        return Err(OwnerSelfError::RecipientKeyNotBlinded);
+    }
+    let xpub = resolve_key_xpub(key, cube_enc_key, cube_id, network)
+        .map_err(OwnerSelfError::UnreadableRecipientKey)?;
+    Ok(ResolvedOwnerSelf {
+        key_id: key.id,
+        code: owner_self_key_code(&xpub),
+        xpub,
+        account_derivation: key.derivation_path.clone(),
+        includes_seed: recipient.tier.map(|t| t.includes_seed()).unwrap_or(false),
+    })
+}
+
+/// Build the owner-self envelope set for a key the owner has already checked
+/// (see [`ResolvedOwnerSelf`]). `seed_json` must be `Some` iff
+/// `resolved.includes_seed`.
+pub fn build_owner_self_envelope_set_resolved(
+    resolved: &ResolvedOwnerSelf,
+    cube_id: u64,
+    descriptor_json: Option<&[u8]>,
+    seed_json: Option<&[u8]>,
+) -> Result<Vec<InheritanceEnvelopeWire>, OwnerSelfError> {
+    if resolved.includes_seed != seed_json.is_some() {
+        return Err(OwnerSelfError::TierMismatch);
+    }
+    if descriptor_json.is_none() && seed_json.is_none() {
+        return Err(OwnerSelfError::NothingToSeal);
+    }
+    let khs = [KeyholderXpub {
+        key_id: resolved.key_id,
+        xpub: resolved.xpub,
+        account_derivation: resolved.account_derivation.clone(),
+    }];
+    build_escrow_set_parts(&khs, cube_id, descriptor_json, seed_json)
+        .map_err(OwnerSelfError::Escrow)
+}
+
+/// Seal to an owner-checked [`ResolvedOwnerSelf`] and upload. The seed buffer
+/// is wiped as soon as it is sealed, before the upload await.
+pub async fn seal_and_upload_owner_self_resolved(
+    client: &CoincubeClient,
+    cube_id: u64,
+    resolved: &ResolvedOwnerSelf,
+    descriptor_json: Option<&[u8]>,
+    seed_json: Option<Zeroizing<Vec<u8>>>,
+) -> Result<(), OwnerSelfError> {
+    let set = build_owner_self_envelope_set_resolved(
+        resolved,
+        cube_id,
+        descriptor_json,
+        seed_json.as_ref().map(|s| s.as_slice()),
+    )?;
+    drop(seed_json);
+    client
+        .put_recovery_kit_envelope(cube_id, set)
+        .await
+        .map_err(OwnerSelfError::Connect)?;
+    Ok(())
 }
 
 /// Build the owner-self envelope set by reusing the heir escrow builder with a
@@ -191,35 +339,14 @@ pub fn build_owner_self_envelope_set(
     if descriptor_json.is_none() && seed_json.is_none() {
         return Err(OwnerSelfError::NothingToSeal);
     }
-    let key = recipient
-        .key
-        .as_ref()
-        .ok_or(OwnerSelfError::RecipientMissingKey)?;
-    // CC-DESK-002 fail-fast, before any envelope is opened: a malformed
-    // derivation path is the *row's* problem and is reported as such
-    // (`build_escrow_set_parts` is the authoritative gate; this mirrors
-    // `keyholders_from_vault`). Running it first also keeps the resolve step
-    // from mis-reporting an empty path as an xpub depth mismatch.
-    validate_account_derivation(&key.derivation_path).map_err(|_| {
-        OwnerSelfError::Escrow(EscrowError::BadKeyholderDerivation {
-            key_id: key.id,
-            path: key.derivation_path.clone(),
-        })
-    })?;
-    // Blinding-agnostic resolve: opens the envelope with the Cube key (or
-    // accepts a legacy plaintext column) and validates the result either way.
-    // Reading `key.xpub` directly here is exactly the bug this replaces — under
-    // envelope-only serving it is empty, and `Xpub::from_str("")` surfaced as
-    // a bare "base58 encoding error".
-    let xpub = resolve_key_xpub(key, cube_enc_key, cube_id, network)
-        .map_err(OwnerSelfError::UnreadableRecipientKey)?;
-    let khs = [KeyholderXpub {
-        key_id: key.id,
-        xpub,
-        account_derivation: key.derivation_path.clone(),
-    }];
-    build_escrow_set_parts(&khs, cube_id, descriptor_json, seed_json)
-        .map_err(OwnerSelfError::Escrow)
+    // Everything about the key itself — presence, derivation, the envelope
+    // (a plaintext-only row is refused, CDSK-79 D1) and the resolved xpub —
+    // is checked in one place.
+    let mut resolved = resolve_owner_self_recipient(recipient, cube_id, cube_enc_key, network)?;
+    // The tier was checked against `seed_json` above when Connect reported
+    // one; with no tier the caller's choice stands.
+    resolved.includes_seed = seed_json.is_some();
+    build_owner_self_envelope_set_resolved(&resolved, cube_id, descriptor_json, seed_json)
 }
 
 /// Seal the owner's recovery material to their `owner-self` key and upload it
@@ -293,6 +420,29 @@ mod tests {
         OwnerKey { xpub, xpriv }
     }
 
+    /// This Cube's encryption key in the fixtures below (mainnet, like `NET`).
+    fn cube_key() -> CubeEncryptionKey {
+        let signer = MasterSigner::from_str(NET, KAT_MNEMONIC).unwrap();
+        CubeEncryptionKey::derive(&signer, NET)
+    }
+
+    /// Seal `xpub` to [`cube_key`] as the phone does at enrolment.
+    fn seal_xpub_for_cube(xpub: &Xpub, cube_id: u64, key_id: u64) -> XpubEnvelope {
+        use crate::services::connect::crypto::cube_enc_key::seal_to_cube_pubkey;
+        use coincube_core::miniscript::bitcoin::secp256k1::SecretKey;
+        let recipient = PublicKey::from_slice(&cube_key().public_key()).unwrap();
+        let eph = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        seal_to_cube_pubkey(
+            &recipient,
+            &eph,
+            &[0x22; 12],
+            cube_id,
+            key_id,
+            xpub.to_string().as_bytes(),
+        )
+        .unwrap()
+    }
+
     fn recipient(key: &OwnerKey, tier: Option<OwnerRecoveryTier>) -> RecoveryKitRecipient {
         RecoveryKitRecipient {
             id: 1,
@@ -301,8 +451,10 @@ mod tests {
             tier,
             key: Some(RecoveryRecipientKey {
                 id: 77,
-                xpub: key.xpub.to_string(),
-                xpub_envelope: None,
+                // An honest server serves the owner-self key blinded: an
+                // envelope sealed to this Cube's key, no plaintext column.
+                xpub: String::new(),
+                xpub_envelope: Some(seal_xpub_for_cube(&key.xpub, CUBE, 77)),
                 derivation_path: "m/48'/0'/0'/2'".to_string(),
             }),
         }
@@ -346,9 +498,15 @@ mod tests {
             let mut r = recipient(&key, None);
             r.key.as_mut().expect("recipient key").derivation_path = bad.to_string();
 
-            let err =
-                build_owner_self_envelope_set(&r, CUBE, None, NET, Some(&b"wsh(...)#ck"[..]), None)
-                    .expect_err("a malformed derivation path must never be sealed");
+            let err = build_owner_self_envelope_set(
+                &r,
+                CUBE,
+                Some(&cube_key()),
+                NET,
+                Some(&b"wsh(...)#ck"[..]),
+                None,
+            )
+            .expect_err("a malformed derivation path must never be sealed");
             assert!(
                 matches!(
                     err,
@@ -366,7 +524,7 @@ mod tests {
         assert!(build_owner_self_envelope_set(
             &good,
             CUBE,
-            None,
+            Some(&cube_key()),
             NET,
             Some(&b"wsh(...)#ck"[..]),
             None
@@ -398,7 +556,8 @@ mod tests {
                     "tier": "full_cube",
                     "key": {
                         "id": 77,
-                        "xpub": key.xpub.to_string(),
+                        "xpub": "",
+                        "xpubEnvelope": serde_json::to_value(seal_xpub_for_cube(&key.xpub, CUBE, 77)).unwrap(),
                         "derivationPath": "m/48'/0'/0'/2'"
                     }
                 }]
@@ -430,7 +589,7 @@ mod tests {
         let set = build_owner_self_envelope_set(
             &recipient,
             CUBE,
-            None,
+            Some(&cube_key()),
             NET,
             Some(&b"wsh(desc)#ck"[..]),
             Some(seed.as_slice()),
@@ -443,7 +602,7 @@ mod tests {
         seal_and_upload_owner_self(
             &client,
             CUBE,
-            None,
+            Some(&cube_key()),
             NET,
             &recipient,
             Some(&b"wsh(desc)#ck"[..]),
@@ -462,7 +621,8 @@ mod tests {
         let descriptor = b"wsh(or_d(multi(2,A,B),and_v(...)))#cksum";
 
         let set =
-            build_owner_self_envelope_set(&r, CUBE, None, NET, Some(descriptor), None).unwrap();
+            build_owner_self_envelope_set(&r, CUBE, Some(&cube_key()), NET, Some(descriptor), None)
+                .unwrap();
         assert_eq!(set.len(), 1);
         assert_eq!(set[0].artifact_kind, "descriptor");
         assert_eq!(set[0].keyholder_key_id, Some(77));
@@ -476,8 +636,15 @@ mod tests {
         let descriptor = b"wsh(...)#ck";
         let seed = br#"{"version":1,"mnemonic":{"phrase":"abandon ... about","language":"en"}}"#;
 
-        let set = build_owner_self_envelope_set(&r, CUBE, None, NET, Some(descriptor), Some(seed))
-            .unwrap();
+        let set = build_owner_self_envelope_set(
+            &r,
+            CUBE,
+            Some(&cube_key()),
+            NET,
+            Some(descriptor),
+            Some(seed),
+        )
+        .unwrap();
         assert_eq!(set.len(), 2);
         let seed_wire = set.iter().find(|e| e.artifact_kind == "seed").unwrap();
         assert_eq!(open(&key, seed_wire).as_slice(), seed.as_slice());
@@ -493,7 +660,8 @@ mod tests {
         let r = recipient(&key, Some(OwnerRecoveryTier::FullCube));
         let seed = br#"{"version":1,"mnemonic":{"phrase":"abandon ... about","language":"en"}}"#;
 
-        let set = build_owner_self_envelope_set(&r, CUBE, None, NET, None, Some(seed)).unwrap();
+        let set = build_owner_self_envelope_set(&r, CUBE, Some(&cube_key()), NET, None, Some(seed))
+            .unwrap();
         assert_eq!(set.len(), 1, "seed-only seals exactly one envelope");
         assert_eq!(set[0].artifact_kind, "seed");
         assert_eq!(set[0].keyholder_key_id, Some(77));
@@ -509,13 +677,13 @@ mod tests {
         let key = owner_key(b"owner-self-nothing-seed-vector-000000000000");
         let r = recipient(&key, Some(OwnerRecoveryTier::VaultOnly));
         assert!(matches!(
-            build_owner_self_envelope_set(&r, CUBE, None, NET, None, None),
+            build_owner_self_envelope_set(&r, CUBE, Some(&cube_key()), NET, None, None),
             Err(OwnerSelfError::NothingToSeal)
         ));
         // Unknown tier (older API) with nothing supplied is the same refusal.
         let r_unknown = recipient(&key, None);
         assert!(matches!(
-            build_owner_self_envelope_set(&r_unknown, CUBE, None, NET, None, None),
+            build_owner_self_envelope_set(&r_unknown, CUBE, Some(&cube_key()), NET, None, None),
             Err(OwnerSelfError::NothingToSeal)
         ));
     }
@@ -526,13 +694,20 @@ mod tests {
         // Recipient says vault-only but caller supplied a seed → reject.
         let r = recipient(&key, Some(OwnerRecoveryTier::VaultOnly));
         assert!(matches!(
-            build_owner_self_envelope_set(&r, CUBE, None, NET, Some(&b"d"[..]), Some(&b"seed"[..])),
+            build_owner_self_envelope_set(
+                &r,
+                CUBE,
+                Some(&cube_key()),
+                NET,
+                Some(&b"d"[..]),
+                Some(&b"seed"[..])
+            ),
             Err(OwnerSelfError::TierMismatch)
         ));
         // Recipient says full-cube but caller omitted the seed → reject.
         let r2 = recipient(&key, Some(OwnerRecoveryTier::FullCube));
         assert!(matches!(
-            build_owner_self_envelope_set(&r2, CUBE, None, NET, Some(&b"d"[..]), None),
+            build_owner_self_envelope_set(&r2, CUBE, Some(&cube_key()), NET, Some(&b"d"[..]), None),
             Err(OwnerSelfError::TierMismatch)
         ));
     }
@@ -547,7 +722,7 @@ mod tests {
         let r = recipient(&key, Some(OwnerRecoveryTier::FullCube));
 
         assert!(matches!(
-            build_owner_self_envelope_set(&r, CUBE, None, NET, None, None),
+            build_owner_self_envelope_set(&r, CUBE, Some(&cube_key()), NET, None, None),
             Err(OwnerSelfError::TierMismatch)
         ));
     }
@@ -560,7 +735,7 @@ mod tests {
         );
         r.key = None;
         assert!(matches!(
-            build_owner_self_envelope_set(&r, CUBE, None, NET, Some(&b"d"[..]), None),
+            build_owner_self_envelope_set(&r, CUBE, Some(&cube_key()), NET, Some(&b"d"[..]), None),
             Err(OwnerSelfError::RecipientMissingKey)
         ));
     }
@@ -575,7 +750,7 @@ mod tests {
         let mut r = recipient(&key, Some(OwnerRecoveryTier::VaultOnly));
         r.role = "heir".to_string();
         assert!(matches!(
-            build_owner_self_envelope_set(&r, CUBE, None, NET, Some(&b"d"[..]), None),
+            build_owner_self_envelope_set(&r, CUBE, Some(&cube_key()), NET, Some(&b"d"[..]), None),
             Err(OwnerSelfError::NoRecipient)
         ));
     }
@@ -602,7 +777,7 @@ mod tests {
         seal_and_upload_owner_self(
             &client,
             CUBE,
-            None,
+            Some(&cube_key()),
             NET,
             &r,
             Some(&b"wsh(desc)#ck"[..]),
@@ -774,8 +949,10 @@ mod tests {
         let key = owner_key(b"owner-self-empty-row-seed-vector-000000000000");
         let mut r = recipient(&key, Some(OwnerRecoveryTier::VaultOnly));
         r.key.as_mut().unwrap().xpub = String::new();
-        let err = build_owner_self_envelope_set(&r, CUBE, None, NET, Some(&b"d"[..]), None)
-            .expect_err("an empty row has nothing to seal to");
+        r.key.as_mut().unwrap().xpub_envelope = None;
+        let err =
+            build_owner_self_envelope_set(&r, CUBE, Some(&cube_key()), NET, Some(&b"d"[..]), None)
+                .expect_err("an empty row has nothing to seal to");
         assert!(
             matches!(
                 err,
@@ -852,5 +1029,81 @@ mod tests {
         .expect("a blinded recipient must seal and upload");
         list.assert();
         put.assert();
+    }
+
+    /// CDSK-79 D1: a row with only a plaintext xpub is refused before anything
+    /// is sealed. The owner-self key is Cube-attached, so an honest server
+    /// always serves it blinded.
+    #[test]
+    fn plaintext_only_recipient_is_refused() {
+        let key = owner_key(b"owner-self-plaintext-only-vector-00000000000");
+        let mut r = recipient(&key, Some(OwnerRecoveryTier::FullCube));
+        {
+            let k = r.key.as_mut().unwrap();
+            k.xpub = key.xpub.to_string();
+            k.xpub_envelope = None;
+        }
+        let seed = b"seed";
+        let err = build_owner_self_envelope_set(
+            &r,
+            CUBE,
+            Some(&cube_key()),
+            NET,
+            Some(&b"d"[..]),
+            Some(&seed[..]),
+        )
+        .expect_err("a plaintext-only owner-self key must not receive the seed");
+        assert!(
+            matches!(err, OwnerSelfError::RecipientKeyNotBlinded),
+            "{:?}",
+            err
+        );
+        assert!(matches!(
+            resolve_owner_self_recipient(&r, CUBE, Some(&cube_key()), NET),
+            Err(OwnerSelfError::RecipientKeyNotBlinded)
+        ));
+    }
+
+    /// The resolved recipient carries the code the phone shows for the same
+    /// xpub, and a substituted key yields a different code and pin digest:
+    /// what the owner compares is bound to the key actually sealed to.
+    #[test]
+    fn resolved_recipient_code_and_pin_follow_the_sealed_key() {
+        let honest = owner_key(b"owner-self-honest-key-vector-000000000000000");
+        let swapped = owner_key(b"owner-self-swapped-key-vector-00000000000000");
+        let r = recipient(&honest, Some(OwnerRecoveryTier::FullCube));
+        let resolved = resolve_owner_self_recipient(&r, CUBE, Some(&cube_key()), NET).unwrap();
+        assert_eq!(resolved.xpub, honest.xpub);
+        assert!(resolved.includes_seed);
+        assert_eq!(resolved.code, owner_self_key_code(&honest.xpub));
+
+        let r2 = recipient(&swapped, Some(OwnerRecoveryTier::FullCube));
+        let other = resolve_owner_self_recipient(&r2, CUBE, Some(&cube_key()), NET).unwrap();
+        assert_ne!(resolved.code, other.code);
+        assert_ne!(resolved.pin_digest(), other.pin_digest());
+
+        // The resolved builder seals to exactly that key.
+        let set = build_owner_self_envelope_set_resolved(
+            &resolved,
+            CUBE,
+            Some(&b"wsh(d)#ck"[..]),
+            Some(&b"seed"[..]),
+        )
+        .unwrap();
+        let seed_wire = set.iter().find(|e| e.artifact_kind == "seed").unwrap();
+        assert_eq!(open(&honest, seed_wire).as_slice(), b"seed");
+    }
+
+    /// The resolved builder enforces the confirmed seed choice.
+    #[test]
+    fn resolved_builder_refuses_a_seed_the_owner_did_not_confirm() {
+        let key = owner_key(b"owner-self-resolved-tier-vector-000000000000");
+        let r = recipient(&key, Some(OwnerRecoveryTier::VaultOnly));
+        let resolved = resolve_owner_self_recipient(&r, CUBE, Some(&cube_key()), NET).unwrap();
+        assert!(!resolved.includes_seed);
+        assert!(matches!(
+            build_owner_self_envelope_set_resolved(&resolved, CUBE, None, Some(&b"seed"[..])),
+            Err(OwnerSelfError::TierMismatch)
+        ));
     }
 }

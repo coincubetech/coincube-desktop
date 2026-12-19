@@ -1,7 +1,13 @@
-//! Password-strength scoring for the Cube Recovery Kit password. The
-//! plan (§2.3) gates the `Submit` action on a minimum strength of
-//! `Fair`; this module produces a `PasswordStrength` enum plus a label
-//! for the UI bar.
+//! Password-strength scoring for the Cube Recovery Kit password. Submit
+//! is gated on a minimum strength of `Strong` (zxcvbn 3) plus
+//! [`MIN_PASSWORD_LEN`] characters: the kit is an offline copy of the
+//! seed, so it must resist an offline attack. This module produces a
+//! `PasswordStrength` enum plus a label for the UI bar.
+//!
+//! zxcvbn's score is an *estimate* of guesses, not a measured entropy
+//! guarantee. Callers pass the user's own identity data through
+//! [`identity_inputs`] so a password built from the account email or the
+//! Cube name is scored down (CDSK-79 D7).
 //!
 //! Under the hood this wraps `zxcvbn` — zxcvbn's native score is 0..=4
 //! so the enum mirrors that shape. We intentionally don't expose the
@@ -105,6 +111,48 @@ pub fn score(
     (strength, hint)
 }
 
+/// The identity data an attacker holding the kit would try first: the
+/// Connect account email (whole, local part, and domain labels) and the Cube
+/// name (whole and its words). Lowercased; pieces shorter than three
+/// characters are dropped as noise.
+pub fn identity_inputs(email: Option<&str>, cube_name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |piece: &str| {
+        let piece = piece.trim().to_lowercase();
+        if piece.chars().count() >= 3 && !out.contains(&piece) {
+            out.push(piece);
+        }
+    };
+    if let Some(email) = email {
+        push(email);
+        if let Some((local, domain)) = email.split_once('@') {
+            push(local);
+            local
+                .split(|c: char| !c.is_alphanumeric())
+                .for_each(&mut push);
+            push(&local.replace(|c: char| !c.is_alphanumeric(), ""));
+            domain.split('.').for_each(&mut push);
+        }
+    }
+    push(cube_name);
+    push(&cube_name.replace(|c: char| !c.is_alphanumeric(), ""));
+    cube_name
+        .split(|c: char| !c.is_alphanumeric())
+        .for_each(&mut push);
+    out
+}
+
+/// [`score`] against [`identity_inputs`].
+pub fn score_with_identity(
+    password: &Zeroizing<String>,
+    email: Option<&str>,
+    cube_name: &str,
+) -> (PasswordStrength, Option<String>) {
+    let inputs = identity_inputs(email, cube_name);
+    let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    score(password, &refs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +201,47 @@ mod tests {
         assert!(!PasswordStrength::Fair.is_acceptable());
         assert!(PasswordStrength::Strong.is_acceptable());
         assert!(PasswordStrength::VeryStrong.is_acceptable());
+    }
+
+    #[test]
+    fn identity_inputs_split_email_and_cube_name() {
+        let inputs = identity_inputs(Some("Satoshi.Nakamoto@example.org"), "Family Savings");
+        for expected in [
+            "satoshi.nakamoto@example.org",
+            "satoshi.nakamoto",
+            "satoshi",
+            "nakamoto",
+            "example",
+            "org",
+            "family savings",
+            "family",
+            "savings",
+        ] {
+            assert!(
+                inputs.iter().any(|i| i == expected),
+                "{} missing: {:?}",
+                expected,
+                inputs
+            );
+        }
+        assert!(identity_inputs(None, "").is_empty());
+    }
+
+    /// CDSK-79 D7: a password made of the user's own email and Cube name
+    /// must not clear the floor once those are known.
+    #[test]
+    fn identity_derived_password_is_scored_down() {
+        let pw = z("satoshi.nakamoto@example.org!");
+        let (plain, _) = score(&pw, &[]);
+        let (with_id, _) =
+            score_with_identity(&pw, Some("satoshi.nakamoto@example.org"), "Family Savings");
+        assert!(with_id < plain, "{:?} -> {:?}", plain, with_id);
+        assert!(!with_id.is_acceptable(), "{:?}", with_id);
+        // The Cube name run together, plus a year, clears the floor alone.
+        let pw = z("familysavings2026");
+        assert!(score(&pw, &[]).0.is_acceptable());
+        assert!(!score_with_identity(&pw, None, "Family Savings")
+            .0
+            .is_acceptable());
     }
 }
