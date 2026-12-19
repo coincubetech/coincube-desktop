@@ -840,7 +840,7 @@ section('Page wiring, driven through stand-in DOM objects (no browser)');
    then fires the same events a click, key press or control change would. It proves the
    handlers reach the model and repaint every board; it does not lay anything out. */
 function openPage(hash){
-  const els = {}, handlers = {}, timers = [], activeTimers = new Set(), calls = { theme: null, hash: null };
+  const els = {}, handlers = {}, timers = [], timerDelays = [], activeTimers = new Set(), calls = { theme: null, hash: null };
   const el = id => els[id] || (els[id] = { id, innerHTML: '', textContent: '', style: {}, dataset: {}, classList: { toggle(){} }, querySelector(){ return null; }, getBoundingClientRect(){ return { left: 0, width: 0 }; }, focus(){} });
   el('fixtures').textContent = fixturesSrc[1];
   const page = {
@@ -850,7 +850,7 @@ function openPage(hash){
     location: { hash: hash || '' },
     history: { replaceState(a, b, h){ calls.hash = h; } },
     localStorage: { getItem(){ return null; }, setItem(){} },
-    setTimeout(f){ const id = timers.length + 1; timers.push(f); activeTimers.add(id); return id; },
+    setTimeout(f, ms){ const id = timers.length + 1; timers.push(f); timerDelays.push(ms); activeTimers.add(id); return id; },
     clearTimeout(id){ activeTimers.delete(id); }
   };
   vm.runInNewContext(scriptSrc[1], page, { filename: 'mock.html#mock-script' });
@@ -860,7 +860,7 @@ function openPage(hash){
     return t;
   };
   return {
-    el, calls, timers, activeTimers,
+    el, calls, timers, timerDelays, activeTimers,
     click: dataset => handlers.click({ target: target({ dataset }) }),
     change: props => handlers.change({ target: target(props) }),
     key: key => handlers.keydown({ key })
@@ -980,6 +980,241 @@ check('page live region announces waiting status when verification finishes duri
   assert.ok(p.el('fSet').innerHTML.includes('data-component="coincube-mcp"'), 'Component versions expands on click');
   p.click({ do: 'advance' });
   assert.ok(!p.el('fLaunch').innerHTML.includes('class="toast"') && !p.el('fCube').innerHTML.includes('class="toast"'), 'Next event hides the Updated toast');
+});
+section('Late review findings on PR #390 (CDSK-85)');
+check("TestLateFinding1: selecting manual leaves ui.state==='manual' with no auto-advance; only check starts the 1.6s timer", () => {
+  const ui = M.createUi();
+  go(ui, 'select', { state: 'manual' });
+  same(ui.rejected, false, 'model select manual accepted');
+  same(ui.state, 'manual', 'model ui.state after selecting manual');
+
+  const fromHash = openPage('#manual');
+  same(fromHash.calls.hash, '#manual', 'opening #manual leaves ui.state manual');
+  same(fromHash.el('stName').textContent, 'Checking, by hand', 'opening #manual heading');
+  assert.ok(fromHash.el('fSet').innerHTML.includes('Checking for updates…'), 'opening #manual keeps Checking board drawn');
+  same(fromHash.timers.length, 0, 'opening #manual starts no timer');
+  same(fromHash.activeTimers.size, 0, 'opening #manual leaves no active timer');
+
+  const p = openPage('');
+  const expectManualNoTimer = label => {
+    same(p.calls.hash, '#manual', label + ': ui.state stays manual');
+    same(p.el('stName').textContent, 'Checking, by hand', label + ': heading stays Checking, by hand');
+    assert.ok(p.el('rail').innerHTML.includes('data-state="manual" aria-current="true"'), label + ': rail stays on manual');
+    assert.ok(p.el('fSet').innerHTML.includes('Checking for updates…'), label + ': Checking board still drawn');
+    same(p.timers.length, 0, label + ': no timer scheduled');
+    same(p.activeTimers.size, 0, label + ': no active timer');
+  };
+
+  p.click({ state: 'manual' });
+  expectManualNoTimer('rail select manual');
+
+  p.click({ state: 'manual' });
+  expectManualNoTimer('rail re-select manual when already shown');
+
+  p.change({ id: 'pickSel', value: 'idle' });
+  p.change({ id: 'pickSel', value: 'manual' });
+  expectManualNoTimer('select dropdown manual');
+
+  /* Non-check actions and a rejected check while on manual must not schedule a timer. */
+  p.change({ name: 'win', value: 'narrow' });
+  p.change({ name: 'plat', value: 'linux' });
+  p.change({ name: 'theme', value: 'dark' });
+  p.change({ id: 'autochk', checked: false });
+  p.change({ dataset: { env: 'network' }, value: 'offline' });
+  p.change({ dataset: { env: 'release' }, value: 'none' });
+  p.change({ dataset: { race: '' }, checked: true });
+  ['toggleChip', 'backgroundCheck', 'toggleComponents', 'later', 'notNow', 'escape', 'copy', 'download', 'tryAgain', 'restart', 'check'].forEach(action => {
+    p.click({ do: action });
+  });
+  expectManualNoTimer('non-check actions and rejected check on manual');
+
+  const relaunched = openPage('#manual');
+  relaunched.click({ do: 'relaunch' });
+  same(relaunched.timers.length, 0, 'relaunch on manual starts no timer');
+  same(relaunched.activeTimers.size, 0, 'relaunch on manual leaves no active timer');
+
+  /* Selecting fixtures, background checks, and other non-check actions start no timer. */
+  fixtures.states.forEach(s => { p.click({ state: s.id }); });
+  p.click({ state: 'idle' });
+  p.click({ do: 'backgroundCheck' });
+  same(p.calls.hash, '#background', 'backgroundCheck enters background');
+  p.click({ state: 'available' });
+  p.click({ do: 'check' });
+  p.click({ do: 'download' });
+  p.click({ do: 'cancel' });
+  same(p.timers.length, 0, 'non-check actions and fixture selects start no timer');
+
+  /* Only an accepted check action schedules the 1600 ms auto-advance timer. */
+  let expectedCount = 0;
+  ['idle', 'autooff', 'updated', 'offline'].forEach(start => {
+    const release = start === 'updated' ? 'later' : 'newer';
+    p.click({ state: start });
+    p.change({ dataset: { env: 'network' }, value: 'online' });
+    p.change({ dataset: { env: 'release' }, value: release });
+    p.click({ do: 'check' });
+    expectedCount += 1;
+    same(p.calls.hash, '#manual', start + ': check enters manual');
+    same(p.timers.length, expectedCount, start + ': check schedules a timer');
+    same(p.activeTimers.size, 1, start + ': check leaves one active timer');
+    same(p.timerDelays[expectedCount - 1], 1600, start + ': check delay is 1600ms');
+
+    p.change({ dataset: { env: 'release' }, value: release });
+    same(p.timers.length, expectedCount, start + ': simulation env change schedules no new timer');
+    same(p.activeTimers.size, 1, start + ': simulation env change keeps the single active timer');
+
+    p.click({ do: 'check' });
+    same(p.timers.length, expectedCount, start + ': rejected duplicate check schedules no second timer');
+    same(p.activeTimers.size, 1, start + ': rejected duplicate check keeps the active timer');
+
+    p.activeTimers.delete(expectedCount);
+    p.timers[expectedCount - 1]();
+    same(p.calls.hash, '#available.shown', start + ': check timer advances to available');
+    same(p.timers.length, expectedCount, start + ': firing timer schedules no follow-up timer');
+    same(p.activeTimers.size, 0, start + ': no active timer after firing');
+  });
+
+  /* Manual re-check from verifyfail (with automatic checks off) also uses the 1600 ms timer. */
+  p.click({ state: 'verifyfail' });
+  p.change({ id: 'autochk', checked: false });
+  p.click({ do: 'check' });
+  expectedCount += 1;
+  same(p.timers.length, expectedCount, 'verifyfail: manual check schedules a timer');
+  same(p.activeTimers.size, 1, 'verifyfail: one active timer');
+  same(p.timerDelays[expectedCount - 1], 1600, 'verifyfail: check delay is 1600ms');
+  p.click({ state: 'manual' });
+  same(p.calls.hash, '#manual', 'verifyfail -> select manual: ui.state is manual');
+  same(p.timers.length, expectedCount, 'verifyfail -> select manual: no new timer scheduled');
+  same(p.activeTimers.size, 0, 'verifyfail -> select manual: pending timer cleared');
+
+  /* Selecting manual via rail or pickSel clears a running check timer without restarting it. */
+  [
+    ['rail', () => p.click({ state: 'manual' })],
+    ['pickSel', () => p.change({ id: 'pickSel', value: 'manual' })]
+  ].forEach(([via, pickManual]) => {
+    p.click({ state: 'idle' });
+    p.click({ do: 'check' });
+    expectedCount += 1;
+    same(p.timers.length, expectedCount, via + ': check started timer');
+    same(p.activeTimers.size, 1, via + ': timer active before select');
+    same(p.timerDelays[expectedCount - 1], 1600, via + ': check delay is 1600ms');
+    pickManual();
+    same(p.calls.hash, '#manual', via + ': ui.state stays manual');
+    same(p.timers.length, expectedCount, via + ': selecting manual schedules no new timer');
+    same(p.activeTimers.size, 0, via + ': selecting manual clears the running timer');
+  });
+
+  /* Next event (advance) also clears a pending check timer without scheduling another. */
+  p.click({ state: 'idle' });
+  p.click({ do: 'check' });
+  expectedCount += 1;
+  same(p.timers.length, expectedCount, 'advance: check started timer');
+  same(p.activeTimers.size, 1, 'advance: timer active before Next event');
+  p.click({ do: 'advance' });
+  same(p.timers.length, expectedCount, 'advance: Next event schedules no new timer');
+  same(p.activeTimers.size, 0, 'advance: Next event clears the pending timer');
+});
+check('TestLateFinding2: stage announces staged+status when blocked by an operation and ready text only when state stays ready', () => {
+  const READY_MSG = 'Update ready to install';
+  const expectedStatus = {
+    psbt: 'Waiting for signing in “Family Vault” to finish.',
+    send: 'Waiting for a payment from “Spending” to finish broadcasting.',
+    kit: 'Waiting for your Recovery Kit change to finish.'
+  };
+  same(list(Object.keys(fixtures.operations)), list(Object.keys(expectedStatus)), 'covered operations');
+
+  /* Spy on every assignment to ui.announce so an intermediate announcement cannot hide behind the last. */
+  const heard = ui => {
+    const log = []; let cur = ui.announce;
+    Object.defineProperty(ui, 'announce', {
+      get(){ return cur; },
+      set(v){ cur = v; if (v) log.push(v.level + ': ' + v.text); },
+      enumerable: true, configurable: true
+    });
+    return log;
+  };
+
+  Object.entries(expectedStatus).forEach(([op, status]) => {
+    const want = 'Update staged. ' + status;
+    same(fixtures.operations[op].status, status, op + ' fixture status');
+
+    const ui = at('verifying', { verify: 'pass', op });
+    const log = heard(ui);
+    const beforeN = ui.announce.n;
+    go(ui, 'advance');
+    same(ui.rejected, false, op + ': stage accepted');
+    same(ui.state, 'blocked', op + ': state is blocked');
+    same(M.fixtureId(ui), 'blocked.' + op, op + ': fixture id');
+    same(ui.file, 'staged', op + ': file is staged');
+    same(d(ui).status, status, op + ': announced status matches screen status');
+    same(d(ui).primary.disabled, true, op + ': Restart to update disabled');
+    same(ui.announce.n, beforeN + 1, op + ': exactly one announcement (no prior ready message)');
+    same(list(log), list(['polite: ' + want]), op + ': recorded announcements made by stage');
+    same(ui.announce.level, 'polite', op + ': announcement level');
+    same(ui.announce.text, want, op + ': announcement text');
+    assert.notStrictEqual(ui.announce.text, READY_MSG, op + ': must not announce ready text while blocked');
+
+    /* Leaving blocked later announces that restart is possible, never the ready text. */
+    env(ui, 'op', 'none');
+    same(ui.state, 'ready', op + ': ready when operation ends');
+    same(list(log.slice(1)), list(['polite: You can restart to update now.']), op + ': unblock announcement');
+    assert.ok(!log.includes('polite: ' + READY_MSG), op + ': ready text never announced while held or unblocked');
+
+    /* Operation starting during download yields the same single blocked announcement at staging. */
+    const dl = at('downloading');
+    const dlLog = heard(dl);
+    env(dl, 'op', op);
+    go(dl, 'advance');
+    same(dl.state, 'verifying', op + ': download finished');
+    dlLog.length = 0;
+    go(dl, 'advance');
+    same(dl.state, 'blocked', op + ': blocked when operation began during download');
+    same(list(dlLog), list(['polite: ' + want]), op + ': single blocked announcement after download');
+
+    /* When opRace hides the operation at staging time, state stays ready and ready text fires. */
+    const race = at('verifying', { verify: 'pass', op, opRace: true });
+    const raceLog = heard(race);
+    const raceBeforeN = race.announce.n;
+    go(race, 'advance');
+    same(race.state, 'ready', op + ' opRace: state stays ready');
+    same(race.announce.n, raceBeforeN + 1, op + ' opRace: exactly one announcement');
+    same(list(raceLog), list(['polite: ' + READY_MSG]), op + ' opRace: ready announcement fires when state stays ready');
+
+    const p = openPage('#verifying');
+    p.change({ dataset: { env: 'op' }, value: op });
+    p.click({ do: 'advance' });
+    same(p.calls.hash, '#blocked.' + op, op + ' page: hash is blocked');
+    same(p.el('stName').textContent, 'Restart refused', op + ' page: heading is Restart refused');
+    same(p.el('live').textContent, want, op + ' page: polite live region text');
+    same(p.el('alert').textContent, '', op + ' page: assertive region untouched');
+  });
+
+  /* Ready announcement fires when stage() leaves ui.state==='ready' (no running operation). */
+  const clear = at('verifying', { verify: 'pass', op: 'none' });
+  const clearLog = heard(clear);
+  const clearBeforeN = clear.announce.n;
+  go(clear, 'advance');
+  same(clear.state, 'ready', 'no op: state stays ready');
+  same(clear.file, 'staged', 'no op: file is staged');
+  same(clear.announce.n, clearBeforeN + 1, 'no op: exactly one announcement');
+  same(list(clearLog), list(['polite: ' + READY_MSG]), 'no op: recorded ready announcement');
+  same(clear.announce.level, 'polite', 'no op: announcement level');
+  same(clear.announce.text, READY_MSG, 'no op: ready announcement text');
+
+  const pClear = openPage('#verifying');
+  pClear.click({ do: 'advance' });
+  same(pClear.calls.hash, '#ready', 'no op page: hash is ready');
+  same(pClear.el('live').textContent, READY_MSG, 'no op page: polite live region gets ready text');
+  same(pClear.el('alert').textContent, '', 'no op page: assertive region untouched');
+
+  /* Failed verification does not stay ready and must not announce the ready text. */
+  ['signature', 'checksum'].forEach(kind => {
+    const fail = at('verifying', { verify: kind, op: 'none' });
+    const failLog = heard(fail);
+    go(fail, 'advance');
+    same(fail.state, 'verifyfail', kind + ': state is verifyfail');
+    assert.ok(!failLog.includes('polite: ' + READY_MSG), kind + ': must not announce ready text');
+    assert.notStrictEqual(fail.announce.text, READY_MSG, kind + ': final announcement must not be ready text');
+  });
 });
 
 section('Spec sections');
