@@ -32,7 +32,8 @@ pub use owner::{
     EscrowAdmission, OwnerEscrowError,
 };
 pub use owner_self::{
-    build_owner_self_envelope_set, find_owner_self_recipient, seal_and_upload_owner_self,
-    OwnerSelfError,
+    build_owner_self_envelope_set, build_owner_self_envelope_set_resolved,
+    find_owner_self_recipient, resolve_owner_self_recipient, seal_and_upload_owner_self,
+    seal_and_upload_owner_self_resolved, OwnerSelfError, ResolvedOwnerSelf,
 };
 pub use wire::{envelope_to_wire, wire_to_envelope};

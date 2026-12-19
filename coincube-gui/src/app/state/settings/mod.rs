@@ -149,6 +149,10 @@ impl SettingsState {
             &self.recovery_kit.flow,
             &self.recovery_kit.pin,
             self.recovery_kit.status.as_ref(),
+            &crate::services::recovery::identity_inputs(
+                cache.connect_email.as_deref(),
+                &cache.cube_name,
+            ),
         ) {
             return Some(kit);
         }
@@ -178,6 +182,8 @@ impl SettingsState {
             RecoveryKitState::PinEntry { .. }
             | RecoveryKitState::PasskeyReauth { .. }
             | RecoveryKitState::ProtectionChoice { .. }
+            | RecoveryKitState::PhonePreparing { .. }
+            | RecoveryKitState::PhoneVerify { .. }
             | RecoveryKitState::PasswordEntry { .. }
             | RecoveryKitState::ConfirmRemove
             | RecoveryKitState::Error { .. } => {
@@ -445,6 +451,10 @@ impl State for SettingsState {
                 &self.recovery_kit.flow,
                 &self.recovery_kit.pin,
                 self.recovery_kit.status.as_ref(),
+                &crate::services::recovery::identity_inputs(
+                    cache.connect_email.as_deref(),
+                    &cache.cube_name,
+                ),
             ) {
                 return crate::app::view::dashboard(
                     menu,

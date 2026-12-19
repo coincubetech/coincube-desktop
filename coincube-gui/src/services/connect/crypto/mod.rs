@@ -25,6 +25,7 @@ pub mod cube_enc_key;
 pub mod key_resolve;
 pub mod key_role;
 pub mod transport;
+pub mod verification_code;
 
 pub use cube_enc_key::{
     cube_encryption_path, CubeEncryptionKey, XpubEnvelope, ENC_PURPOSE, RECIPIENT_CUBE_OWNER,
@@ -34,3 +35,4 @@ pub use key_resolve::{resolve_key_xpub, ConnectKeyRow, KeyResolveError};
 pub use transport::{
     is_sealable_transport_pubkey, seal_to_device, DeviceTransportKey, SealedPayload,
 };
+pub use verification_code::{owner_self_key_code, recovery_transport_code, VerificationCode};
