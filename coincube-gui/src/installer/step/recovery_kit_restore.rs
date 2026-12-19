@@ -1599,7 +1599,7 @@ impl Step for RecoveryKitRestoreStep {
         true
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         // Back-out: drop anything this step wrote to context so the
         // user can re-do the restore cleanly.
         revert_password_kit(ctx, self.scope);

@@ -624,7 +624,7 @@ impl Step for RecoveryKitFileRestoreStep {
         }
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         revert_password_kit(ctx, RestoreScope::Full);
     }
 

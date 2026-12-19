@@ -398,6 +398,68 @@ pub fn uploading_view() -> Element<'static, Message> {
     .into()
 }
 
+/// The kit file is being sealed on this computer. Nothing is uploaded.
+pub fn sealing_file_view() -> Element<'static, Message> {
+    flow(
+        CopyText::NewCubeKitBusyTitle.get(),
+        CopyText::KitStepBusyBody.get(),
+    )
+    .push(page::status(page::Status::Busy, CopyText::BackingUp.get()))
+    .into()
+}
+
+/// The sealed kit, waiting to be saved as a file. Before a save: Cancel and
+/// "Save kit file…". After one: where it went, "Save another copy…" and the
+/// way back. Both buttons wait while the save dialog is open.
+pub fn kit_file_view(kit: &crate::home::kit_step::KitFlow) -> Element<'_, Message> {
+    use crate::home::kit_step::KitFlowMessage;
+    let mut content = flow(CopyText::KitSaveTitle.get(), CopyText::KitSaveBody.get());
+    if let Some(saved) = &kit.file {
+        content = content.push(page::status(
+            page::Status::Ok,
+            CopyText::KitSavedTo
+                .get()
+                .replacen("{folder}", &saved.folder, 1),
+        ));
+    }
+    if kit.file_error {
+        content = content.push(error_note(CopyText::KitSaveError.get()));
+    }
+    let idle = !kit.busy();
+    let save = idle.then(|| wrap(RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile)));
+    let leave = idle.then(|| wrap(RecoveryKitMessage::Cancel));
+    let (left, right) = if kit.file_saved() {
+        (
+            page::button(
+                "tenshu.kit.file.save-another",
+                CopyText::KitSaveAnotherCopy.get(),
+                save,
+            ),
+            page::primary(
+                "tenshu.kit.file.done",
+                CopyText::BackToSettings.get(),
+                leave,
+            ),
+        )
+    } else {
+        (
+            page::button("tenshu.kit.file.cancel", CopyText::Cancel.get(), leave),
+            page::primary("tenshu.kit.file.save", CopyText::KitSaveFile.get(), save),
+        )
+    };
+    content
+        .push(page::rule())
+        .push(
+            Row::new()
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(left)
+                .push(Space::new().width(Length::Fill))
+                .push(right),
+        )
+        .into()
+}
+
 /// Name exactly the hosted paths being removed, always password first.
 pub(crate) fn confirm_remove_paths(password: bool, keychain: bool) -> Vec<&'static str> {
     let mut paths = Vec::new();
@@ -561,6 +623,8 @@ pub fn dispatch<'a>(
             wrap,
         )),
         RecoveryKitState::Uploading { .. } => Some(uploading_view()),
+        RecoveryKitState::SealingFile { .. } => Some(sealing_file_view()),
+        RecoveryKitState::KitFile { kit, .. } => Some(kit_file_view(kit)),
         RecoveryKitState::ConfirmRemove => {
             // Name exactly which backup paths the confirm will delete, from the
             // current per-method presence (master F5).
@@ -593,6 +657,15 @@ mod tests {
         let empty = Zeroizing::new(String::new());
         let sample = Zeroizing::new("SYNTHETIC recovery fixture 2026!".to_owned());
         let mismatch = Zeroizing::new("SYNTHETIC mismatch fixture".to_owned());
+        let unsaved = crate::home::kit_step::KitFlow::default();
+        let saved = crate::home::kit_step::KitFlow {
+            file: Some(crate::home::kit_step::KitFileSaved {
+                at: 1_700_000_000,
+                folder: "USB Drive/COINCUBE".into(),
+            }),
+            file_error: true,
+            ..Default::default()
+        };
         for (appearance, palette) in [
             ("dark", theme::Theme::dark()),
             ("light", theme::Theme::light()),
@@ -638,6 +711,9 @@ mod tests {
                     ("phone-sealing", phone_sealing_view()),
                     ("passkey", passkey_reauth_view()),
                     ("uploading", uploading_view()),
+                    ("sealing-file", sealing_file_view()),
+                    ("kit-file", kit_file_view(&unsaved)),
+                    ("kit-file-saved", kit_file_view(&saved)),
                     ("remove-both", confirm_remove_view(true, true)),
                     ("remove-password", confirm_remove_view(true, false)),
                     ("remove-phone", confirm_remove_view(false, true)),
@@ -777,5 +853,58 @@ mod tests {
                 "The copy sealed to your phone (COINCUBE Mobile)",
             ]
         );
+    }
+
+    #[test]
+    fn kit_file_view_buttons_join_focus_order_when_idle_and_disable_when_busy() {
+        use crate::app::view::shared::landing::capture;
+        use crate::home::kit_step::{KitFileSaved, KitFlow};
+        use iced::advanced::widget::Id;
+
+        for (saved, busy, ids) in [
+            (
+                false,
+                false,
+                ["tenshu.kit.file.cancel", "tenshu.kit.file.save"],
+            ),
+            (
+                false,
+                true,
+                ["tenshu.kit.file.cancel", "tenshu.kit.file.save"],
+            ),
+            (
+                true,
+                false,
+                ["tenshu.kit.file.save-another", "tenshu.kit.file.done"],
+            ),
+            (
+                true,
+                true,
+                ["tenshu.kit.file.save-another", "tenshu.kit.file.done"],
+            ),
+        ] {
+            let flow = KitFlow {
+                file: saved.then(|| KitFileSaved {
+                    at: 1,
+                    folder: "USB Drive".into(),
+                }),
+                file_busy: busy,
+                ..KitFlow::default()
+            };
+            let inspection = capture::inspect(
+                "kit-file-focus",
+                kit_file_view(&flow),
+                (1024, 768),
+                "dark",
+                theme::Theme::dark(),
+            );
+            for id in ids {
+                assert_eq!(
+                    inspection.has_focus(Id::new(id)),
+                    !busy,
+                    "saved={saved} busy={busy} id={id}"
+                );
+            }
+        }
     }
 }

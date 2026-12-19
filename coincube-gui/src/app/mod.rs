@@ -7249,6 +7249,12 @@ impl App {
         if let Some(panel) = self.panels.split_hub.as_mut() {
             panel.drop_stale_error(&self.cache);
         }
+        // The Recovery Kit row's Connect copy reads the plan as it is now,
+        // also when the plan loads after the kit's status did (CDSK-13).
+        self.panels.global_settings.recovery_kit.plan_kit_limit =
+            self.panels.connect.account.connect_kit_limit();
+        self.panels.global_settings.recovery_kit.plan_fetch_failed =
+            self.panels.connect.account.plan_fetch_failed();
         task
     }
 
@@ -8485,6 +8491,10 @@ impl App {
         // other Cube they are already at rest.
         self.cache.signer_pipeline_start = cache::SignerPipelineStart::Idle;
         self.served_session = ServedSession::NotSaved;
+        self.panels
+            .global_settings
+            .recovery_kit
+            .clear_connect_slot_state();
     }
 
     fn sync_connect_stream_after_auth(&mut self, was_authenticated: bool) {
@@ -8532,6 +8542,10 @@ impl App {
         let needs_new_arc = self.connect_email.as_deref() != Some(login.user.email.as_str())
             || self.connect_auth.is_none();
         if needs_new_arc {
+            self.panels
+                .global_settings
+                .recovery_kit
+                .clear_connect_slot_state();
             self.connect_stream_config = None;
             self.cache.connect_grpc_url = None;
             self.cache.connect_base_url = None;
@@ -15265,6 +15279,21 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (mut app, _) = super::shell_tests::bitcoin_app(root.path());
         seed_connect_session_state(&mut app);
+        let stale_gen = app
+            .panels
+            .global_settings
+            .recovery_kit
+            .seed_connect_slot_for_tests(
+                Some(3),
+                vec![state::settings::recovery_kit::ConnectCubeKit {
+                    id: 1,
+                    network: "mainnet".into(),
+                    has_recovery_kit: true,
+                }],
+                true,
+                true,
+                true,
+            );
         app.cache.connect_panel_open = true;
 
         // Still signed in: nothing is dropped.
@@ -15272,12 +15301,29 @@ pub(crate) mod tests {
         app.sync_connect_stream_after_auth(true);
         assert!(app.connect_stream_config.is_some());
         assert!(app.cache.connect_grpc_url.is_some());
+        assert!(!app
+            .panels
+            .global_settings
+            .recovery_kit
+            .connect_slot_cache_empty_for_tests());
 
         app.cache.connect_authenticated = false;
         app.sync_connect_stream_after_auth(true);
         assert_connect_session_state_cleared(&app);
         assert!(!app.cache.connect_panel_open);
         assert!(app.connect_auth.is_some());
+        assert!(app
+            .panels
+            .global_settings
+            .recovery_kit
+            .connect_slot_cache_empty_for_tests());
+        assert_ne!(
+            app.panels
+                .global_settings
+                .recovery_kit
+                .connect_cubes_generation_for_tests(),
+            stale_gen
+        );
     }
 
     #[test]
