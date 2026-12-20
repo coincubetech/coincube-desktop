@@ -3122,22 +3122,10 @@ fn store_new_seed_file_atomically_with_writer(
         return Err(e);
     }
 
-    let publish_res = match std::fs::hard_link(&tmp_path, target_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            match std::fs::symlink_metadata(target_path) {
-                Ok(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "Seed file already exists",
-                )),
-                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::rename(&tmp_path, target_path)
-                }
-                Err(meta_err) => Err(meta_err),
-            }
-        }
-        Err(e) => Err(e),
-    };
+    // Publish atomically without ever overwriting an existing target. Fail
+    // closed if the filesystem does not support hard links rather than falling
+    // back to a non-atomic check-then-rename.
+    let publish_res = std::fs::hard_link(&tmp_path, target_path);
     let _ = std::fs::remove_file(&tmp_path);
     publish_res?;
     coincube_core::signer::restrict_permissions(target_path)?;

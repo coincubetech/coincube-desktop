@@ -827,7 +827,7 @@ fn apply_connect_cubes(
                 // that detailed status does not show yet, refresh status so
                 // the row catches up instead of treating the kit as absent.
                 if listed_kit && !status_has_connect_kit(rk.status.as_ref()) {
-                    return load_status(rk, client.cloned(), server_cube_id);
+                    return force_load_status(rk, client.cloned(), server_cube_id);
                 }
                 return Task::none();
             };
@@ -1995,12 +1995,31 @@ fn reload_after_change(
     client: Option<CoincubeClient>,
     server_cube_id: Option<u64>,
 ) -> Task<Message> {
-    let status = load_status(rk, client.clone(), server_cube_id);
+    let status = force_load_status(rk, client.clone(), server_cube_id);
     if client.is_some() {
         rk.connect_cubes = None;
         rk.connect_target_has_kit = false;
     }
     Task::batch([status, load_connect_cubes(rk, client)])
+}
+
+/// Supersede any in-flight status load so an older status response cannot
+/// overwrite a newer state transition (for example, when `list_cubes()`
+/// already discovered a Connect kit for this Cube or after a Connect
+/// mutation).
+fn force_load_status(
+    rk: &mut RecoveryKit,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+) -> Task<Message> {
+    if client.is_none() || server_cube_id.is_none() {
+        return Task::none();
+    }
+    if rk.status_loading {
+        rk.status_generation = rk.status_generation.wrapping_add(1);
+        rk.status_loading = false;
+    }
+    load_status(rk, client, server_cube_id)
 }
 
 fn load_status(
@@ -8429,6 +8448,58 @@ mod connect_slot_tests {
         );
         assert!(!kit.connect_refused);
         assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn listed_kit_during_in_flight_status_load_forces_refresh_and_ignores_stale_status() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        assert!(kit.status_loading);
+        let stale_status_gen = kit.status_generation;
+        let cubes_gen = kit.connect_cubes_generation;
+
+        // While the initial status request is still in flight, list_cubes()
+        // discovers this Cube already holds a Connect kit on a full plan.
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(7, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(3, MAINNET, true),
+                ]),
+                cubes_gen,
+            ),
+        );
+        assert_eq!(task.units(), 1);
+        assert!(kit.status_loading);
+        assert_ne!(kit.status_generation, stale_status_gen);
+        assert!(kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+
+        // The older in-flight status response must be ignored so it cannot
+        // clear `connect_target_has_kit` and refuse a Cube that owns a slot.
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::StatusLoaded(Ok(None), stale_status_gen),
+        );
+        assert!(kit.status_loading);
+        assert!(kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+
+        // The newer status response settles both the slot and the row control.
+        let fresh_status_gen = kit.status_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::StatusLoaded(Ok(Some(connect_kit())), fresh_status_gen),
+        );
+        assert!(!kit.status_loading);
+        assert!(!kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Hidden
+        );
     }
 }
 

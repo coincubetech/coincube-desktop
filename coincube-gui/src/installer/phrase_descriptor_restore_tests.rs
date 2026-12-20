@@ -1983,6 +1983,56 @@ fn staged_new_seed_file_write_never_leaves_partial_target_or_overwrites() {
 }
 
 #[test]
+fn staged_new_seed_file_does_not_overwrite_target_created_during_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = CoincubeDirectory::new(dir.path().to_path_buf());
+    let chain = ChainId::Bitcoin;
+    let signer = signer_from(&phrase(), Network::Bitcoin);
+    let fp = signer.fingerprint();
+    let folder =
+        coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(root.path(), chain);
+    let filename = coincube_core::signer::MnemonicFileName {
+        fingerprint: fp,
+        descriptor_info: None,
+    }
+    .to_string();
+    let target = folder.join(&filename);
+    let sentinel = b"concurrent-writer-seed";
+
+    let err = store_new_seed_file_atomically_with_writer(
+        &target,
+        &signer,
+        PIN,
+        "cube-race",
+        None,
+        |file, sealed| {
+            use std::io::Write;
+            file.write_all(sealed)?;
+            file.sync_all()?;
+            // Simulate another writer creating the target after the initial
+            // existence check passed and before hard-link publication.
+            std::fs::write(&target, sentinel)
+        },
+    )
+    .expect_err("target created during publication must fail with AlreadyExists");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        sentinel,
+        "concurrently created target file must be preserved untouched"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![target],
+        "no staged temp files may remain after publication conflict"
+    );
+}
+
+#[test]
 fn failed_install_cleanup_does_not_remove_newer_attempt_for_same_cube() {
     let dir = tempfile::tempdir().unwrap();
     let root = CoincubeDirectory::new(dir.path().to_path_buf());
