@@ -41,6 +41,11 @@ sha2 = "0.10"
 blake2 = "0.10"
 
 [features]
+# Opt-in synthetic known-answer vectors and benchmarks for the proposed Option B
+# post-quantum envelope (docs/SPEC-pq-envelope-v2.md, CDSK-78). It enables test
+# targets only (`tests/pq_kat.rs`, `tests/pq_bench.rs`): no dependency, no
+# library code and nothing reachable from production or the Mobile FFI.
+pq-kat = []
 # Cheap Argon2id write parameters for downstream test suites only.
 # Strictly gated behind `debug_assertions` so release builds always use
 # production `KdfParams::SEED`.
