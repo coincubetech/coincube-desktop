@@ -1,4 +1,7 @@
 [env]
-# One shipping floor for the GUI, MCP adapter and standalone Spark bridge,
-# including native dependencies. Do not inherit a developer's older target.
-MACOSX_DEPLOYMENT_TARGET = { value = "15.0", force = true }
+# Default macOS deployment target for the GUI, MCP adapter and standalone Spark
+# bridge, including native dependencies. Shipping minimums are per architecture:
+# 15.0 on Apple Silicon (aarch64-apple-darwin) and 14.0 on Intel
+# (x86_64-apple-darwin). Left unforced so workflow legs and callers can override
+# it via MACOSX_DEPLOYMENT_TARGET.
+MACOSX_DEPLOYMENT_TARGET = { value = "15.0", force = false }

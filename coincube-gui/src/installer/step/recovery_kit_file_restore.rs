@@ -438,14 +438,7 @@ pub(crate) fn open_kit(
     if unpacked.seed.cube.network != chain.api_str() {
         return Err(OpenError::WrongNetwork(unpacked.seed.cube.network.clone()));
     }
-    // A phrase that derives no signer matches no Cube here; `apply` refuses
-    // it when it stages the restore.
-    let seed_fingerprint = coincube_core::signer::MasterSigner::from_str(
-        chain.bitcoin_network(),
-        &unpacked.seed.mnemonic.phrase,
-    )
-    .ok()
-    .map(|master| crate::signer::Signer::new(master).fingerprint());
+    let seed_fingerprint = seed_fingerprint(chain, &unpacked.seed);
     let (existing, cubes_here) =
         existing_cube(network_dir, &unpacked.seed.cube.uuid, seed_fingerprint)?;
     let kit_cube_id = unpacked.seed.cube.uuid.clone();
@@ -456,6 +449,40 @@ pub(crate) fn open_kit(
         cubes_here,
         kit_cube_id,
     })
+}
+
+/// The master fingerprint of the seed a kit carries. A phrase that derives no
+/// signer matches no Cube here; `apply` refuses it when it stages the
+/// restore.
+pub(crate) fn seed_fingerprint(
+    chain: ChainId,
+    seed: &SeedBlob,
+) -> Option<coincube_core::miniscript::bitcoin::bip32::Fingerprint> {
+    coincube_core::signer::MasterSigner::from_str(chain.bitcoin_network(), &seed.mnemonic.phrase)
+        .ok()
+        .map(|master| crate::signer::Signer::new(master).fingerprint())
+}
+
+/// The Cube on this network that a full restore of `seed` would duplicate,
+/// by the rule the kit file applies on open (see [`existing_cube`]). The
+/// Connect Recovery Kit restore asks it too, so neither path puts a second
+/// Cube from one seed on this device. With it, the Connect account that owns
+/// it, if one is recorded, so the caller can keep a Cube the Launcher hides
+/// hidden. `Err` when this device's record of its Cubes could not be read.
+pub(crate) fn existing_cube_for_seed(
+    network_dir: &NetworkDirectory,
+    chain: ChainId,
+    seed: &SeedBlob,
+) -> Result<Option<(ExistingCube, Option<settings::ConnectOwner>)>, OpenError> {
+    let (existing, here) =
+        existing_cube(network_dir, &seed.cube.uuid, seed_fingerprint(chain, seed))?;
+    Ok(existing.map(|cube| {
+        let owner = here
+            .into_iter()
+            .find(|(id, _)| *id == cube.id)
+            .and_then(|(_, owner)| owner);
+        (cube, owner)
+    }))
 }
 
 /// The Cube recorded on this network that already is the kit's Cube: the
@@ -597,7 +624,7 @@ impl Step for RecoveryKitFileRestoreStep {
         }
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         revert_password_kit(ctx, RestoreScope::Full);
     }
 

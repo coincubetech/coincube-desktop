@@ -13,11 +13,7 @@ use coincubed::config::{
     BitcoinBackend, BitcoinConfig, BitcoindConfig, BitcoindRpcAuth, Config, ElectrumConfig,
 };
 
-use coincube_ui::{
-    component::form,
-    icon,
-    widget::{modal, Element},
-};
+use coincube_ui::{component::form, icon, widget::Element};
 
 use crate::{
     app::{
@@ -509,6 +505,21 @@ impl State for BitcoindSettingsState {
         cache: &Cache,
         message: Message,
     ) -> Task<Message> {
+        match &message {
+            Message::View(view::Message::Settings(view::SettingsMessage::NodeSettings(
+                view::NodeSettingsMessage::CancelFlavorSwitch,
+            ))) => {
+                self.pending_flavor_switch = None;
+                return Task::none();
+            }
+            Message::View(view::Message::Settings(view::SettingsMessage::NodeSettings(
+                view::NodeSettingsMessage::CancelSwitchDiscardingScan,
+            ))) => {
+                self.pending_scan_discard = None;
+                return Task::none();
+            }
+            _ => {}
+        }
         let Some(daemon) = daemon else {
             tracing::warn!("BitcoindSettingsState::update called without daemon");
             return Task::none();
@@ -611,6 +622,7 @@ impl State for BitcoindSettingsState {
             self.push_node_status_panels(
                 cache,
                 recovery_in_progress || history_card,
+                !history_card,
                 &mut setting_panels,
             );
 
@@ -642,7 +654,21 @@ impl State for BitcoindSettingsState {
             setting_panels
         });
 
-        self.with_node_settings_modal(content)
+        content
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    #[cfg(test)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn interrupt(&mut self) {
+        self.pending_flavor_switch = None;
+        self.pending_scan_discard = None;
     }
 }
 
@@ -751,6 +777,9 @@ impl BitcoindSettingsState {
             }
             NodeSettingsMessage::NodeAdvancedToggled => {
                 self.node_advanced = !self.node_advanced;
+                if !self.node_advanced {
+                    self.pending_flavor_switch = None;
+                }
             }
             NodeSettingsMessage::RecoveryDismiss => {
                 self.recovery_requested = false;
@@ -1553,9 +1582,20 @@ impl BitcoindSettingsState {
             ).map(|msg| view::Message::Settings(view::SettingsMessage::NodeSettings(msg))),
             coincube_ui::component::text::text(coincube_ui::locale::copy("The pruned Bitcoin Knots node uses outbound peer connections. Inbound Tor and node resource editing are unavailable for Bitcoin Blake2b.")).into(),
         ];
-        if let Some(card) = self.background_install_card(cache) {
+        if let Some(scan) = self.pending_scan_discard {
             panels.insert(
                 1,
+                view::vault::settings::switch_discards_scan_confirm(scan)
+                    .map(|msg| view::Message::Settings(view::SettingsMessage::NodeSettings(msg))),
+            );
+        }
+        if let Some(card) = self.background_install_card(cache) {
+            panels.insert(
+                if self.pending_scan_discard.is_some() {
+                    2
+                } else {
+                    1
+                },
                 card.map(|msg| view::Message::Settings(view::SettingsMessage::NodeSettings(msg))),
             );
         }
@@ -1566,9 +1606,7 @@ impl BitcoindSettingsState {
                 panels.push(view::vault::settings::pruned_node_notice(why));
             }
         }
-        self.with_scan_discard_modal(view::vault::settings::bitcoind_settings(
-            menu, cache, panels,
-        ))
+        view::vault::settings::bitcoind_settings(menu, cache, panels)
     }
 
     fn node_backend_status(&self, cache: &Cache) -> NodeBackendStatus {
@@ -1655,6 +1693,7 @@ impl BitcoindSettingsState {
         &'a self,
         cache: &'a Cache,
         history_visible: bool,
+        show_scan_discard_inline: bool,
         setting_panels: &mut Vec<Element<'a, view::Message>>,
     ) {
         // Top panel: either Connect re-login flow or backend status + switch.
@@ -1730,6 +1769,13 @@ impl BitcoindSettingsState {
                 )
                 .map(map_node_msg),
             );
+            if show_scan_discard_inline {
+                if let Some(scan) = self.pending_scan_discard {
+                    setting_panels.push(
+                        view::vault::settings::switch_discards_scan_confirm(scan).map(map_node_msg),
+                    );
+                }
+            }
             if let Some(card) = self.background_install_card(cache) {
                 setting_panels.push(card.map(map_node_msg));
             }
@@ -1787,6 +1833,10 @@ impl BitcoindSettingsState {
             )
             .map(map_node_msg),
         );
+        if let Some(scan) = self.pending_scan_discard {
+            setting_panels
+                .push(view::vault::settings::switch_discards_scan_confirm(scan).map(map_node_msg));
+        }
         if self.recovery_advanced {
             setting_panels.push(
                 view::vault::settings::rolling_retention_section(
@@ -1869,6 +1919,11 @@ impl BitcoindSettingsState {
                         view::Message::Settings(view::SettingsMessage::BitcoindSettings(msg))
                     },
                 ));
+                if let Some(flavor) = self.pending_flavor_switch {
+                    node_panels.push(view::vault::settings::flavor_switch_confirm(flavor).map(
+                        |msg| view::Message::Settings(view::SettingsMessage::NodeSettings(msg)),
+                    ));
+                }
             }
 
             self.push_node_network_panels(cache, &mut node_panels);
@@ -1966,50 +2021,61 @@ impl BitcoindSettingsState {
         }
     }
 
-    fn with_node_settings_modal<'a>(
-        &self,
-        content: Element<'a, view::Message>,
-    ) -> Element<'a, view::Message> {
-        // A pending Core↔Knots switch pops a confirmation modal over the page;
-        // clicking the backdrop cancels it.
+    pub(crate) fn escape_confirm_intent(&self) -> Option<view::Message> {
         if self.pending_scan_discard.is_some() {
-            self.with_scan_discard_modal(content)
-        } else if let Some(flavor) = self.pending_flavor_switch {
-            modal::Modal::new(
-                content,
-                view::vault::settings::flavor_switch_confirm(flavor)
-                    .map(|m| view::Message::Settings(view::SettingsMessage::NodeSettings(m))),
-            )
-            .on_blur(Some(view::Message::Settings(
+            Some(view::Message::Settings(
+                view::SettingsMessage::NodeSettings(
+                    view::NodeSettingsMessage::CancelSwitchDiscardingScan,
+                ),
+            ))
+        } else if self.pending_flavor_switch.is_some() {
+            Some(view::Message::Settings(
                 view::SettingsMessage::NodeSettings(view::NodeSettingsMessage::CancelFlavorSwitch),
-            )))
-            .into()
+            ))
         } else {
-            content
+            None
         }
     }
 
-    /// `content` under the "switching discards the running scan" confirmation, when
-    /// one is pending; clicking the backdrop cancels it. Shared by the Bitcoin and
-    /// Bitcoin Blake2b views, so neither can lose the confirmation its switch waits on.
-    fn with_scan_discard_modal<'a>(
-        &self,
-        content: Element<'a, view::Message>,
-    ) -> Element<'a, view::Message> {
-        let Some(scan) = self.pending_scan_discard else {
-            return content;
-        };
-        modal::Modal::new(
-            content,
-            view::vault::settings::switch_discards_scan_confirm(scan)
-                .map(|m| view::Message::Settings(view::SettingsMessage::NodeSettings(m))),
-        )
-        .on_blur(Some(view::Message::Settings(
-            view::SettingsMessage::NodeSettings(
-                view::NodeSettingsMessage::CancelSwitchDiscardingScan,
+    #[cfg(test)]
+    pub(crate) fn set_pending_scan_discard_for_tests(
+        &mut self,
+        scan: Option<crate::app::local_switch::RunningScan>,
+    ) {
+        self.pending_scan_discard = scan;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_flavor_switch_for_tests(
+        &mut self,
+        flavor: Option<crate::node::bitcoind::NodeFlavor>,
+    ) {
+        self.pending_flavor_switch = flavor;
+        if flavor.is_some() {
+            self.node_advanced = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_managed_bitcoind_for_tests(
+        &mut self,
+        flavor: crate::node::bitcoind::NodeFlavor,
+    ) {
+        let mut settings = BitcoindSettings::new(
+            Some(NodeType::Bitcoind),
+            BitcoinConfig::new(
+                crate::chain::ChainId::from(Network::Bitcoin),
+                std::time::Duration::from_secs(30),
             ),
-        )))
-        .into()
+            BitcoindConfig {
+                rpc_auth: BitcoindRpcAuth::CookieFile(PathBuf::from("/tmp/bitcoin/.cookie")),
+                addr: "127.0.0.1:8332".parse().unwrap(),
+            },
+            false,
+            false,
+        );
+        settings.managed_flavor = Some(flavor);
+        self.bitcoind_settings = Some(settings);
     }
 }
 

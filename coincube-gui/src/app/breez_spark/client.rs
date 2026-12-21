@@ -413,7 +413,9 @@ impl SparkClient {
     ) -> Result<Self, SparkClientError> {
         if config.api_key.is_empty() {
             return Err(SparkClientError::Config(
-                "Spark SDK API key is empty — set BREEZ_API_KEY at build time".to_string(),
+                "no Breez API key: set BREEZ_API_KEY, or ship a breez-api-key file \
+                 beside the application"
+                    .to_string(),
             ));
         }
 
@@ -757,14 +759,43 @@ impl SparkClient {
         prepare_handle: String,
         idempotency_key: Option<String>,
     ) -> Result<SendPaymentOk, SparkClientError> {
+        self.send_with_method(Method::SendPayment(SendPaymentParams {
+            prepare_handle,
+            idempotency_key,
+        }))
+        .await
+    }
+
+    pub async fn send_matched_invoice(
+        &self,
+        prepare_handle: String,
+        idempotency_key: Option<String>,
+        invoice: String,
+        native_spark_asset: Option<WalletAsset>,
+    ) -> Result<SendPaymentOk, SparkClientError> {
+        let payment = SendPaymentParams {
+            prepare_handle,
+            idempotency_key,
+        };
+        let method = match native_spark_asset {
+            Some(receiving_asset) => Method::SendMatchedSparkInvoice(
+                coincube_spark_protocol::SendMatchedSparkInvoiceParams {
+                    payment,
+                    invoice,
+                    receiving_asset,
+                },
+            ),
+            None => Method::SendMatchedBolt11(coincube_spark_protocol::SendMatchedBolt11Params {
+                payment,
+                invoice,
+            }),
+        };
+        self.send_with_method(method).await
+    }
+
+    async fn send_with_method(&self, method: Method) -> Result<SendPaymentOk, SparkClientError> {
         match self
-            .request_with(
-                Method::SendPayment(SendPaymentParams {
-                    prepare_handle,
-                    idempotency_key,
-                }),
-                RequestKind::StateChanging,
-            )
+            .request_with(method, RequestKind::StateChanging)
             .await?
         {
             OkPayload::SendPayment(sent) => Ok(sent),
@@ -2829,6 +2860,7 @@ mod p0_contract_tests {
             pay_from,
             conversion: conversion.map(Box::new),
             token_payment: None,
+            supports_matched_spark_invoice: false,
         }
     }
 

@@ -635,10 +635,13 @@ pub(crate) async fn seal(
     .map_err(|_| PackFailure::Seal)
 }
 
-/// The password rule, the same as Settings › Backup applies: 12 characters
-/// or more and a zxcvbn reading of Strong or better.
-pub(crate) fn password_strong_enough(password: &Zeroizing<String>) -> bool {
-    password.len() >= MIN_PASSWORD_LEN && recovery::score_password(password, &[]).0.is_acceptable()
+/// The password rule, the same as Settings › Cube › Backup & protection applies: 12 characters
+/// or more and a zxcvbn reading of Strong or better, scored against the
+/// account email and Cube name (`identity`, from [`recovery::identity_inputs`]).
+pub(crate) fn password_strong_enough(password: &Zeroizing<String>, identity: &[String]) -> bool {
+    let refs: Vec<&str> = identity.iter().map(String::as_str).collect();
+    password.len() >= MIN_PASSWORD_LEN
+        && recovery::score_password(password, &refs).0.is_acceptable()
 }
 
 /// Whether the password step's button may start the seal: a strong password,
@@ -647,8 +650,11 @@ pub(crate) fn password_ready(
     password: &Zeroizing<String>,
     confirm: &Zeroizing<String>,
     acknowledged: bool,
+    identity: &[String],
 ) -> bool {
-    password_strong_enough(password) && password.as_str() == confirm.as_str() && acknowledged
+    password_strong_enough(password, identity)
+        && password.as_str() == confirm.as_str()
+        && acknowledged
 }
 
 /// How many Cubes' kits a plan keeps on Connect per network, from the plan's
@@ -668,7 +674,9 @@ pub(crate) fn classify_refusal(error: &CoincubeError) -> ConnectRefusal {
         CoincubeError::Unsuccessful(info) if info.status_code == 403 => {
             match info.code().as_deref() {
                 Some("RECOVERY_KIT_LIMIT_REACHED") => ConnectRefusal::SlotsFull,
-                Some("PLAN_PRO_REQUIRED") => ConnectRefusal::PlanExcludes,
+                Some("PLAN_PRO_REQUIRED") | Some("PLAN_ESTATE_REQUIRED") => {
+                    ConnectRefusal::PlanExcludes
+                }
                 _ => ConnectRefusal::Unreachable,
             }
         }
@@ -772,6 +780,9 @@ pub(crate) struct KitView<'a> {
     pub(crate) connect_able: bool,
     pub(crate) passkey: bool,
     pub(crate) cube_name: &'a str,
+    /// The signed-in Connect account's email, scored against with the Cube
+    /// name so a password built from either is refused (CDSK-79 D7).
+    pub(crate) email: Option<String>,
     pub(crate) chain: ChainId,
     pub(crate) tier: AccountTier,
     /// The host is writing what the step collected.
@@ -1202,11 +1213,13 @@ fn password_strength_caption<'a, M: KitHostMessage>(typed: bool, strong: bool) -
 
 fn password<'a, M: KitHostMessage>(view: &KitView<'a>) -> Element<'a, M> {
     let pw = view.password;
-    let (strength, _) = recovery::score_password(pw, &[]);
-    let strong = password_strong_enough(pw);
+    let identity = recovery::identity_inputs(view.email.as_deref(), view.cube_name);
+    let refs: Vec<&str> = identity.iter().map(String::as_str).collect();
+    let (strength, _) = recovery::score_password(pw, &refs);
+    let strong = password_strong_enough(pw, &identity);
     let typed = !pw.is_empty();
     let mismatch = !view.confirm.is_empty() && pw.as_str() != view.confirm.as_str();
-    let ready = password_ready(pw, view.confirm, view.acknowledged);
+    let ready = password_ready(pw, view.confirm, view.acknowledged, &identity);
     let show = view.kit.show_password;
 
     let input = TextInput::new("", pw.as_str())

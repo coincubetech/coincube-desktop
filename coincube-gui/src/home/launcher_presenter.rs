@@ -208,13 +208,68 @@ pub(super) fn lock_state(open: bool) -> &'static str {
     }
 }
 
-pub(super) fn unlock_prompt(cube: &crate::app::settings::CubeSettings) -> &'static str {
-    if cube.is_passkey_cube() {
+/// The Cube's next step on the launcher. `passkey_platform` is
+/// `feature_flags::passkey_platform_supported()`: without the passkey API
+/// (macOS 14) a passkey Cube reads "Needs macOS 15" instead.
+pub(super) fn unlock_prompt(
+    cube: &crate::app::settings::CubeSettings,
+    passkey_platform: bool,
+) -> &'static str {
+    if needs_newer_macos(cube, passkey_platform) {
+        localized_copy(NEEDS_MACOS_15)
+    } else if cube.is_passkey_cube() {
         "Passkey prompt"
     } else {
         "PIN prompt"
     }
 }
+
+/// The launcher hint for a passkey Cube on a Mac without the passkey API.
+pub(super) const NEEDS_MACOS_15: &str = "Needs macOS 15";
+
+/// A passkey Cube on a Mac whose OS has no passkey API (macOS 14). It stays
+/// selectable; its details explain why it won't open here and offer the
+/// Recovery Kit instead of Open.
+pub(super) fn needs_newer_macos(
+    cube: &crate::app::settings::CubeSettings,
+    passkey_platform: bool,
+) -> bool {
+    cube.is_passkey_cube() && !passkey_platform
+}
+
+/// The hint in the warn tone when it is "Needs macOS 15"; unchanged otherwise.
+fn prompt_tone<'a>(
+    text: iced::widget::Text<'a, theme::Theme>,
+    row: &launcher_catalog::LocalRow<'_>,
+) -> iced::widget::Text<'a, theme::Theme> {
+    if needs_newer_macos(row.cube, crate::feature_flags::passkey_platform_supported()) {
+        text.style(text_tone(design::Tone::Warn))
+    } else {
+        text
+    }
+}
+
+/// The message and the Restore action shown in place of Open for a passkey
+/// Cube on macOS 14, or `None` everywhere else.
+fn platform_refusal<'a>(
+    row: &launcher_catalog::LocalRow<'_>,
+) -> Option<(Element<'a, ViewMessage>, ViewMessage)> {
+    if !needs_newer_macos(row.cube, crate::feature_flags::passkey_platform_supported()) {
+        return None;
+    }
+    Some((
+        design::body(coincube_ui::locale::notice(
+            crate::services::passkey::PLATFORM_UNSUPPORTED_UNLOCK.to_string(),
+        ))
+        .style(text_tone(design::Tone::Warn))
+        .wrapping(Wrapping::WordOrGlyph)
+        .into(),
+        ViewMessage::RestoreFromRecoveryKit(row.cube.id.clone()),
+    ))
+}
+
+/// The Restore button's label.
+pub(super) const RESTORE_FROM_RECOVERY_KIT: &str = "Restore from Recovery Kit";
 
 fn text_tone(tone: design::Tone) -> impl Fn(&theme::Theme) -> iced::widget::text::Style {
     move |theme| theme::design::text::tone(theme, tone)
@@ -476,23 +531,45 @@ fn details<'a>(row: &launcher_catalog::LocalRow<'_>, light: bool) -> Element<'a,
         }));
     content = content.push(detail_line(
         localized_copy("Next step"),
-        design::body(unlock_prompt(row.cube)).into(),
+        prompt_tone(
+            design::body(unlock_prompt(
+                row.cube,
+                crate::feature_flags::passkey_platform_supported(),
+            )),
+            row,
+        )
+        .into(),
     ));
-    content = content.push(design::caption(localized_copy(
-        "The next screen checks access before this Cube opens.",
-    )));
+    // macOS 14 and a passkey Cube: say why it won't open here, and offer the
+    // Recovery Kit where Open was. The button keeps Open's id, so focus lands
+    // on the next step.
+    let (primary_label, primary_message) = match platform_refusal(row) {
+        Some((message, restore)) => {
+            content = content.push(message);
+            (localized_copy(RESTORE_FROM_RECOVERY_KIT), restore)
+        }
+        None => {
+            content = content.push(design::caption(localized_copy(
+                "The next screen checks access before this Cube opens.",
+            )));
+            (
+                localized_copy("Open"),
+                ViewMessage::RunCatalog(row.key.clone()),
+            )
+        }
+    };
     content = content.push(
         Row::new()
             .spacing(8)
             .push(
                 ActionButton::new(
                     launcher_catalog::details_open_id(&row.key),
-                    localized_copy("Open"),
+                    primary_label,
                     ActionKind::Primary,
                     focus,
                 )
                 .compact()
-                .on_press(ViewMessage::RunCatalog(row.key.clone())),
+                .on_press(primary_message),
             )
             .push(
                 ActionButton::new(
@@ -710,7 +787,7 @@ pub(crate) fn unlock_face_body<'a, M: 'a>(
 
 /// `.btn.primary`: 36px, 16px sides, 14px medium on the accent fill.
 fn face_primary<'a>(id: Id, label: &'static str, message: ViewMessage) -> Element<'a, ViewMessage> {
-    Action::new(id, face_button_label(label), focus)
+    Action::new(id, face_button_label(localized_copy(label)), focus)
         .height(Length::Fixed(36.0))
         .padding([0.0, 16.0])
         .style(face_primary_style)
@@ -765,13 +842,20 @@ fn floor_details<'a>(
                 .into(),
             )
         }));
+    // macOS 14 and a passkey Cube: the reason, then Restore where Open was.
+    let refusal = platform_refusal(row);
+    let (primary_label, primary_message) = match &refusal {
+        Some((_, restore)) => (RESTORE_FROM_RECOVERY_KIT, restore.clone()),
+        None => ("Open", ViewMessage::RunFloorCatalog(row.key.clone())),
+    };
+    let facts = facts.push(refusal.map(|(message, _)| message));
     let actions = Row::new()
         .spacing(16)
         .align_y(Alignment::Center)
         .push(face_primary(
             launcher_catalog::details_open_id(&row.key),
-            "Open",
-            ViewMessage::RunFloorCatalog(row.key.clone()),
+            primary_label,
+            primary_message,
         ))
         .push(face_link(
             launcher_catalog::close_details_id(),
@@ -804,15 +888,18 @@ fn floor_details<'a>(
             .push(Space::new().height(Length::Fill))
             .push(actions)
             .push(Space::new().height(Length::Fixed(10.0)))
-            .push(face_words(
-                localized_format!(
-                    "Next step · {}",
-                    "Siguiente paso · {}",
-                    unlock_prompt(row.cube)
+            .push(prompt_tone(
+                face_words(
+                    localized_format!(
+                        "Next step · {}",
+                        "Siguiente paso · {}",
+                        unlock_prompt(row.cube, crate::feature_flags::passkey_platform_supported())
+                    ),
+                    12.0,
+                    font::REGULAR,
+                    true,
                 ),
-                12.0,
-                font::REGULAR,
-                true,
+                row,
             )),
     )
     .width(Length::Fixed(420.0))
@@ -850,7 +937,10 @@ pub(super) fn ghost_avatar<'a, M: 'a>(
 }
 
 /// The Recovery fact on a ghost's face, and the note under the facts.
-fn ghost_copy(cube: &super::RemoteCube) -> (&'static str, design::Tone, &'static str) {
+fn ghost_copy(
+    cube: &super::RemoteCube,
+    network: ChainId,
+) -> (&'static str, design::Tone, &'static str) {
     let restore = launcher_catalog::remote_restore(cube);
     match restore.action {
         Some((ViewMessage::RestoreWithPhone { .. }, _)) => (
@@ -863,22 +953,33 @@ fn ghost_copy(cube: &super::RemoteCube) -> (&'static str, design::Tone, &'static
             design::Tone::Good,
             localized_copy("Restore brings this Cube onto this device from its Recovery Kit. You'll set a PIN for it here."),
         ),
+        None if cube.has_recovery_kit && network.is_blake2b() => (
+            localized_copy("Recovery Kit has no Master Seed"),
+            design::Tone::Warn,
+            localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from Connect. Import it with its recovery phrase."),
+        ),
         None if cube.has_recovery_kit => (
             localized_copy("Recovery Kit has no Master Seed"),
             design::Tone::Warn,
-            localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from here. Restore it on the device where it was backed up, or import it with its recovery phrase."),
+            localized_copy("Its Recovery Kit holds no Master Seed, so it can't be restored from Connect. Restore it from a saved .cubekit file or its recovery phrase."),
+        ),
+        None if network.is_blake2b() => (
+            localized_copy("No Recovery Kit in Connect"),
+            design::Tone::Warn,
+            localized_copy("Connect has this Cube's registration, not its keys. Import it with its 12-word recovery phrase."),
         ),
         None => (
             localized_copy("No Recovery Kit in Connect"),
             design::Tone::Warn,
-            localized_copy("Connect has this Cube's registration but not its keys, so it can't be restored from here. If another device still has this Cube, open it there and add a Recovery Kit, or import it with its recovery phrase."),
+            localized_copy("Connect has this Cube's registration, not its keys. Restore it from a saved .cubekit Recovery Kit file or its 12-word recovery phrase."),
         ),
     }
 }
 
 /// G-Ghost-Details: the one face a ghost turns to. Restore when Connect can
-/// restore it here, else the recovery phrase; Back; and Delete from Connect,
-/// which removes only the registration.
+/// restore it here, else the saved `.cubekit` file (where supported) and the
+/// recovery phrase; Back; and Delete from Connect, which removes only the
+/// registration.
 fn ghost_details<'a>(
     cube: &super::RemoteCube,
     network: ChainId,
@@ -886,7 +987,7 @@ fn ghost_details<'a>(
 ) -> Element<'a, ViewMessage> {
     use coincube_ui::font;
     let key = launcher_catalog::ghost_key(cube);
-    let (backup_text, backup_tone, note) = ghost_copy(cube);
+    let (backup_text, backup_tone, note) = ghost_copy(cube, network);
     let facts = Column::new()
         .spacing(10)
         .push(face_fact(
@@ -907,32 +1008,71 @@ fn ghost_details<'a>(
         ));
     // The primary action's ID is the details Open ID, so the face's arrival
     // focuses it as it focuses Open on a local Cube.
-    let primary: Element<'a, ViewMessage> = match launcher_catalog::remote_restore(cube).action {
-        Some((message, _)) => face_primary(
-            launcher_catalog::details_open_id(&key),
-            "Restore to this device",
-            message,
-        ),
-        None => Action::new(
-            launcher_catalog::details_open_id(&key),
-            face_button_label("Import with recovery phrase…"),
-            focus,
-        )
-        .height(Length::Fixed(36.0))
-        .padding([0.0, 16.0])
-        .style(outlined_style)
-        .on_press(ViewMessage::ImportGhostWithPhrase(cube.uuid.clone()))
-        .into(),
+    let actions: Element<'a, ViewMessage> = match launcher_catalog::remote_restore(cube).action {
+        Some((message, _)) => Row::new()
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .push(face_primary(
+                launcher_catalog::details_open_id(&key),
+                "Restore to this device",
+                message,
+            ))
+            .push(face_link(
+                launcher_catalog::close_details_id(),
+                CopyText::Back.get(),
+                ViewMessage::Catalog(CatalogMessage::ClearSelection),
+            ))
+            .into(),
+        None if !network.is_blake2b() => Column::new()
+            .spacing(8)
+            .push(face_primary(
+                launcher_catalog::details_open_id(&key),
+                "Restore from .cubekit file…",
+                ViewMessage::RestoreGhostFromKitFile(cube.uuid.clone()),
+            ))
+            .push(
+                Row::new()
+                    .spacing(14)
+                    .align_y(Alignment::Center)
+                    .push(
+                        Action::new(
+                            launcher_catalog::details_phrase_id(&key),
+                            face_button_label(localized_copy("Import with recovery phrase…")),
+                            focus,
+                        )
+                        .height(Length::Fixed(36.0))
+                        .padding([0.0, 16.0])
+                        .style(outlined_style)
+                        .on_press(ViewMessage::ImportGhostWithPhrase(cube.uuid.clone())),
+                    )
+                    .push(face_link(
+                        launcher_catalog::close_details_id(),
+                        CopyText::Back.get(),
+                        ViewMessage::Catalog(CatalogMessage::ClearSelection),
+                    )),
+            )
+            .into(),
+        None => Row::new()
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .push(
+                Action::new(
+                    launcher_catalog::details_open_id(&key),
+                    face_button_label(localized_copy("Import with recovery phrase…")),
+                    focus,
+                )
+                .height(Length::Fixed(36.0))
+                .padding([0.0, 16.0])
+                .style(outlined_style)
+                .on_press(ViewMessage::ImportGhostWithPhrase(cube.uuid.clone())),
+            )
+            .push(face_link(
+                launcher_catalog::close_details_id(),
+                CopyText::Back.get(),
+                ViewMessage::Catalog(CatalogMessage::ClearSelection),
+            ))
+            .into(),
     };
-    let actions = Row::new()
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .push(primary)
-        .push(face_link(
-            launcher_catalog::close_details_id(),
-            CopyText::Back.get(),
-            ViewMessage::Catalog(CatalogMessage::ClearSelection),
-        ));
     // Three actions overrun the 364px face, so Delete takes its own line,
     // next to what it removes.
     let delete = Row::new()
@@ -1315,15 +1455,17 @@ fn floor_slot<'a>(
     dimmed: bool,
     closes_face: bool,
 ) -> Element<'a, ViewMessage> {
+    let passkey_platform = crate::feature_flags::passkey_platform_supported();
     let label = Container::new(floor_label(
         &launcher_catalog::PeerMark::Local(row.mark_seed.clone(), row.mark_style),
         &row.name,
         if row.actionable {
-            unlock_prompt(row.cube)
+            unlock_prompt(row.cube, passkey_platform)
         } else {
             localized_copy("Unavailable on this network")
         },
         dimmed,
+        row.actionable && needs_newer_macos(row.cube, passkey_platform),
     ))
     .width(Length::Fill)
     .center_x(Length::Fill);
@@ -1374,6 +1516,7 @@ fn floor_label<'a, M: 'static>(
     name: &str,
     state: &'static str,
     dimmed: bool,
+    warn: bool,
 ) -> Row<'a, M> {
     let avatar: Element<'a, M> = match mark {
         launcher_catalog::PeerMark::Local(seed, style) => {
@@ -1398,11 +1541,15 @@ fn floor_label<'a, M: 'static>(
                 theme.colors.shell.ink
             }),
         });
-    let state = iced::widget::text(state)
-        .size(13)
-        .style(|theme: &theme::Theme| iced::widget::text::Style {
+    // "Needs macOS 15" takes the warn tone; every other state stays muted.
+    let state = iced::widget::text(state).size(13);
+    let state = if warn {
+        state.style(text_tone(design::Tone::Warn))
+    } else {
+        state.style(|theme: &theme::Theme| iced::widget::text::Style {
             color: Some(theme.colors.shell.muted),
-        });
+        })
+    };
     Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
@@ -1898,10 +2045,10 @@ fn floor_layout<'a>(
     let count = visible.len();
     let ghost_text: Vec<_> = visible
         .iter()
-        .map(|(_, entry)| match entry {
+        .map(|(key, entry)| match entry {
             FloorEntry::Ghost(cube) => Some((
                 super::catalog_display_name(&cube.name),
-                ghost_copy(cube).0,
+                ghost_copy(cube, key.chain).0,
                 launcher_catalog::ghost_kind(cube) == launcher_scene::Ghost::Restorable,
                 cube.mark_seed(),
                 cube.cube_mark_style(),
@@ -1958,6 +2105,11 @@ fn floor_layout<'a>(
         );
     }
 
+    // `.gintro`: a new device with nothing local yet, but Connect has Cubes.
+    // The ghosts stand in the row; this line says what they are.
+    let ghost_intro = projection.locals.is_empty() && selected.is_none() && motion.is_none();
+    let mut ghost_intro_top = GHOST_INTRO_TOP;
+
     // Network activity fills the sky above a browsing floor. An open face
     // rises into that sky, so a selection or a turn clears it.
     if let Some(band) = activity.filter(|_| selected.is_none() && motion.is_none()) {
@@ -1968,7 +2120,20 @@ fn floor_layout<'a>(
         );
         // A hovered Cube bobs up into the sky.
         let sky = sky - launcher_scene::BOB_HEIGHT * layout.scale;
-        stage = stage.push(super::launcher_activity::band_layer(band, sky, now));
+        // The intro speaks for the Cubes, so it keeps the strip of sky just
+        // over them and the band centres in what is left above it. Without
+        // room for both, the band gives way.
+        let band_sky = if ghost_intro {
+            sky - GHOST_INTRO_BLOCK
+        } else {
+            sky
+        };
+        if let Some(layer) = super::launcher_activity::band_layer(band, band_sky, now) {
+            stage = stage.push(layer);
+            if ghost_intro {
+                ghost_intro_top = band_sky;
+            }
+        }
     }
 
     let slots = floor_slots(
@@ -2011,17 +2176,18 @@ fn floor_layout<'a>(
         )
     });
     stage = stage_foot_layer(stage, stage_height, stage_foot(count_line, pager));
-    // `.gintro`: a new device with nothing local yet, but Connect has Cubes.
-    // The ghosts stand in the row; this line says what they are.
-    if projection.locals.is_empty() && selected.is_none() && motion.is_none() {
+    if ghost_intro {
         stage = stage.push(
             Column::new()
                 .width(Length::Fill)
-                .push(Space::new().height(Length::Fixed(GHOST_INTRO_TOP)))
+                .push(Space::new().height(Length::Fixed(ghost_intro_top)))
                 .push(
                     Container::new(
                         Container::new(
                             face_words(GHOST_INTRO, 14.0, coincube_ui::font::REGULAR, true)
+                                .line_height(iced::widget::text::LineHeight::Absolute(
+                                    GHOST_INTRO_LINE_HEIGHT.into(),
+                                ))
                                 .align_x(Alignment::Center),
                         )
                         .max_width(520.0),
@@ -2144,6 +2310,11 @@ fn append_floor_details<'a>(
 
 /// `.gintro { top: 118px }` and its copy.
 const GHOST_INTRO_TOP: f32 = 118.0;
+/// The intro's 14px copy on a 20px line wraps to two lines in its 520px
+/// column. Under Network activity it takes those two lines and a gap over
+/// the Cubes' highest bob, and the band centres in the sky above.
+const GHOST_INTRO_LINE_HEIGHT: f32 = 20.0;
+const GHOST_INTRO_BLOCK: f32 = 2.0 * GHOST_INTRO_LINE_HEIGHT + 16.0;
 pub(super) const GHOST_INTRO: &str = "These Cubes are in COINCUBE | Connect. Select one with a Recovery Kit to restore it here, or create a new Cube.";
 
 #[cfg(test)]
@@ -2574,7 +2745,14 @@ fn floor_stage_labels<'a, M: 'a + 'static>(
         let label: Element<'a, M> = if selected {
             Space::new().into()
         } else {
-            floor_label(&peer.mark, &peer.name, peer.status, true).into()
+            floor_label(
+                &peer.mark,
+                &peer.name,
+                peer.status,
+                true,
+                peer.status == localized_copy(NEEDS_MACOS_15),
+            )
+            .into()
         };
         let covered = launcher_scene::overlaps(
             launcher_scene::bounds(
@@ -2691,6 +2869,18 @@ fn opening_words<'a>(
         })
 }
 
+const OPENING_QUOTE_SIZE: f32 = 22.0;
+const OPENING_QUOTE_LINE_HEIGHT: f32 = 1.5;
+const OPENING_QUOTE_LINES: f32 = 5.0;
+const OPENING_QUOTE_AUTHOR_GAP: f32 = 12.0;
+const OPENING_QUOTE_AUTHOR_SIZE: f32 = 13.0;
+const OPENING_QUOTE_AUTHOR_LINE_HEIGHT: f32 = 1.3;
+const OPENING_QUOTE_BOX: f32 = OPENING_QUOTE_LINES * OPENING_QUOTE_SIZE * OPENING_QUOTE_LINE_HEIGHT
+    + OPENING_QUOTE_AUTHOR_GAP
+    + OPENING_QUOTE_AUTHOR_SIZE * OPENING_QUOTE_AUTHOR_LINE_HEIGHT;
+const OPENING_FLOOR_QUOTE_WIDTH: f32 = 520.0;
+const OPENING_FULL_SCREEN_QUOTE_WIDTH: f32 = 640.0;
+
 /// A loading quote and its attribution.
 fn opening_quote<'a, M: 'a>(quote: &Quote, alpha: f32, quote_width: f32) -> Column<'a, M> {
     use coincube_ui::font;
@@ -2700,25 +2890,26 @@ fn opening_quote<'a, M: 'a>(quote: &Quote, alpha: f32, quote_width: f32) -> Colu
             Container::new(
                 opening_words(
                     quote.localized_text().to_owned(),
-                    22.0,
+                    OPENING_QUOTE_SIZE,
                     font::REGULAR,
                     Tone::Ink,
                     alpha,
                 )
-                .line_height(1.5)
+                .line_height(OPENING_QUOTE_LINE_HEIGHT)
                 .align_x(iced::alignment::Horizontal::Center),
             )
             .max_width(quote_width),
         )
-        .push(Space::new().height(Length::Fixed(12.0)))
+        .push(Space::new().height(Length::Fixed(OPENING_QUOTE_AUTHOR_GAP)))
         .push(
             opening_words(
                 format!("— {}, {}", quote.author, quote.source),
-                13.0,
+                OPENING_QUOTE_AUTHOR_SIZE,
                 font::REGULAR,
                 Tone::Muted,
                 alpha,
             )
+            .line_height(OPENING_QUOTE_AUTHOR_LINE_HEIGHT)
             .align_x(iced::alignment::Horizontal::Center),
         )
 }
@@ -2729,21 +2920,20 @@ fn opening_quotes<'a, M: 'a>(
     alpha: f32,
     quote_width: f32,
 ) -> Element<'a, M> {
+    let layer = |quote: &Quote, alpha| {
+        Container::new(opening_quote::<M>(quote, alpha, quote_width))
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(OPENING_QUOTE_BOX))
+    };
     let Some((last, t)) = face.outgoing else {
-        return opening_quote(face.quote, alpha, quote_width).into();
+        return layer(face.quote, alpha).into();
     };
-    let incoming = opening_quote(face.quote, alpha * t, quote_width);
-    let outgoing = opening_quote(last, alpha * (1.0 - t), quote_width);
-    // The longer quote sizes the stack, and the shorter is centred over it,
-    // so neither is cut off mid-fade.
-    let (base, over) = if last.localized_text().len() > face.quote.localized_text().len() {
-        (outgoing, incoming)
-    } else {
-        (incoming, outgoing)
-    };
+    // Each layer centres its quote and author in the same reserved box.
     Stack::new()
-        .push(base)
-        .push(Container::new(over).center(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fixed(OPENING_QUOTE_BOX))
+        .push(layer(last, alpha * (1.0 - t)))
+        .push(layer(face.quote, alpha * t))
         .into()
 }
 
@@ -2754,6 +2944,24 @@ fn opening_content<'a, M: 'a>(
     alpha: f32,
     quote_width: f32,
     cube_size: f32,
+) -> (Element<'a, M>, Element<'a, M>) {
+    opening_content_with_gap(
+        face,
+        light,
+        alpha,
+        quote_width,
+        cube_size,
+        crate::loader::CUBE_LOADER_GAP,
+    )
+}
+
+fn opening_content_with_gap<'a, M: 'a>(
+    face: &OpeningFace<'a, M>,
+    light: bool,
+    alpha: f32,
+    quote_width: f32,
+    cube_size: f32,
+    gap: f32,
 ) -> (Element<'a, M>, Element<'a, M>) {
     use coincube_ui::font;
     let network = face.cube.network;
@@ -2786,7 +2994,6 @@ fn opening_content<'a, M: 'a>(
     let ready = face.stage == super::launcher_opening::Stage::Ready;
     // The Cube loader: the turning Cube, then the quote, then the status
     // (Robert, 2026-11-27), spaced as `loader::cube_loader`.
-    let gap = crate::loader::CUBE_LOADER_GAP;
     let mut body = Column::new()
         .align_x(Alignment::Center)
         .push(design::turning_cube::turning_cube_faded(
@@ -2891,9 +3098,18 @@ fn opening_face_content<'a, M: 'a>(
     alpha: f32,
     side: f32,
 ) -> Element<'a, M> {
-    let (heading, body) = opening_content(face, light, alpha, 520.0, opening_cube_size(side));
+    let (heading, body) = opening_content(
+        face,
+        light,
+        alpha,
+        OPENING_FLOOR_QUOTE_WIDTH,
+        opening_cube_size(side),
+    );
     let k = side / launcher_scene::OPEN_FACE_SIZE;
-    Container::new(opening_details(heading, body, 44.0 * k, 72.0 * k))
+    // Floor faces are at least 576 px: preserve the full quote column even
+    // when the face is too small for the usual scaled padding.
+    let horizontal = (72.0 * k).min((side - OPENING_FLOOR_QUOTE_WIDTH) / 2.0);
+    Container::new(opening_details(heading, body, 44.0 * k, horizontal))
         .width(Length::Fixed(side))
         .height(Length::Fixed(side))
         .into()
@@ -2957,9 +3173,28 @@ pub(crate) fn opening_full_screen<'a, M: 'a + 'static>(
     let alpha = opening.content(now);
     let scene = project_opening(&face.cube.name, face.cube.network);
     let stage = responsive(move |size: Size| {
-        let (heading, body) =
-            opening_content(&face, light, alpha, 640.0, opening_cube_size(size.height));
-        let top = (size.height * 0.09).min(64.0);
+        // On short / high-zoom stages the fixed five-line quote box plus the
+        // stalled-stage action row would otherwise overflow the viewport;
+        // tighten vertical chrome while preserving `OPENING_QUOTE_BOX`.
+        let compact_stage = size.height < 520.0;
+        let gap = if compact_stage {
+            18.0
+        } else {
+            crate::loader::CUBE_LOADER_GAP
+        };
+        let top = if compact_stage {
+            12.0
+        } else {
+            (size.height * 0.09).min(64.0)
+        };
+        let (heading, body) = opening_content_with_gap(
+            &face,
+            light,
+            alpha,
+            OPENING_FULL_SCREEN_QUOTE_WIDTH,
+            opening_cube_size(size.height),
+            gap,
+        );
         Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2989,26 +3224,23 @@ const OPENING_RAIL_NAME: f32 = 560.0;
 /// `.top.quiet` while a Cube opens: the shared bar, at rest, with the Cube's
 /// name after the brand. Nothing on it is a control until the Cube is open.
 pub(crate) fn opening_rail<'a, M: 'a>(scene: &OpeningScene) -> Element<'a, M> {
-    top_bar::top_bar(
-        top_bar::brand_mark(true),
-        top_bar::resting_icon(top_bar::SLIDERS, top_bar::APP_PREFERENCES),
-    )
-    // Capped, so a long name wraps inside the bar instead of pushing the
-    // network and the glyph out of it. Not Fill: the bar's spacer would
-    // split the row with it and strand the network mid-bar.
-    .lead(
-        Container::new(
-            design::body(
-                CopyText::OpeningCube
-                    .get()
-                    .replacen("{cube_name}", &scene.cube_name, 1),
+    top_bar::top_bar(top_bar::brand_mark(true), top_bar::resting_settings())
+        // Capped, so a long name wraps inside the bar instead of pushing the
+        // network and the glyph out of it. Not Fill: the bar's spacer would
+        // split the row with it and strand the network mid-bar.
+        .lead(
+            Container::new(
+                design::body(CopyText::OpeningCube.get().replacen(
+                    "{cube_name}",
+                    &scene.cube_name,
+                    1,
+                ))
+                .wrapping(Wrapping::WordOrGlyph),
             )
-            .wrapping(Wrapping::WordOrGlyph),
+            .max_width(OPENING_RAIL_NAME),
         )
-        .max_width(OPENING_RAIL_NAME),
-    )
-    .lead(design::caption(scene.network.label()))
-    .into()
+        .lead(design::caption(scene.network.label()))
+        .into()
 }
 
 /// Places the real loader stage under the quiet Opening rail. The loader body
@@ -3093,7 +3325,7 @@ mod tests {
             has_vault: None,
         };
         assert!(launcher_catalog::remote_restore(&cube).action.is_none());
-        let id = launcher_catalog::details_open_id(&launcher_catalog::ghost_key(&cube));
+        let id = launcher_catalog::details_phrase_id(&launcher_catalog::ghost_key(&cube));
         for (light, theme) in [(false, theme::Theme::dark()), (true, theme::Theme::light())] {
             let shell = theme.colors.shell;
             let face: Element<'_, ViewMessage> =
@@ -3806,6 +4038,7 @@ mod tests {
     #[test]
     fn cube_face_shows_unlock_route_without_inventing_backup_status() {
         use launcher_scene::{rest_face_svg, Face};
+        let _platform = crate::feature_flags::test_override::passkey_platform(true);
         let mut cube = crate::app::settings::CubeSettings::new_with_raw_id(
             "fixture".into(),
             "Fixture".into(),
@@ -3815,7 +4048,9 @@ mod tests {
         let attention = "M12 7.5v5.5";
         // No kit and no confirmed recovery phrase: the one warning.
         let no_kit = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
-        assert_eq!(unlock_prompt(&cube), "PIN prompt");
+        assert_eq!(unlock_prompt(&cube, true), "PIN prompt");
+        // A PIN Cube's hint does not depend on the passkey API.
+        assert_eq!(unlock_prompt(&cube, false), "PIN prompt");
         assert_eq!(cube.recovery_kit_badge(), KitBadge::NoKit);
         assert_eq!(launcher_gpu::marks(&cube).backup, BackupMark::Attention);
         assert!(no_kit.contains(lock) && no_kit.contains(attention));
@@ -3843,7 +4078,9 @@ mod tests {
             label: None,
         });
         let passkey = rest_face_svg(Face::Right, launcher_gpu::marks(&cube), false).unwrap();
-        assert_eq!(unlock_prompt(&cube), "Passkey prompt");
+        assert_eq!(unlock_prompt(&cube, true), "Passkey prompt");
+        // macOS 14: no passkey API, so the hint names the requirement.
+        assert_eq!(unlock_prompt(&cube, false), "Needs macOS 15");
         assert!(!passkey.contains(lock));
     }
 
@@ -3981,6 +4218,65 @@ mod tests {
         assert!(mounted.contains("Everyday") && mounted.contains("Old laptop"));
     }
 
+    /// Network activity and the intro share the sky over the ghosts: the
+    /// band's facts end above the intro line, never across it.
+    #[test]
+    fn the_ghost_intro_sits_under_network_activity_without_overlap() {
+        use super::super::launcher_activity::sample_snapshot;
+        let mut home = home_with_cubes();
+        home.state = super::super::State::NoCube { create_cube: false };
+        home.catalog.selected = None;
+        home.catalog.mode = LauncherMode::Cubes;
+        home.remote_cubes = vec![ghost_fixture("kit", "Chester", true)];
+        home.catalog
+            .activity
+            .show_for_test(ChainId::Bitcoin, Ok(sample_snapshot()));
+        let band_texts = [
+            "BLOCK",
+            "NEXT HALVING",
+            "from Connect",
+            "worth of txs waiting to confirm",
+            "to make the next block",
+            "in 81,588 blocks",
+        ];
+        let mut both_shown = false;
+        for (size, available) in [
+            ((1152, 768), 600.0),
+            ((1280, 800), 640.0),
+            ((1440, 1250), 1100.0),
+        ] {
+            let at = format!("ghost-intro-activity-{}x{}", size.0, size.1);
+            let mounted = capture::inspect_full_window(
+                &at,
+                floor_body_in(&home, available),
+                size,
+                "dark",
+                theme::Theme::dark(),
+            );
+            let intro = mounted
+                .text_bounds(GHOST_INTRO)
+                .unwrap_or_else(|| panic!("{}: missing intro", at));
+            if !mounted.contains("NEXT HALVING") {
+                continue;
+            }
+            both_shown = true;
+            for words in band_texts {
+                let fact = mounted
+                    .text_bounds(words)
+                    .unwrap_or_else(|| panic!("{}: missing {:?}", at, words));
+                assert!(
+                    fact.y + fact.height <= intro.y,
+                    "{}: {:?} {:?} runs into the intro {:?}",
+                    at,
+                    words,
+                    fact,
+                    intro
+                );
+            }
+        }
+        assert!(both_shown, "no size showed the band beside the intro");
+    }
+
     #[test]
     fn a_selected_ghost_shows_restore_or_the_recovery_phrase_on_its_face() {
         let mut home = home_with_cubes();
@@ -4038,7 +4334,211 @@ mod tests {
     }
 
     #[test]
+    fn ghost_details_localizes_primary_and_phrase_actions_in_spanish() {
+        use coincube_ui::locale::{render_in, Language};
+
+        let restorable = ghost_fixture("kit", "Passkey", true);
+        let nokit = ghost_fixture("nokit", "Old laptop", false);
+        let mut blake2b = ghost_fixture("b2b", "Blake2b cube", false);
+        blake2b.network = crate::app::settings::network_to_api_string(ChainId::BitcoinBlake2b);
+
+        for (case, cube, chain, expected, absent) in [
+            (
+                "connect-kit-ghost",
+                &restorable,
+                ChainId::Bitcoin,
+                vec!["Restaurar en este dispositivo"],
+                vec!["Restore to this device"],
+            ),
+            (
+                "no-kit-ghost",
+                &nokit,
+                ChainId::Bitcoin,
+                vec![
+                    "Restaurar desde archivo .cubekit…",
+                    "Importar con frase de recuperación…",
+                ],
+                vec![
+                    "Restore from .cubekit file…",
+                    "Import with recovery phrase…",
+                ],
+            ),
+            (
+                "blake2b-ghost",
+                &blake2b,
+                ChainId::BitcoinBlake2b,
+                vec!["Importar con frase de recuperación…"],
+                vec!["Import with recovery phrase…"],
+            ),
+        ] {
+            let mounted = capture::inspect(
+                "ghost-details-es",
+                render_in(Language::Spanish, || ghost_details(cube, chain, false)),
+                (480, 640),
+                "dark",
+                theme::Theme::dark(),
+            );
+            // Name the fixture case rather than cube.uuid in assertion output.
+            for label in expected {
+                assert!(
+                    mounted.contains(label),
+                    "{}: missing Spanish label {:?}",
+                    case,
+                    label
+                );
+            }
+            for raw in absent {
+                assert!(
+                    !mounted.contains(raw),
+                    "{}: raw English label {:?} leaked in Spanish",
+                    case,
+                    raw
+                );
+            }
+        }
+    }
+
+    fn home_with_passkey_travel() -> Home {
+        let mut home = home_with_cubes();
+        if let super::super::State::Cubes { cubes, .. } = &mut home.state {
+            cubes[1].passkey_metadata = Some(crate::app::settings::PasskeyMetadata {
+                credential_id: "fixture".into(),
+                rp_id: "example.test".into(),
+                created_at: 0,
+                label: None,
+            });
+        }
+        home
+    }
+
+    /// macOS 14 (passkey API stubbed off), floor: the passkey Cube says
+    /// "Needs macOS 15", its face explains why and offers Restore where Open
+    /// was, and Restore sends the existing `RestoreFromRecoveryKit` for it.
+    #[test]
+    fn launcher_passkey_cube_without_passkey_api_needs_macos_15_and_offers_restore() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(false);
+        let mut home = home_with_passkey_travel();
+        home.catalog.mode = LauncherMode::Cubes;
+        // Add outer PIN peers so a dimmed peer label stays uncovered beside
+        // Travel's open face, matching `selected_floor_keeps_a_real_cube_and_its_peers_reachable`.
+        if let super::super::State::Cubes { cubes, .. } = &mut home.state {
+            for name in ["Studio", "Lab"] {
+                cubes.push(crate::app::settings::CubeSettings::new_with_raw_id(
+                    name.to_lowercase(),
+                    name.into(),
+                    ChainId::Bitcoin,
+                ));
+            }
+        }
+        let selected = CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: "second".into(),
+        };
+        let mounted = capture::inspect_full_window(
+            "cdsk42-floor-needs-macos-15",
+            floor_body(&home),
+            (1440, 900),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(mounted.contains("Needs macOS 15"));
+        assert!(!mounted.contains("Passkey prompt"));
+        assert!(mounted.contains(RESTORE_FROM_RECOVERY_KIT));
+        assert!(mounted.contains(crate::services::passkey::PLATFORM_UNSUPPORTED_UNLOCK));
+        // The PIN peer keeps its own hint.
+        assert!(mounted.contains("PIN prompt"));
+        assert!(mounted.has_focus(launcher_catalog::details_open_id(&selected)));
+
+        let restore = capture::activate(
+            floor_body(&home),
+            launcher_catalog::details_open_id(&selected),
+            (1440, 900),
+            false,
+        );
+        assert!(
+            matches!(
+                restore.as_slice(),
+                [ViewMessage::RestoreFromRecoveryKit(uuid)] if uuid == "second"
+            ),
+            "{:?}",
+            restore
+        );
+    }
+
+    /// The same Cube in the List: the row's details say "Needs macOS 15",
+    /// carry the explanation, and Restore emits `RestoreFromRecoveryKit`.
+    #[test]
+    fn launcher_list_passkey_cube_without_passkey_api_offers_restore() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(false);
+        let home = home_with_passkey_travel();
+        let selected = CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: "second".into(),
+        };
+        let mounted = capture::inspect_full_window(
+            "cdsk42-list-needs-macos-15",
+            list_body(&home),
+            (1440, 900),
+            "light",
+            theme::Theme::light(),
+        );
+        assert!(mounted.contains("Needs macOS 15"));
+        assert!(!mounted.contains("Passkey prompt"));
+        assert!(mounted.contains(RESTORE_FROM_RECOVERY_KIT));
+        assert!(mounted.contains(crate::services::passkey::PLATFORM_UNSUPPORTED_UNLOCK));
+        assert!(!mounted.contains("The next screen checks access before this Cube opens."));
+        let restore = capture::activate(
+            list_body(&home),
+            launcher_catalog::details_open_id(&selected),
+            (1440, 900),
+            false,
+        );
+        assert!(
+            matches!(
+                restore.as_slice(),
+                [ViewMessage::RestoreFromRecoveryKit(uuid)] if uuid == "second"
+            ),
+            "{:?}",
+            restore
+        );
+    }
+
+    /// With the passkey API (macOS 15+) the same Cube is unchanged: "Passkey
+    /// prompt" and Open, no Restore and no macOS message.
+    #[test]
+    fn launcher_passkey_cube_with_passkey_api_is_unchanged() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(true);
+        let home = home_with_passkey_travel();
+        let selected = CubeCatalogKey {
+            chain: ChainId::Bitcoin,
+            cube_id: "second".into(),
+        };
+        let mounted = capture::inspect_full_window(
+            "cdsk42-list-passkey-prompt",
+            list_body(&home),
+            (1440, 900),
+            "dark",
+            theme::Theme::dark(),
+        );
+        assert!(mounted.contains("Passkey prompt"));
+        assert!(!mounted.contains("Needs macOS 15"));
+        assert!(!mounted.contains(RESTORE_FROM_RECOVERY_KIT));
+        let open = capture::activate(
+            list_body(&home),
+            launcher_catalog::details_open_id(&selected),
+            (1440, 900),
+            false,
+        );
+        assert!(
+            matches!(open.as_slice(), [ViewMessage::RunCatalog(key)] if key == &selected),
+            "{:?}",
+            open
+        );
+    }
+
+    #[test]
     fn selected_floor_keeps_a_real_cube_and_its_peers_reachable() {
+        let _platform = crate::feature_flags::test_override::passkey_platform(true);
         let mut home = home_with_cubes();
         home.catalog.mode = LauncherMode::Cubes;
         if let super::super::State::Cubes { cubes, .. } = &mut home.state {
@@ -4140,7 +4640,7 @@ mod tests {
         assert!(!pin.contains("Enter PIN for"));
         assert!(pin.has_focus(crate::pin_input::first_digit_id()));
         // The quiet Launcher bars stand behind the face.
-        assert!(pin.contains("App preferences"));
+        assert!(pin.contains("Settings"));
         assert!(pin.contains("Create Cube"));
 
         let passkey =
@@ -4633,7 +5133,7 @@ mod tests {
         assert!(light.contains("NEXT HALVING"));
         assert!(dock.contains("Network activity"));
         assert!(!dock.contains("Block 968,412"));
-        assert!(!dock.contains("Turn off in App preferences"));
+        assert!(!dock.contains("Turn off in Settings"));
         // The narrowest window still fits the selector beside the limit text.
         let narrow = capture::inspect_filled(
             "launcher-activity-dock-narrow",
@@ -4652,7 +5152,7 @@ mod tests {
             "Block 968,412 · COINCUBE | Connect",
             "Automatic",
             "Local node",
-            "Turn off in App preferences",
+            "Turn off in Settings",
         ] {
             assert!(menu.contains(item), "missing {:?}", item);
         }
@@ -4667,7 +5167,7 @@ mod tests {
             .show_for_test(ChainId::Bitcoin, Err(Unavailable::LocalNodeNotRunning));
         assert!(!inspect(&home, "launcher-activity-unavailable").contains("NEXT HALVING"));
         assert!(launcher(&home, "launcher-activity-why").contains("Local node didn't answer"));
-        // Turned off in App preferences: no band and no dock control.
+        // Turned off in Settings › This device › Launcher: no band and no dock control.
         home.catalog
             .activity
             .show_for_test(ChainId::Bitcoin, Ok(sample_snapshot()));
@@ -5446,6 +5946,166 @@ mod tests {
         }
     }
 
+    #[test]
+    fn opening_face_status_stays_put_for_every_loading_quote() {
+        use super::super::launcher_opening::Stage;
+        use coincube_ui::locale::{render_in, Language};
+
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../coincube-ui/static/loading-quotes.json"
+        ))
+        .unwrap();
+        let quotes: Vec<Quote> = serde_json::from_value(catalog["quotes"].clone()).unwrap();
+        let quotes: Vec<_> = quotes
+            .iter()
+            .filter(|quote| quote.contexts.iter().any(|context| context == "loading"))
+            .collect();
+        assert!(!quotes.is_empty());
+        let cube = crate::app::settings::CubeSettings::new_with_raw_id(
+            "fixture".into(),
+            "Everyday".into(),
+            ChainId::Bitcoin,
+        );
+        for language in [Language::English, Language::Spanish] {
+            for (floor_side, size, box_width) in [
+                (Some(576.0), (576, 576), 520.0),
+                (Some(700.0), (700, 700), 556.0),
+                (None, (1024, 768), 928.0),
+            ] {
+                let width = if floor_side.is_some() { 520.0 } else { 640.0 };
+                let mut baseline: Option<(f32, f32)> = None;
+                let mut heights = Vec::new();
+                let inspect = |quote, outgoing| {
+                    let face = OpeningFace {
+                        cube: &cube,
+                        quote,
+                        outgoing,
+                        stage: Stage::StartingDaemon,
+                        stalled: false,
+                        reduced: false,
+                        cancel: || (),
+                        without_spark: || (),
+                    };
+                    let content = render_in(language, || match floor_side {
+                        Some(side) => opening_face_content(&face, false, 1.0, side),
+                        None => {
+                            let (heading, body) = opening_content(
+                                &face,
+                                false,
+                                1.0,
+                                640.0,
+                                opening_cube_size(size.1 as f32),
+                            );
+                            opening_details(heading, body, 64.0, 48.0)
+                        }
+                    });
+                    let at = format!(
+                        "opening-face-{}-{language:?}-{floor_side:?}-fade{}",
+                        quote.id,
+                        outgoing.is_some()
+                    );
+                    (
+                        capture::inspect_rendered_filled(
+                            &at,
+                            content,
+                            size,
+                            "dark",
+                            theme::Theme::dark(),
+                        ),
+                        at,
+                    )
+                };
+                let check = |shown: &capture::Inspection, at: &str, quote: &Quote| {
+                    render_in(language, || {
+                        // Measure without the box's height constraint so a
+                        // future overlong quote cannot pass by being clipped.
+                        // Only the quote text is capped at 520/640 px; the
+                        // attribution keeps the body's available width.
+                        let natural = capture::inspect_filled(
+                            at,
+                            opening_quote::<()>(quote, 1.0, width).into(),
+                            (box_width as u32, 768),
+                            "dark",
+                            theme::Theme::dark(),
+                            (box_width as u32, 768),
+                        );
+                        let said = natural
+                            .text_bounds(quote.localized_text())
+                            .unwrap_or_else(|| panic!("{}: missing quote", at));
+                        let attribution = format!("— {}, {}", quote.author, quote.source);
+                        let by = natural
+                            .text_bounds(&attribution)
+                            .unwrap_or_else(|| panic!("{}: missing author", at));
+                        for (words, expected) in
+                            [(quote.localized_text(), said), (&attribution, by)]
+                        {
+                            let actual = shown
+                                .text_bounds(words)
+                                .unwrap_or_else(|| panic!("{}: missing text {:?}", at, words));
+                            assert!(
+                                (actual.width - expected.width).abs() <= 0.5
+                                    && (actual.height - expected.height).abs() <= 0.5,
+                                "{}", format!("{at}: text changed size or was clipped: {actual:?}, natural {expected:?}")
+                            );
+                        }
+                        assert!(
+                            by.y + by.height - said.y <= 193.9 + 0.5,
+                            "{}",
+                            format!(
+                                "{at}: quote and author exceed five-line box: {said:?}, {by:?}"
+                            )
+                        );
+                        shown.assert_loader_quote_box(
+                            at,
+                            (quote.localized_text(), &attribution),
+                            Stage::StartingDaemon.text(),
+                            Size::new(box_width, 5.0 * 33.0 + 12.0 + 13.0 * 1.3),
+                            32.0,
+                        )
+                    })
+                };
+                for &quote in &quotes {
+                    let (shown, at) = inspect(quote, None);
+                    let (cube, status, height) = check(&shown, &at, quote);
+                    if let Some((expected_cube, expected_status)) = baseline {
+                        assert!(
+                            (cube - expected_cube).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: Cube moved")
+                        );
+                        assert!(
+                            (status - expected_status).abs() <= 0.5,
+                            "{}",
+                            format!("{at}: status moved")
+                        );
+                    } else {
+                        baseline = Some((cube, status));
+                    }
+                    heights.push((height, quote));
+                }
+                heights.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let shortest = heights.first().unwrap().1;
+                let longest = heights.last().unwrap().1;
+                let (shown, at) = inspect(longest, Some((shortest, 0.5)));
+                for quote in [shortest, longest] {
+                    let at = format!("{at}-{}", quote.id);
+                    let (cube, status, _) = check(&shown, &at, quote);
+                    let (expected_cube, expected_status) = baseline.unwrap();
+                    assert!(
+                        (cube - expected_cube).abs() <= 0.5,
+                        "{}",
+                        format!("{at}: crossfade Cube moved")
+                    );
+                    assert!(
+                        (status - expected_status).abs() <= 0.5,
+                        "{}",
+                        format!("{at}: crossfade status moved")
+                    );
+                }
+            }
+        }
+    }
+
     fn assert_opening_face_rendered(
         face: &OpeningFace<'_, ()>,
         language: coincube_ui::locale::Language,
@@ -5754,5 +6414,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ghost_details_copy_and_buttons_localize_and_match_blake2b_support() {
+        use coincube_ui::locale::{render_in, Language};
+
+        let make_ghost = |network: &str, has_recovery_kit: bool| super::super::RemoteCube {
+            id: 1,
+            uuid: "ghost-1".into(),
+            name: "Remote".into(),
+            network: network.into(),
+            has_recovery_kit,
+            has_encrypted_seed: false,
+            status_probe_failed: false,
+            phone_recoverable: false,
+            phone_full_cube: false,
+            encryption_pubkey: None,
+            has_vault: None,
+            mark_variation: 0,
+            mark_style: Default::default(),
+        };
+
+        // Blake2b ghost guidance never mentions .cubekit in either language.
+        for has_kit in [false, true] {
+            let ghost = make_ghost("bitcoin_blake2b", has_kit);
+            for language in [Language::English, Language::Spanish] {
+                let (_, _, note) =
+                    render_in(language, || ghost_copy(&ghost, ChainId::BitcoinBlake2b));
+                assert!(
+                    !note.contains(".cubekit"),
+                    "Blake2b ghost guidance must be phrase-only ({:?}, has_kit={}): {}",
+                    language,
+                    has_kit,
+                    note
+                );
+            }
+        }
+
+        // Non-Blake2b ghost details in Spanish localize both primary and secondary action labels.
+        let btc_ghost = make_ghost("bitcoin", false);
+        let es_labels = render_in(Language::Spanish, || {
+            ghost_details(&btc_ghost, ChainId::Bitcoin, false)
+        });
+        let shown = super::super::restore_frame::rendered_labels(es_labels).await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Restaurar desde archivo .cubekit…"),
+            "{:?}",
+            shown
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Importar con frase de recuperación…"),
+            "{:?}",
+            shown
+        );
     }
 }

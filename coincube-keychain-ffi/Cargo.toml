@@ -8,6 +8,15 @@ license-file = "../LICENCE"
 description = "C ABI over coincube-core's unified sighash and P2WSH unified signing, for the Keychain phone signer"
 publish = false
 
+# Standalone single-member workspace with its own Cargo.lock, excluded from the
+# root workspace (see the root Cargo.toml). COINCUBE Mobile builds this crate
+# from a pinned commit of this repo; on its own lockfile that build resolves
+# only coincube-core's graph instead of every desktop dependency. The lockfile
+# was cut from the root one, so both sign with the same dependency versions.
+[workspace]
+members = ["."]
+resolver = "2"
+
 [dependencies]
 # The only dependency, deliberately. Everything this crate needs from the
 # bitcoin/miniscript/bip39 stack comes through coincube-core's re-exports
@@ -32,3 +41,27 @@ too_many_arguments = "allow"
 # the known-answer test in `tests/` exercises the shipped boundary.
 crate-type = ["rlib", "staticlib", "cdylib"]
 doctest = false
+
+# Mirrors the root workspace's profiles that reach this crate, since a separate
+# workspace inherits none of them. `minimal` keeps the README's size figures
+# and `contrib/abi_smoke.c` reproducible; the two KDF crates keep the test
+# profile as fast as it was under the root workspace.
+[profile.minimal]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+strip = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

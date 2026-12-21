@@ -128,3 +128,26 @@ At runtime the gui looks for the bridge next to its own executable, then falls b
 `coincube-spark-bridge/target/{debug,release}/` so a checkout works without copying anything.
 `COINCUBE_SPARK_BRIDGE_PATH` overrides both. See [`SPARK_WALLET.md`](./SPARK_WALLET.md) for how
 release artifacts ship it.
+
+### The Breez API key
+
+The Spark wallet needs a Breez API key at run time; everything else (the Vault included) works
+without one. A build of your own has no key unless you supply one:
+
+- A **release-profile** build (`--release` or `--profile minimal`) without a key reports Spark as
+  "not configured".
+- A **debug** build falls back to the placeholder `DUMMY_BREEZ_API_KEY`. The bridge starts, but
+  Breez does not accept the placeholder.
+
+To use Spark on a build of your own, get a key from
+[Breez](https://sdk-doc-spark.breez.technology/), then either set `BREEZ_API_KEY` in the
+environment when you start the app, or put the key in a file named `breez-api-key` beside the
+`coincube` executable (`Contents/Resources/breez-api-key` in a macOS app bundle). See
+[`SPARK_WALLET.md`](./SPARK_WALLET.md#breez-api-key) for the full lookup order.
+
+Comparing a rebuild with a release binary needs no key: the release workflow builds its binaries
+without one and ships the key as that separate file. (Releases up to v1.1.2, and nightlies built
+before the key file shipped, compiled the key into the binaries.) Only the Linux build is being
+made reproducible so far; see [`RELEASE.md`](./RELEASE.md) and the manual Linux reproducibility check
+(`.github/workflows/reproducibility.yml`). The macOS and Windows binaries carry their code
+signatures, which a rebuild cannot reproduce.

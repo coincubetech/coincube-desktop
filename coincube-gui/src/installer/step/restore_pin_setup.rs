@@ -128,7 +128,7 @@ impl Step for RestorePinSetupStep {
         true
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         // Keep Context in a consistent state if the user navigates
         // back past this step — otherwise a later step might still
         // see a stale PIN from a prior pass of the wizard.

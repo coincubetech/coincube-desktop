@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use super::ecies::ArtifactKind;
 use super::error::EciesError;
 use super::wire::wire_to_envelope;
-use super::{open_with_shared_key, transport_keypair, unwrap_shared_key, SCHEME};
+use super::{open_with_shared_key, transport_keypair, unwrap_shared_key, TransportKeypair, SCHEME};
 use crate::services::coincube::InheritanceEnvelopeWire;
 use crate::services::connect::grpc::session::{DecryptOutcome, DecryptRelay};
 use crate::services::recovery::{DecryptedKit, DescriptorBlob, SeedBlob, BLOB_VERSION};
@@ -174,7 +174,20 @@ pub async fn decrypt_envelopes(
     cube_id: u64,
     wires: &[InheritanceEnvelopeWire],
 ) -> Result<DecryptedKit, HeirDecryptError> {
-    let raw = decrypt_envelopes_raw(grpc, cube_id, wires).await?;
+    decrypt_envelopes_with(grpc, cube_id, wires, &transport_keypair()).await
+}
+
+/// [`decrypt_envelopes`] with a caller-held transport keypair, so the caller
+/// can show the key's verification code while the phone is asked to approve
+/// (CDSK-79 D2): the phone shows the code for the key it wraps `K` to, and a
+/// mismatch means Connect swapped the key.
+pub async fn decrypt_envelopes_with(
+    grpc: &mut impl DecryptRelay,
+    cube_id: u64,
+    wires: &[InheritanceEnvelopeWire],
+    transport: &TransportKeypair,
+) -> Result<DecryptedKit, HeirDecryptError> {
+    let raw = decrypt_envelopes_raw_with(grpc, cube_id, wires, transport).await?;
     let mut artifacts = Vec::with_capacity(raw.len());
     for (kind, plaintext) in raw {
         let artifact = match kind {
@@ -209,14 +222,24 @@ pub async fn decrypt_envelopes_raw(
     cube_id: u64,
     wires: &[InheritanceEnvelopeWire],
 ) -> Result<Vec<(ArtifactKind, Zeroizing<Vec<u8>>)>, HeirDecryptError> {
+    decrypt_envelopes_raw_with(grpc, cube_id, wires, &transport_keypair()).await
+}
+
+/// [`decrypt_envelopes_raw`] with a caller-held transport keypair (see
+/// [`decrypt_envelopes_with`]).
+pub async fn decrypt_envelopes_raw_with(
+    grpc: &mut impl DecryptRelay,
+    cube_id: u64,
+    wires: &[InheritanceEnvelopeWire],
+    transport: &TransportKeypair,
+) -> Result<Vec<(ArtifactKind, Zeroizing<Vec<u8>>)>, HeirDecryptError> {
     if wires.is_empty() {
         return Err(HeirDecryptError::MissingMaterial);
     }
-    // Fresh transport keypair for this recovery — in memory only, never
-    // persisted. The Keychain wraps each `K` to its pubkey; we unwrap with the
+    // The transport keypair is fresh for this recovery — in memory only, never
+    // persisted. The phone wraps each `K` to its pubkey; we unwrap with the
     // private scalar. Reused across the descriptor + seed requests; the
     // per-request `request_id` keeps each wrap bound to its own request (§4b).
-    let transport = transport_keypair();
     let cube_id_str = cube_id.to_string();
 
     // Refuse any scheme we can't open before creating a single request — an
@@ -257,7 +280,7 @@ pub async fn decrypt_envelopes_raw(
     let mut artifacts = Vec::with_capacity(pending.len());
     for (request_id, wire) in pending {
         let wrapped = await_wrapped_key(grpc, &request_id).await?;
-        let k = unwrap_shared_key(&transport, &request_id, &wrapped)?;
+        let k = unwrap_shared_key(transport, &request_id, &wrapped)?;
         let keyholder_key_id = wire.keyholder_key_id.ok_or_else(|| {
             HeirDecryptError::Envelope("recovery envelope is missing keyholderKeyId".into())
         })?;
@@ -310,6 +333,7 @@ mod tests {
     use coincube_core::miniscript::bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv, Xpub};
     use coincube_core::miniscript::bitcoin::secp256k1::{PublicKey, Secp256k1};
     use coincube_core::miniscript::bitcoin::Network;
+    use std::convert::TryInto;
     use std::str::FromStr;
     use zeroize::Zeroizing;
 
@@ -528,6 +552,8 @@ mod tests {
         /// What each poll returns. `Rejected` lets phase 2 terminate on the
         /// first poll without needing a real wrapped key.
         poll_outcome: DecryptOutcome,
+        /// Every transport pubkey a create relayed to the phone.
+        transport_pubkeys: Vec<Vec<u8>>,
     }
 
     impl MockRelay {
@@ -537,6 +563,7 @@ mod tests {
                 fail_create_on: None,
                 creates_seen: 0,
                 poll_outcome,
+                transport_pubkeys: Vec::new(),
             }
         }
 
@@ -555,8 +582,9 @@ mod tests {
             _request_id: String,
             _cube_id: String,
             artifact_kind: String,
-            _transport_pubkey: Vec<u8>,
+            transport_pubkey: Vec<u8>,
         ) -> Result<(), tonic::Status> {
+            self.transport_pubkeys.push(transport_pubkey);
             self.creates_seen += 1;
             self.calls.push(RelayCall::Create(artifact_kind));
             if self.fail_create_on == Some(self.creates_seen) {
@@ -586,6 +614,28 @@ mod tests {
         let descriptor_json = serde_json::to_vec(&sample_descriptor_blob()).unwrap();
         let seed_json = serde_json::to_vec(&sample_seed_blob()).unwrap();
         build_escrow_set(&khs, CUBE, &descriptor_json, Some(&seed_json)).unwrap()
+    }
+
+    /// CDSK-79 D2: the caller's transport key is the one relayed to the phone
+    /// for every request, so the verification code the Desktop shows is the
+    /// code of the key the phone will wrap `K` to.
+    #[tokio::test]
+    async fn the_shown_code_belongs_to_the_relayed_transport_key() {
+        use crate::services::connect::crypto::recovery_transport_code;
+        let set = two_envelope_set();
+        let transport = transport_keypair();
+        let mut relay = MockRelay::new(DecryptOutcome::Rejected);
+        let res = decrypt_envelopes_with(&mut relay, CUBE, &set, &transport).await;
+        assert!(matches!(res, Err(HeirDecryptError::Rejected)));
+        assert_eq!(relay.transport_pubkeys.len(), 2);
+        for pk in &relay.transport_pubkeys {
+            assert_eq!(pk.as_slice(), transport.public_key().as_slice());
+            let pk: [u8; 33] = pk.as_slice().try_into().unwrap();
+            assert_eq!(
+                recovery_transport_code(&pk),
+                recovery_transport_code(&transport.public_key())
+            );
+        }
     }
 
     #[tokio::test]

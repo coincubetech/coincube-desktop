@@ -1,11 +1,12 @@
 //! Raw HTTP layer. Consumers should never call this directly -- go through [`crate::BrantaService`].
 //!
-//! Transcribed from `Branta/V2/Services/BrantaClient.cs`. Historical note: dotnet/js/dart/python
-//! previously had a bug in the logo-domain-check loop where an early `return` (instead of
-//! `continue`) meant only the first payment in a GET response list was actually domain-checked;
-//! this port never had that bug (it always used `continue`). All six SDKs were fixed to check
-//! every payment, and every logo-bearing field, as of the 2026-09 logo-URL validation hardening
-//! -- see `CLAUDE.md`.
+//! Historical note: several earlier SDK releases had a bug in the logo-domain-check loop where an
+//! early `return` (instead of `continue`) meant only the first payment in a GET response list was
+//! actually domain-checked; this crate never had that bug (it always used `continue`). Every SDK
+//! now checks every payment, and every logo-bearing field, as of the 2026-09 logo-URL validation
+//! hardening -- see `CLAUDE.md`.
+
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
@@ -18,10 +19,11 @@ use crate::options::BrantaApiOptions;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Tenshu patch: upper bound on a payment-lookup response body (see TENSHU_PROVENANCE.md).
-pub(crate) const MAX_LOOKUP_RESPONSE_BYTES: usize = 256 * 1024;
+/// Value of the `X-Branta-SDK` header sent on `POST /v2/payments` only. The version comes from
+/// this crate's `Cargo.toml` at compile time, so it cannot drift.
+const SDK_HEADER_VALUE: &str = concat!("rust/", env!("CARGO_PKG_VERSION"));
 
-/// Matches .NET's `Uri.EscapeDataString`: percent-encode everything except unreserved characters
+/// Percent-encode everything except RFC 3986 unreserved characters
 /// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`). Crucially this encodes `+`, `/`, and `=`, which
 /// routinely appear in base64 ciphertext lookup values -- `application/x-www-form-urlencoded`
 /// escaping (e.g. `url::form_urlencoded`) is the wrong tool here and would corrupt those values.
@@ -52,7 +54,7 @@ pub trait BrantaClientTrait: Send + Sync {
     ) -> Result<bool, BrantaError>;
 }
 
-pub struct BrantaClient {
+pub(crate) struct BrantaClient {
     http: reqwest::Client,
     default_options: BrantaApiOptions,
     /// Sent on payment lookups when set. Live integration tests pass
@@ -66,14 +68,16 @@ pub struct BrantaClient {
 }
 
 impl BrantaClient {
+    /// Constructs a client with a 30s HTTP timeout so hung networks become
+    /// [`BrantaError::Incomplete`] on verify.
     pub fn new(default_options: BrantaApiOptions) -> Self {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest client with timeout");
         Self {
-            // Tenshu patch: never follow redirects, so a redirect target cannot receive the
-            // lookup token. Same panic-on-TLS-init-failure behavior as `reqwest::Client::new()`.
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("HTTP client"),
+            http,
             default_options,
             integration_metrics_token: None,
             #[cfg(test)]
@@ -178,22 +182,22 @@ impl BrantaClient {
             )?;
             check(
                 payment
-                    .child_platform
-                    .as_ref()
+                    .effective_brand()
                     .and_then(|p| p.logo_url.as_deref()),
-                "child_platform.logo_url",
+                "brand.logo_url",
             )?;
             check(
                 payment
-                    .child_platform
-                    .as_ref()
+                    .effective_brand()
                     .and_then(|p| p.logo_light_url.as_deref()),
-                "child_platform.logo_light_url",
+                "brand.logo_light_url",
             )?;
         }
         Ok(())
     }
 }
+
+pub(crate) const MAX_LOOKUP_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[async_trait]
 impl BrantaClientTrait for BrantaClient {
@@ -225,7 +229,6 @@ impl BrantaClientTrait for BrantaClient {
             return Err(BrantaError::Incomplete);
         }
 
-        // Tenshu patch: read at most MAX_LOOKUP_RESPONSE_BYTES; anything larger is incomplete.
         if response
             .content_length()
             .is_some_and(|len| len > MAX_LOOKUP_RESPONSE_BYTES as u64)
@@ -249,7 +252,20 @@ impl BrantaClientTrait for BrantaClient {
             return Ok(Vec::new());
         }
 
-        let payments: Vec<Payment> = serde_json::from_slice(&bytes)?;
+        let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            // Malformed JSON — unfinished lookup, not a crash.
+            Err(_) => return Err(BrantaError::Incomplete),
+        };
+        if !value.is_array() {
+            // Match the other SDKs: non-array 200 bodies decode as an empty list.
+            return Ok(Vec::new());
+        }
+        let payments: Vec<Payment> = match serde_json::from_value(value) {
+            Ok(payments) => payments,
+            // Bad row shape — unfinished lookup, not a crash.
+            Err(_) => return Err(BrantaError::Incomplete),
+        };
 
         self.verify_logo_urls(&base_url, &payments)?;
 
@@ -270,6 +286,7 @@ impl BrantaClientTrait for BrantaClient {
             .post(format!("{base_url}/v2/payments"))
             .bearer_auth(api_key)
             .header("Content-Type", "application/json; charset=utf-8")
+            .header("X-Branta-SDK", SDK_HEADER_VALUE)
             .body(json.clone());
 
         if let Some((signature, timestamp)) = self.hmac_headers(&base_url, &json, options) {
@@ -325,37 +342,6 @@ mod tests {
 
     fn client_for(server: &MockServer) -> BrantaClient {
         BrantaClient::new(options()).with_base_url_override(server.uri())
-    }
-
-    #[tokio::test]
-    async fn get_payments_percent_encodes_path_segment_including_plus_slash_equals() {
-        let server = MockServer::start().await;
-        let ciphertext = "abc+def/ghi="; // characters that must be percent-encoded, not form-encoded
-        let encoded = "abc%2Bdef%2Fghi%3D";
-
-        Mock::given(method("GET"))
-            .and(path(format!("/v2/payments/{encoded}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<Payment>::new()))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = client_for(&server);
-        let result = client.get_payments(ciphertext, None).await.unwrap();
-        assert!(result.is_empty());
-    }
-
-    #[tokio::test]
-    async fn get_payments_returns_empty_on_non_2xx() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-
-        let client = client_for(&server);
-        let err = client.get_payments("value", None).await.unwrap_err();
-        assert!(matches!(err, BrantaError::Incomplete));
     }
 
     #[tokio::test]
@@ -446,6 +432,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_payments_percent_encodes_path_segment_including_plus_slash_equals() {
+        let server = MockServer::start().await;
+        let ciphertext = "abc+def/ghi="; // characters that must be percent-encoded, not form-encoded
+        let encoded = "abc%2Bdef%2Fghi%3D";
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/payments/{encoded}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<Payment>::new()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let result = client.get_payments(ciphertext, None).await.unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_payments_returns_empty_on_non_2xx() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let err = client.get_payments("value", None).await.unwrap_err();
+        assert!(matches!(err, BrantaError::Incomplete));
+    }
+
+    #[tokio::test]
     async fn get_payments_returns_empty_on_404() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -473,7 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_payments_returns_empty_on_malformed_json() {
+    async fn get_payments_malformed_json_is_incomplete() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
@@ -482,7 +499,32 @@ mod tests {
 
         let client = client_for(&server);
         let err = client.get_payments("value", None).await.unwrap_err();
-        assert!(matches!(err, BrantaError::Json(_)));
+        assert!(matches!(err, BrantaError::Incomplete));
+    }
+
+    #[tokio::test]
+    async fn get_payments_bad_row_shape_is_incomplete() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[1]"))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let err = client.get_payments("value", None).await.unwrap_err();
+        assert!(matches!(err, BrantaError::Incomplete));
+    }
+
+    #[tokio::test]
+    async fn get_payments_non_array_body_is_empty() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"payments":[]}"#))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        assert!(client.get_payments("value", None).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -555,10 +597,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_payments_catches_mismatched_child_platform_logo_url() {
+    async fn get_payments_catches_mismatched_brand_logo_url() {
         let server = MockServer::start().await;
         let payments = vec![Payment {
-            child_platform: Some(Platform {
+            brand: Some(Platform {
                 logo_url: Some("https://evil.example.com/logo.png".to_string()),
                 ..Default::default()
             }),
@@ -575,10 +617,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_payments_catches_mismatched_child_platform_logo_light_url() {
+    async fn get_payments_catches_mismatched_brand_logo_light_url() {
         let server = MockServer::start().await;
         let payments = vec![Payment {
-            child_platform: Some(Platform {
+            brand: Some(Platform {
                 logo_light_url: Some("https://evil.example.com/logo-light.png".to_string()),
                 ..Default::default()
             }),
@@ -595,6 +637,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_payments_catches_mismatched_logo_in_raw_child_platform_payload() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!([
+            { "child_platform": { "logo_url": "https://evil.example.com/logo.png" } }
+        ]);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let result = client.get_payments("value", None).await;
+        assert!(matches!(result, Err(BrantaError::LogoUrlDomainMismatch(_))));
+    }
+
+    #[tokio::test]
+    async fn get_payments_catches_mismatched_logo_in_raw_brand_payload() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!([
+            { "brand": { "logo_light_url": "https://evil.example.com/logo.png" } }
+        ]);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let client = client_for(&server);
+        let result = client.get_payments("value", None).await;
+        assert!(matches!(result, Err(BrantaError::LogoUrlDomainMismatch(_))));
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn post_payment_body_sends_brand_and_never_child_platform() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/payments"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(
+                    body["brand"],
+                    serde_json::json!({
+                        "name": "Acme",
+                        "logo_url": "https://example.com/logo.png",
+                        "logo_light_url": "https://example.com/logo-light.png",
+                    })
+                );
+                assert!(body.get("child_platform").is_none());
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "child_platform": { "name": "Acme" }
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut opts = options();
+        opts.api_key = Some("test-key".to_string());
+        let client = BrantaClient::new(opts).with_base_url_override(server.uri());
+        let platform = Platform {
+            name: Some("Acme".into()),
+            logo_url: Some("https://example.com/logo.png".into()),
+            logo_light_url: Some("https://example.com/logo-light.png".into()),
+        };
+
+        let via_brand = Payment {
+            brand: Some(platform.clone()),
+            ..Default::default()
+        };
+        let response = client.post_payment(via_brand, None).await.unwrap().unwrap();
+        assert_eq!(
+            response.brand.as_ref().unwrap().name.as_deref(),
+            Some("Acme")
+        );
+        assert_eq!(response.brand, response.child_platform);
+
+        let via_old = Payment {
+            child_platform: Some(platform),
+            ..Default::default()
+        };
+        client.post_payment(via_old, None).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn get_payments_passes_when_logos_match_or_are_absent() {
         let server = MockServer::start().await;
         let matching_logo = format!("{}/logo.png", server.uri());
@@ -607,6 +733,9 @@ mod tests {
                 "parent_platform": { "logo_url": matching_logo, "logo_light_url": matching_logo_light },
                 "child_platform": { "logo_url": matching_logo, "logo_light_url": matching_logo_light },
             },
+            {
+                "brand": { "logo_url": matching_logo, "logo_light_url": matching_logo_light },
+            },
         ]);
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
@@ -614,7 +743,7 @@ mod tests {
             .await;
 
         let client = client_for(&server);
-        assert_eq!(client.get_payments("value", None).await.unwrap().len(), 2);
+        assert_eq!(client.get_payments("value", None).await.unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -674,6 +803,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_payment_sends_sdk_header_with_crate_version() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/payments"))
+            .respond_with(move |req: &wiremock::Request| {
+                assert_eq!(
+                    req.headers
+                        .get("X-Branta-SDK")
+                        .and_then(|value| value.to_str().ok()),
+                    Some(concat!("rust/", env!("CARGO_PKG_VERSION")))
+                );
+                ResponseTemplate::new(200).set_body_json(Payment::default())
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut opts = options();
+        opts.api_key = Some("test-key".to_string());
+        let client = BrantaClient::new(opts).with_base_url_override(server.uri());
+        client.post_payment(Payment::default(), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_requests_do_not_send_sdk_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(move |req: &wiremock::Request| {
+                assert!(!req.headers.contains_key("X-Branta-SDK"));
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([]))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut opts = options();
+        opts.api_key = Some("test-key".to_string());
+        let client = BrantaClient::new(opts).with_base_url_override(server.uri());
+        client.get_payments("value", None).await.unwrap();
+        client.is_api_key_valid(None).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn post_payment_unauthorized_without_making_any_request() {
         let server = MockServer::start().await;
         // No mock registered at all; `.expect(0)` makes wiremock fail the test if any request
@@ -703,9 +875,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut opts = options();
-        opts.api_key = Some("test-key".to_string());
-        opts.hmac_secret = Some("shared-secret".to_string());
+        let opts = {
+            let mut opts = options();
+            opts.api_key = Some("test-key".to_string());
+            opts.hmac_secret = Some("shared-secret".to_string());
+            opts
+        };
         let client = BrantaClient::new(opts).with_base_url_override(server.uri());
         client.post_payment(Payment::default(), None).await.unwrap();
     }

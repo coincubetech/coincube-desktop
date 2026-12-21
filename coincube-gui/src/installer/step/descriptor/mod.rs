@@ -3,7 +3,10 @@ pub mod editor;
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
+    sync::Arc,
 };
+
+use coincube_ui::localized_format;
 
 use coincube_core::{
     descriptors::CoincubeDescriptor,
@@ -23,13 +26,35 @@ use crate::{
     installer::{
         decrypt::{Decrypt, DecryptModal},
         message::{self, Message},
+        phrase_descriptor::{read_vault_descriptor, DescriptorRefusal, VaultKeyReview},
         step::import_descriptor::{ImportDescriptorModal, BACKUP_NETWORK_NOT_MATCH},
         step::{Context, Step},
         view, Error,
     },
 };
 
+/// The descriptor step's state on the phrase plus descriptor restore. The
+/// descriptor is read and checked as soon as it arrives, against the
+/// launcher's chain and the recovered phrase.
+#[derive(Default)]
+struct PhraseRestore {
+    chain: Option<crate::chain::ChainId>,
+    recovered_signer: Option<Arc<crate::signer::Signer>>,
+    /// The chosen file's name, when the text came from a file.
+    file_name: Option<String>,
+    /// Couldn't open the chosen file.
+    file_error: Option<String>,
+    /// Monotonic request ID for async descriptor file reads; incremented on
+    /// every new file pick, paste edit, or clear so stale results are ignored.
+    file_request_id: u64,
+    accepted: Option<CoincubeDescriptor>,
+    refusal: Option<DescriptorRefusal>,
+    review: Option<VaultKeyReview>,
+}
+
 pub struct ImportDescriptor {
+    phrase_restore: bool,
+    phrase: PhraseRestore,
     network: Network,
     wrong_network: bool,
     error: Option<String>,
@@ -42,6 +67,8 @@ pub struct ImportDescriptor {
 impl ImportDescriptor {
     pub fn new(network: Network) -> Self {
         Self {
+            phrase_restore: false,
+            phrase: PhraseRestore::default(),
             network,
             imported_descriptor: form::Value::default(),
             wrong_network: false,
@@ -50,6 +77,152 @@ impl ImportDescriptor {
             imported_backup: None,
             imported_aliases: None,
         }
+    }
+
+    /// The descriptor step of the phrase plus descriptor restore: a paste or
+    /// a descriptor file, checked on the spot. It never offers the legacy
+    /// wallet backup import.
+    pub fn phrase_restore(network: Network) -> Self {
+        Self {
+            phrase_restore: true,
+            ..Self::new(network)
+        }
+    }
+
+    fn phrase_chain(&self) -> crate::chain::ChainId {
+        self.phrase.chain.unwrap_or_else(|| self.network.into())
+    }
+
+    /// Re-read the field against the launcher's chain and the recovered
+    /// phrase. A refusal leaves nothing accepted, so Continue stays locked.
+    fn review_phrase_descriptor(&mut self) {
+        self.phrase.accepted = None;
+        self.phrase.refusal = None;
+        self.phrase.review = None;
+        self.wrong_network = false;
+        self.imported_descriptor.valid = true;
+        if self.imported_descriptor.value.trim().is_empty() {
+            if self.phrase.file_name.is_some() {
+                self.imported_descriptor.valid = false;
+                self.phrase.refusal = Some(DescriptorRefusal::Unreadable);
+            }
+            return;
+        }
+        let chain = self.phrase_chain();
+        match read_vault_descriptor(&self.imported_descriptor.value, chain) {
+            Ok(descriptor) => {
+                self.phrase.review = Some(VaultKeyReview::new(
+                    &descriptor,
+                    self.phrase.recovered_signer.as_deref(),
+                    chain.bitcoin_network(),
+                ));
+                self.phrase.accepted = Some(descriptor);
+            }
+            Err(refusal) => {
+                self.imported_descriptor.valid = false;
+                self.wrong_network = !matches!(
+                    refusal,
+                    DescriptorRefusal::Unreadable | DescriptorRefusal::Taproot
+                );
+                self.phrase.refusal = Some(refusal);
+            }
+        }
+    }
+
+    fn update_phrase_restore(&mut self, message: Message) -> Task<Message> {
+        let Message::DefineDescriptor(message) = message else {
+            return Task::none();
+        };
+        match message {
+            message::DefineDescriptor::ImportDescriptor(text) => {
+                self.phrase.file_request_id = self.phrase.file_request_id.wrapping_add(1);
+                self.phrase.file_name = None;
+                self.phrase.file_error = None;
+                self.imported_descriptor.value = text;
+                self.review_phrase_descriptor();
+            }
+            message::DefineDescriptor::ClearDescriptorFile => {
+                self.phrase.file_request_id = self.phrase.file_request_id.wrapping_add(1);
+                self.phrase.file_name = None;
+                self.phrase.file_error = None;
+                self.imported_descriptor.value.clear();
+                self.review_phrase_descriptor();
+            }
+            message::DefineDescriptor::ChooseDescriptorFile => {
+                self.phrase.file_request_id = self.phrase.file_request_id.wrapping_add(1);
+                let request_id = self.phrase.file_request_id;
+                let title = coincube_ui::locale::copy("Choose descriptor file").to_string();
+                return Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_title(title)
+                            .add_filter("Descriptor", &["txt", "json"])
+                            .pick_file()
+                            .await?;
+                        let name = handle.file_name();
+                        let path = handle.path().to_path_buf();
+                        Some(
+                            tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|read| read.map_err(|e| e.to_string()))
+                                .map(|contents| (name, contents)),
+                        )
+                    },
+                    move |picked| {
+                        Message::DefineDescriptor(match picked {
+                            Some(result) => {
+                                message::DefineDescriptor::DescriptorFileLoaded(request_id, result)
+                            }
+                            None => message::DefineDescriptor::DescriptorFileCancelled,
+                        })
+                    },
+                );
+            }
+            message::DefineDescriptor::DescriptorFileLoaded(request_id, Ok((name, contents))) => {
+                if request_id != self.phrase.file_request_id {
+                    return Task::none();
+                }
+                self.phrase.file_error = None;
+                self.phrase.file_name = Some(name);
+                self.imported_descriptor.value = contents.trim().to_owned();
+                self.review_phrase_descriptor();
+            }
+            message::DefineDescriptor::DescriptorFileLoaded(request_id, Err(e)) => {
+                if request_id != self.phrase.file_request_id {
+                    return Task::none();
+                }
+                tracing::warn!("Could not read the chosen descriptor file: {e}");
+                self.phrase.file_name = None;
+                self.imported_descriptor.value.clear();
+                self.review_phrase_descriptor();
+                self.phrase.file_error = Some(localized_format!(
+                    "Couldn't open that file. Choose the descriptor's .txt file, for example coincube-jz5sm0xn.txt.",
+                    "No se pudo abrir ese archivo. Elige el archivo .txt del descriptor, por ejemplo coincube-jz5sm0xn.txt."
+                ));
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// The phrase plus descriptor restore's apply. The descriptor is accepted
+    /// only when it reads cleanly for this chain, and its keys are matched
+    /// against the phrase recovered on the step before. A Vault the phrase
+    /// holds no keys for still installs; the review says this device can't
+    /// sign for it.
+    fn apply_phrase_restore(&mut self, ctx: &mut Context) -> bool {
+        self.phrase.chain = Some(ctx.bitcoin_config.chain);
+        self.phrase.recovered_signer = ctx.recovered_signer.clone();
+        self.review_phrase_descriptor();
+        let Some(descriptor) = self.phrase.accepted.clone() else {
+            return false;
+        };
+        ctx.descriptor = Some(descriptor);
+        ctx.phrase_descriptor_review = self.phrase.review.clone();
+        ctx.hw_is_used = false;
+        ctx.keychain_keys_recorded = false;
+        true
     }
 
     fn import_wallet_from_backup(
@@ -147,11 +320,27 @@ impl ImportDescriptor {
 }
 
 impl Step for ImportDescriptor {
+    fn restore_stage(&self) -> Option<crate::installer::RestoreStage> {
+        self.phrase_restore
+            .then_some(crate::installer::RestoreStage::Descriptor)
+    }
+
     fn subscription(&self, hws: &HardwareWallets) -> Subscription<Message> {
         self.modal.subscriptions(hws)
     }
 
+    fn load_context(&mut self, ctx: &Context) {
+        if self.phrase_restore {
+            self.phrase.chain = Some(ctx.bitcoin_config.chain);
+            self.phrase.recovered_signer = ctx.recovered_signer.clone();
+            self.review_phrase_descriptor();
+        }
+    }
+
     fn update(&mut self, hws: &mut HardwareWallets, message: Message) -> Task<Message> {
+        if self.phrase_restore {
+            return self.update_phrase_restore(message);
+        }
         let task = match message {
             Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(desc)) => {
                 // If user manually change the descriptor, then the imported backup
@@ -214,6 +403,9 @@ impl Step for ImportDescriptor {
             self.error = Some(e);
             return false;
         }
+        if self.phrase_restore {
+            return self.apply_phrase_restore(ctx);
+        }
         // Set to true in order to force the registration process to be shown to user.
         ctx.hw_is_used = true;
         // descriptor forms for import or creation cannot be both empty or filled.
@@ -240,7 +432,8 @@ impl Step for ImportDescriptor {
         true
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
+        ctx.phrase_descriptor_review = None;
         ctx.keys = HashMap::new();
         ctx.keychain_keys_recorded = false;
         ctx.backup = None;
@@ -254,6 +447,17 @@ impl Step for ImportDescriptor {
         _hws: &'a HardwareWallets,
         progress: (usize, usize),
     ) -> Element<'a, Message> {
+        if self.phrase_restore {
+            return view::phrase_restore_descriptor(
+                progress,
+                &self.imported_descriptor,
+                self.phrase.file_name.as_deref(),
+                self.phrase.file_error.as_ref(),
+                self.phrase.refusal.as_ref(),
+                self.phrase.review.as_ref(),
+                self.error.as_ref(),
+            );
+        }
         let content = view::import_descriptor(
             progress,
             &self.imported_descriptor,
@@ -549,6 +753,93 @@ impl Step for BackupDescriptor {
 impl From<BackupDescriptor> for Box<dyn Step> {
     fn from(s: BackupDescriptor) -> Box<dyn Step> {
         Box::new(s)
+    }
+}
+
+#[cfg(test)]
+mod vault_round_trip_tests {
+    use super::*;
+    use coincube_core::{
+        bip39::Mnemonic,
+        descriptors::PathInfo,
+        miniscript::{bitcoin::secp256k1::Secp256k1, descriptor::DescriptorPublicKey},
+        signer::MasterSigner,
+    };
+
+    use crate::services::recovery::kit_file::vault_round_trip_fixtures::{
+        single_key_vault, two_of_three_timelocked_vault, PHRASE, TIMELOCK,
+    };
+
+    fn import_round_trip(original: &CoincubeDescriptor) -> CoincubeDescriptor {
+        let mut step = ImportDescriptor::new(Network::Signet);
+        step.imported_descriptor.value = original.to_string();
+
+        let imported = step.check_descriptor(Network::Signet).unwrap();
+        assert!(step.imported_descriptor.valid);
+        assert!(!step.wrong_network);
+        assert_eq!(&imported, original);
+        assert_eq!(imported.to_string(), original.to_string());
+        let secp = Secp256k1::verification_only();
+        assert_eq!(
+            imported
+                .receive_descriptor()
+                .derive(0.into(), &secp)
+                .address(Network::Signet),
+            original
+                .receive_descriptor()
+                .derive(0.into(), &secp)
+                .address(Network::Signet),
+        );
+        imported
+    }
+
+    fn phrase_fingerprint() -> Fingerprint {
+        let mnemonic = Mnemonic::from_str(PHRASE).unwrap();
+        let signer = MasterSigner::from_mnemonic(Network::Signet, mnemonic).unwrap();
+        let fingerprint = signer.fingerprint(&Secp256k1::new());
+        // Independently known fingerprint of the BIP39 zero-entropy test vector.
+        assert_eq!(fingerprint.to_string(), "73c5da0a");
+        fingerprint
+    }
+
+    fn has_phrase_origin(key: &DescriptorPublicKey, fingerprint: Fingerprint) -> bool {
+        matches!(key, DescriptorPublicKey::MultiXPub(xpub)
+            if xpub.origin.as_ref().map(|origin| origin.0) == Some(fingerprint))
+    }
+
+    #[test]
+    fn single_key_vault_descriptor_import_round_trips() {
+        let original = single_key_vault();
+        let imported = import_round_trip(&original);
+        match imported.policy().primary_path() {
+            PathInfo::Single(key) => assert!(has_phrase_origin(key, phrase_fingerprint())),
+            other => panic!("expected a single-key primary path, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn two_of_three_timelocked_vault_descriptor_import_round_trips() {
+        let original = two_of_three_timelocked_vault();
+        let imported = import_round_trip(&original);
+        match imported.policy().primary_path() {
+            PathInfo::Multi(threshold, keys) => {
+                assert_eq!(*threshold, 2);
+                assert_eq!(keys.len(), 3);
+                let fingerprint = phrase_fingerprint();
+                assert_eq!(
+                    keys.iter()
+                        .filter(|key| has_phrase_origin(key, fingerprint))
+                        .count(),
+                    1
+                );
+            }
+            other => panic!("expected a 2-of-3 primary path, got {:?}", other),
+        }
+        assert_eq!(imported.first_timelock_value(), TIMELOCK);
+        assert_eq!(
+            imported.policy().recovery_paths(),
+            original.policy().recovery_paths()
+        );
     }
 }
 

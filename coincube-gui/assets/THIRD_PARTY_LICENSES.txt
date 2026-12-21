@@ -115,7 +115,7 @@ block2 v0.5.1  —  MIT
 block2 v0.6.2  —  MIT
 blocking v1.6.2  —  Apache-2.0 OR MIT
 blowfish v0.9.1  —  MIT OR Apache-2.0
-branta v4.0.0  —  MIT
+branta v4.8.0  —  MIT
 breez-sdk-common v0.1.0  —  licence not declared in its manifest
 breez-sdk-spark v0.1.0  —  licence not declared in its manifest
 buffer-redux v1.1.0  —  MIT OR Apache-2.0

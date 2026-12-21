@@ -19,11 +19,11 @@ mainnet network names and voice lines.
 | --- | --- | --- | --- |
 | Samurai | The Way of the Bitcoin | Bitcoin (BTC) | Bitcoin BLAKE2b (BTCB2) |
 | Suitcoiner | The Market Has Spoken | Bitcoin (BTC) | LukeCoin (BTCB2) |
-| Luke | No Spam Shall Pass | Spamcoin (BTC) | Bitcoin (XBT) |
+| Monetary Maximalist | No Spam Shall Pass | Spamcoin (BTC) | Bitcoin (XBT) |
 
 - **Samurai** is the default. Keep ordinary financial copy neutral.
 - **Suitcoiner** speaks for market consensus and institutional adoption.
-- **Luke** speaks for validation, sovereignty and the ledger.
+- **Monetary Maximalist** speaks for validation, sovereignty and the ledger.
 
 Every mode uses the same colours, typography and layout. None has artwork.
 
@@ -65,7 +65,7 @@ combinations must work. Spanish is the first additional locale to validate.
   presentation copy catalog. Translate full messages and named placeholders so
   Spanish can reorder words and punctuation naturally. Review Spanish satire for
   tone as well as accuracy.
-- Initially treat Samurai, Suitcoiner, Luke and the chain aliases as proper names.
+- Initially treat Samurai, Suitcoiner, Monetary Maximalist and the chain aliases as proper names.
   Keep tickers and canonical chain identifiers stable. Translate field labels and
   network qualifiers, for example `Red: Bitcoin BLAKE2b · Red principal`.
 - Select locale independently of the saved worldview enum. Keep translated copy
@@ -96,7 +96,7 @@ Testnet4, Signet, Regtest and BLAKE2b Testnet4.
 Derive a mode-independent technical network label from the exact chain held by the
 operation. Show it in the action area for signing, broadcast, replay and Split
 review, address verification, network selection for a wallet operation, and import
-or restore. For example, Luke may show `Bitcoin (XBT)` as secondary copy beside
+or restore. For example, Monetary Maximalist may show `Bitcoin (XBT)` as secondary copy beside
 `Bitcoin BLAKE2b · Mainnet`. Bitcoin SHA-256 and BLAKE2b share address encodings,
 so an address or the projected `bitcoin::Network` cannot identify the chain.
 
@@ -114,7 +114,7 @@ simplicity, with no satire, market or ideology jokes, so they suit every user
 as the neutral voice. Samurai speaks on the same passive surfaces as the other
 modes, uses one chain-neutral line for an empty Vault, and stays out of the
 consensus exchange in the picker. Suitcoiner treats market consensus and institutional
-adoption with absolute confidence. Luke treats validation, sovereignty, and
+adoption with absolute confidence. Monetary Maximalist treats validation, sovereignty, and
 the ledger with austere conviction. Deliver the satire sincerely. A short line
 beside a clear label is usually enough.
 
@@ -122,13 +122,13 @@ Keep the English and Spanish pairs together in
 [`coincube-ui/src/worldview_copy.rs`](../../coincube-ui/src/worldview_copy.rs).
 The overview, creation, empty history, synchronization, payment success,
 and Appearance screens draw from that registry. The picker
-lets Suitcoiner say “Consensus by market capitalization.” and Luke answer
+lets Suitcoiner say “Consensus by market capitalization.” and Monetary Maximalist answer
 “Consensus is not a popularity contest.” A switch message follows an accepted
 device preference save. Rivalry Easter eggs are reserved for a later pass.
 
 On a visible, synchronized Vault with a known zero balance, the active typed
 mainnet selects the joke. Suitcoiner calls an empty BLAKE2b Vault
-“institutionally compliant.” Luke is pleased when a SHA-256 Vault has no
+“institutionally compliant.” Monetary Maximalist is pleased when a SHA-256 Vault has no
 Spamcoin. Samurai's empty-Vault line names neither chain. A hidden, loading, stale, or
 unscanned balance and any test network suppress these lines in every mode.
 

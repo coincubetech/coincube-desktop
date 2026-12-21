@@ -28,6 +28,9 @@ pub struct CoincubeConnectStep {
     /// this step can't re-trigger `apply` — `skip()` short-circuits
     /// while `ctx.connect_jwt.is_some()` — so `take` is safe.
     jwt: Option<Zeroizing<String>>,
+    /// Connect user id returned by the OTP-verify response when the user
+    /// signed in during this step.
+    account_id: Option<u32>,
     processing: bool,
     error: Option<String>,
     skipped: bool,
@@ -54,6 +57,7 @@ impl CoincubeConnectStep {
             otp_sent: false,
             is_signup: true,
             jwt: None,
+            account_id: None,
             processing: false,
             error: None,
             skipped: false,
@@ -142,7 +146,7 @@ impl CoincubeConnectStep {
                     // `OtpVerified` message scrubs its
                     // heap on drop, not just the copy
                     // stashed on the step's state.
-                    .map(|resp| Zeroizing::new(resp.token))
+                    .map(|resp| (Zeroizing::new(resp.token), resp.user.id))
                     .map_err(|e| e.to_string())
                 },
                 |res| Message::CoincubeConnect(CoincubeConnectMsg::OtpVerified(res)),
@@ -202,6 +206,7 @@ impl Step for CoincubeConnectStep {
                 .is_none()
         {
             self.jwt = None;
+            self.account_id = None;
             self.preauthenticated = false;
             self.otp_sent = false;
             self.processing = false;
@@ -264,9 +269,12 @@ impl Step for CoincubeConnectStep {
         if self.skipped {
             self.client.clear_token();
             self.jwt = None;
+            self.account_id = None;
             self.preauthenticated = false;
             ctx.use_coincube_connect = false;
             ctx.connect_jwt = None;
+            ctx.connect_account_signed_in = false;
+            ctx.connect_account_user_id = None;
             if let Some(client) = ctx.coincube_client.as_mut() {
                 client.clear_token();
             }
@@ -284,6 +292,10 @@ impl Step for CoincubeConnectStep {
             }
             ctx.coincube_client = Some(client);
             ctx.connect_jwt = Some(token);
+            if let Some(account_id) = self.account_id.take() {
+                ctx.connect_account_signed_in = true;
+                ctx.connect_account_user_id = Some(account_id);
+            }
             self.preauthenticated = false;
             true
         } else {
@@ -291,9 +303,11 @@ impl Step for CoincubeConnectStep {
         }
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         ctx.use_coincube_connect = false;
         ctx.connect_jwt = None;
+        ctx.connect_account_signed_in = false;
+        ctx.connect_account_user_id = None;
         // Keep the selected API transport for a subsequent login, but remove
         // both the bearer value and reqwest's default Authorization header.
         if let Some(client) = ctx.coincube_client.as_mut() {
@@ -377,8 +391,9 @@ impl Step for CoincubeConnectStep {
                 CoincubeConnectMsg::OtpVerified(res) => {
                     self.processing = false;
                     match res {
-                        Ok(token) => {
+                        Ok((token, account_id)) => {
                             self.jwt = Some(token);
+                            self.account_id = Some(account_id);
                             self.skipped = false;
                             return Task::done(Message::Next);
                         }
@@ -451,8 +466,9 @@ mod chain_auth_tests {
                 let mut hws = HardwareWallets::new(dir, ChainId::BitcoinBlake2b.bitcoin_network());
                 let _ = step.update(
                     &mut hws,
-                    Message::CoincubeConnect(CoincubeConnectMsg::OtpVerified(Ok(Zeroizing::new(
-                        "synthetic-session".into(),
+                    Message::CoincubeConnect(CoincubeConnectMsg::OtpVerified(Ok((
+                        Zeroizing::new("synthetic-session".into()),
+                        42,
                     )))),
                 );
             }
@@ -466,6 +482,10 @@ mod chain_auth_tests {
             assert_eq!(
                 ctx.connect_jwt.as_deref().map(|s| s.as_str()),
                 Some("synthetic-session")
+            );
+            assert_eq!(
+                ctx.connect_account_user_id,
+                if retained { None } else { Some(42) }
             );
         }
     }
