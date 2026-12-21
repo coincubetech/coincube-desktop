@@ -132,6 +132,36 @@ impl GUI {
         })
     }
 
+    /// What the Worldview row in Settings says about sharing with Mobile.
+    pub(super) fn worldview_sharing_view(
+        &self,
+    ) -> crate::app::view::preferences::WorldviewSharing<'_> {
+        use crate::app::view::preferences::WorldviewSharing;
+        let Some(binding) = self.worldview_binding() else {
+            return WorldviewSharing::ThisDevice;
+        };
+        let Some(email) = self
+            .connect_panel(&binding.origin)
+            .and_then(|account| account.user.as_ref())
+            .map(|user| user.email.as_str())
+        else {
+            return WorldviewSharing::ThisDevice;
+        };
+        // A failure is kept across rebinding for the same account (see
+        // `Sharing::bind`), so match on the account, not the whole binding.
+        let failed = self.worldview_sharing.error.is_some()
+            && self
+                .worldview_sharing
+                .binding
+                .as_ref()
+                .is_some_and(|current| current.context.0 == binding.context.0);
+        if failed {
+            WorldviewSharing::NotShared { email }
+        } else {
+            WorldviewSharing::Mobile { email }
+        }
+    }
+
     fn worldview_intent(&self) -> Option<Intent> {
         let binding = self.worldview_binding()?;
         Some(Intent {

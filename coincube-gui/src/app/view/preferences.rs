@@ -65,7 +65,24 @@ fn language_row<'a>(selected: Language, enabled: bool) -> Element<'a, Message> {
 /// the label, a choice per mode with its tagline, then what the selected
 /// mode changes (network names and example wording), so the choice is made
 /// on facts rather than on a tagline alone.
-fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Message> {
+/// Where the saved Worldview goes besides this device. It is always saved
+/// here first; a signed-in Connect account also shares it with COINCUBE Mobile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WorldviewSharing<'a> {
+    /// No Connect account is signed in: the choice stays on this device.
+    #[default]
+    ThisDevice,
+    /// Each saved choice is also shared with Mobile for this account.
+    Mobile { email: &'a str },
+    /// The last share with Mobile failed; the choice is saved here only.
+    NotShared { email: &'a str },
+}
+
+fn worldview_row<'a>(
+    saved: DevicePreferences,
+    enabled: bool,
+    sharing: WorldviewSharing<'a>,
+) -> Element<'a, Message> {
     use coincube_ui::theme::design::{control, space, type_size};
     use iced::widget::Space;
 
@@ -75,9 +92,29 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
             .size(size)
             .style(theme::text::secondary)
     };
-    let tag = container(design_text::caption(CopyText::ThisDevice.get()))
+    let scope = match sharing {
+        WorldviewSharing::ThisDevice => CopyText::ThisDevice.get(),
+        WorldviewSharing::Mobile { .. } | WorldviewSharing::NotShared { .. } => {
+            CopyText::ThisDeviceAndMobile.get()
+        }
+    };
+    let tag = container(design_text::caption(scope))
         .padding([0.0, 6.0])
         .style(control::tag);
+    let sharing_note = match sharing {
+        WorldviewSharing::ThisDevice => None,
+        WorldviewSharing::Mobile { email } => Some(
+            design_text::caption(coincube_ui::localized_format!(
+                "Also shown on COINCUBE Mobile for {email}.",
+                "También se muestra en COINCUBE Mobile para {email}."
+            ))
+            .style(theme::text::secondary),
+        ),
+        WorldviewSharing::NotShared { .. } => Some(
+            design_text::caption(CopyText::SavedHereNotYetSharedWithMobile.get())
+                .style(theme::text::warning),
+        ),
+    };
     let heading = Row::new()
         .spacing(24)
         .align_y(Alignment::Start)
@@ -89,11 +126,14 @@ fn worldview_row<'a>(saved: DevicePreferences, enabled: bool) -> Element<'a, Mes
                 .push(muted(
                     CopyText::WorldviewDescription.get().to_owned(),
                     type_size::CHIP,
-                )),
+                ))
+                .push(sharing_note),
         )
         .push(
+            // Shrink, not TAG_COLUMN: "This device · Mobile" is wider than the
+            // shared column. Right alignment keeps its edge in line.
             container(tag)
-                .width(Length::Fixed(TAG_COLUMN))
+                .width(Length::Shrink)
                 .align_x(iced::alignment::Horizontal::Right),
         );
 
@@ -427,6 +467,8 @@ pub struct ViewModel<'a> {
     pub load_error: Option<&'a str>,
     pub save_error: Option<&'a str>,
     pub worldview_changed: Option<WorldviewMode>,
+    /// Whether the Worldview choice is also shared with COINCUBE Mobile.
+    pub worldview_sharing: WorldviewSharing<'a>,
     pub diagnostics: Diagnostics<'a>,
     pub about: About<'a>,
     /// The largest zoom this window's screen holds; None until it is known.
@@ -612,7 +654,7 @@ fn appearance_rows<'a>(
         .into(),
     );
     rows.push(language_row(saved.language, enabled));
-    rows.push(worldview_row(saved, enabled));
+    rows.push(worldview_row(saved, enabled, model.worldview_sharing));
     let max_zoom = model.max_zoom.unwrap_or(Zoom::LARGEST);
     let (zoom_selected, zoom_note) = zoom_choice(saved.zoom, max_zoom);
     rows.push(
@@ -1907,6 +1949,64 @@ mod tests {
                 assert!(result.contains("Idioma"));
                 assert!(result.contains("Español"));
                 assert!(result.contains(tagline));
+            }
+        }
+    }
+
+    /// Worldview is saved on this device; a signed-in Connect account also
+    /// shares it with Mobile. The scope tag and note follow that state.
+    #[test]
+    fn worldview_scope_tag_follows_mobile_sharing() {
+        use crate::app::view::shared::landing::capture;
+        use coincube_ui::theme::Theme;
+        let page = PreferencesPageState {
+            section: Section::Appearance,
+            ..Default::default()
+        };
+        let email = "person@example.com";
+        let cases = [
+            (WorldviewSharing::ThisDevice, false, None),
+            (
+                WorldviewSharing::Mobile { email },
+                true,
+                Some("Also shown on COINCUBE Mobile for person@example.com."),
+            ),
+            (
+                WorldviewSharing::NotShared { email },
+                true,
+                Some("Saved here. Not yet shared with Mobile."),
+            ),
+        ];
+        for (sharing, mobile_tag, note) in cases {
+            let model = ViewModel {
+                saved: Some(DevicePreferences::default()),
+                worldview_sharing: sharing,
+                ..Default::default()
+            };
+            let mounted = capture::inspect_filled(
+                &format!("appearance-worldview-sharing-{sharing:?}"),
+                test_section_view(&page, model),
+                (1024, 768),
+                "dark",
+                Theme::dark(),
+                (1024, 768),
+            );
+            assert!(mounted.contains("This device"), "{:?}", sharing);
+            assert_eq!(
+                mounted.contains("This device · Mobile"),
+                mobile_tag,
+                "{:?}",
+                sharing
+            );
+            for line in [
+                "Also shown on COINCUBE Mobile for person@example.com.",
+                "Saved here. Not yet shared with Mobile.",
+            ] {
+                assert_eq!(
+                    mounted.contains(line),
+                    note == Some(line),
+                    "{sharing:?}: {line}"
+                );
             }
         }
     }

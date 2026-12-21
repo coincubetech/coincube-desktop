@@ -1950,6 +1950,7 @@ impl GUI {
                 .sheet
                 .as_ref()
                 .and_then(|sheet| sheet.this_device.worldview_changed),
+            worldview_sharing: self.worldview_sharing_view(),
             diagnostics: self
                 .settings
                 .sheet
