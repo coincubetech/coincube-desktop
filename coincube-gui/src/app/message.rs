@@ -152,6 +152,8 @@ pub enum Message {
     DaemonRestarted(super::DaemonRestart),
     LoadWallet(Wallet),
     Info(Result<GetInfoResult, Error>),
+    /// Vault settings' Quantum readiness values (CDSK-54).
+    QuantumReadiness(Result<Box<crate::app::state::vault::quantum_readiness::Snapshot>, Error>),
     ReceiveAddress(Result<(Address, ChildNumber), Error>),
     /// Revealed addresses. The second element contains the start index used for the request.
     RevealedAddresses(

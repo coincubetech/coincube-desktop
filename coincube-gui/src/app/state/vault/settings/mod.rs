@@ -161,6 +161,7 @@ impl State for SettingsState {
             message,
             Message::DeviceRegistered { .. }
                 | Message::WalletUpdated(_)
+                | Message::QuantumReadiness(_)
                 | Message::View(view::Message::Close)
                 | Message::View(view::Message::ImportExport(
                     ImportExportMessage::Close

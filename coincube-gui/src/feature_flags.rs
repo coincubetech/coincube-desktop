@@ -170,6 +170,18 @@ pub const RECOVER_VAULT_ENABLED: bool = is_truthy(option_env!("COINCUBE_ENABLE_R
 /// Re-exported from `coincube-core` so GUI, daemon and core always agree.
 pub const QUANTUM_HARDENING_ENABLED: bool = coincube_core::spend::QUANTUM_HARDENING_ENABLED;
 
+/// Runtime view of [`QUANTUM_HARDENING_ENABLED`] for the GUI surfaces it
+/// gates (CDSK-54: the Vault settings Quantum readiness group, the Send
+/// review's residual-exposure gate and the Taproot migration lead). Tests
+/// exercise both states whatever the test binary was built with.
+pub fn quantum_hardening_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(value) = test_override::QUANTUM_HARDENING.with(std::cell::Cell::get) {
+        return value;
+    }
+    QUANTUM_HARDENING_ENABLED
+}
+
 /// Developer override for Cube → Settings → AI access (local MCP).
 ///
 /// AI access is normally switched **per account** by the Connect `ai_access`
@@ -202,7 +214,26 @@ pub mod test_override {
     thread_local! {
         pub(super) static AI_ACCESS: Cell<Option<bool>> = const { Cell::new(None) };
         pub(super) static PASSKEY_CREATION: Cell<Option<bool>> = const { Cell::new(None) };
+        pub(super) static QUANTUM_HARDENING: Cell<Option<bool>> = const { Cell::new(None) };
         pub(super) static PASSKEY_PLATFORM: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Force [`super::quantum_hardening_enabled`] on this thread until the
+    /// guard drops.
+    #[must_use = "the override ends when the guard is dropped"]
+    pub fn quantum_hardening(value: bool) -> QuantumHardeningGuard {
+        let previous = QUANTUM_HARDENING.with(|cell| cell.replace(Some(value)));
+        QuantumHardeningGuard { previous }
+    }
+
+    pub struct QuantumHardeningGuard {
+        previous: Option<bool>,
+    }
+
+    impl Drop for QuantumHardeningGuard {
+        fn drop(&mut self) {
+            QUANTUM_HARDENING.with(|cell| cell.set(self.previous));
+        }
     }
 
     /// Simulate whether this OS has the passkey PRF API (`prf_supported()`),
