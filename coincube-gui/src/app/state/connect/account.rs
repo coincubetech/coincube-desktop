@@ -1827,6 +1827,9 @@ pub struct ConnectAccountPanel {
     /// newer plan, yet a failed newer fetch doesn't discard an older
     /// successful one.
     applied_plan_seq: u64,
+    /// True when the latest plan fetch failed and no plan has loaded yet, so
+    /// Backup can offer a retry instead of staying on "Checking your plan…".
+    plan_fetch_failed: bool,
     /// Billing history entries.
     pub billing_history: Option<Vec<BillingHistoryEntry>>,
     /// Whether the billing history sub-view is shown.
@@ -1975,6 +1978,7 @@ impl ConnectAccountPanel {
             checkout_seq: 0,
             plan_seq: 0,
             applied_plan_seq: 0,
+            plan_fetch_failed: false,
             billing_history: None,
             show_billing_history: false,
             show_plan_comparison: false,
@@ -2066,6 +2070,29 @@ impl ConnectAccountPanel {
             .as_ref()
             .map(|p| p.entitlements.recovery_alerts)
             .unwrap_or(false)
+    }
+
+    /// The plan's Connect kit limit per network for a new kit (CDSK-13),
+    /// `None` until the plan loads. A lapsed plan counts as Free (0). When
+    /// entitlements omit the limit (`None`), a paid tier reads its published
+    /// one (Pro 3, Estate 10, others 0), as Billing does; an explicit `Some(0)`
+    /// is preserved as zero slots. Connect still decides each upload.
+    pub fn connect_kit_limit(&self) -> Option<u32> {
+        let plan = self.plan.as_ref()?;
+        if matches!(self.plan_lifecycle(), PlanLifecycle::Expired) {
+            return Some(0);
+        }
+        Some(match (plan.entitlements.recovery_kit_limit, plan.tier()) {
+            (Some(limit), _) => limit,
+            (None, PlanTier::Pro) => 3,
+            (None, PlanTier::Estate) => 10,
+            (None, _) => 0,
+        })
+    }
+
+    /// True when the latest plan fetch failed while no plan is loaded.
+    pub fn plan_fetch_failed(&self) -> bool {
+        self.plan.is_none() && self.plan_fetch_failed
     }
 
     /// True when the account carries the Estate-only `inheritanceEscrow`
@@ -2262,6 +2289,7 @@ impl ConnectAccountPanel {
         self.pending_session_end_tokens = None;
         self.user = None;
         self.plan = None;
+        self.plan_fetch_failed = false;
         self.features = None;
         self.awaiting_session_load = false;
         // The adopted session may be another account: nothing about the old
@@ -4225,7 +4253,14 @@ impl ConnectAccountPanel {
         // an older good answer.
         if gen == self.session_generation && seq > self.applied_plan_seq && plan.is_some() {
             self.applied_plan_seq = seq;
+            self.plan_fetch_failed = false;
             self.apply_loaded_plan(plan);
+        } else if gen == self.session_generation
+            && plan.is_none()
+            && seq >= self.plan_seq
+            && self.plan.is_none()
+        {
+            self.plan_fetch_failed = true;
         }
         iced::Task::none()
     }
@@ -5220,6 +5255,7 @@ impl ConnectAccountPanel {
         // Sequenced when sent, like every other plan fetch, so it
         // never outranks a reload sent after it.
         self.plan_seq = self.plan_seq.wrapping_add(1);
+        self.plan_fetch_failed = false;
         let seq = self.plan_seq;
         let client = self.client.clone();
         iced::Task::perform(
@@ -6561,6 +6597,7 @@ impl ConnectAccountPanel {
         self.session_changed();
         self.user = None;
         self.plan = None;
+        self.plan_fetch_failed = false;
         self.verified_devices = None;
         self.login_activity = None;
         self.review_sign_out = false;
@@ -9254,6 +9291,7 @@ impl ConnectAccountPanel {
     pub fn plan_fetch_task(&mut self) -> iced::Task<Message> {
         let gen = self.session_generation;
         self.plan_seq = self.plan_seq.wrapping_add(1);
+        self.plan_fetch_failed = false;
         let seq = self.plan_seq;
         let client = self.client.clone();
         iced::Task::perform(
@@ -9297,6 +9335,9 @@ impl ConnectAccountPanel {
             if let Some(cycle) = plan.as_ref().and_then(|p| p.billing_cycle) {
                 self.selected_billing_cycle = cycle;
             }
+        }
+        if plan.is_some() {
+            self.plan_fetch_failed = false;
         }
         self.plan = plan;
         self.leave_hidden_duress_route();
@@ -19154,5 +19195,130 @@ mod logout_revocation_tests {
             !matches!(panel.step, ConnectFlowStep::DuressRecovery { .. }),
             "enter_recovery_for_active_duress must NEVER enter DuressRecovery during Decoy Session"
         );
+    }
+}
+
+#[cfg(test)]
+mod connect_kit_limit_tests {
+    use super::*;
+    use crate::services::coincube::PlanEntitlements;
+
+    fn panel(
+        tier: PlanTier,
+        status: PlanStatus,
+        recovery_kit_limit: Option<u32>,
+    ) -> ConnectAccountPanel {
+        let mut panel = ConnectAccountPanel::new();
+        panel.plan = Some(ConnectPlan {
+            plan: tier,
+            status,
+            renewal_at: None,
+            entitlements: PlanEntitlements {
+                recovery_kit_limit,
+                ..PlanEntitlements::default()
+            },
+            billing_cycle: None,
+            plan_provenance: None,
+            pending_plan: None,
+            pending_plan_at: None,
+            pending_billing_cycle: None,
+            payment_method: None,
+            auto_renew: None,
+            next_charge_at: None,
+            next_charge_amount: None,
+            grace_ends_at: None,
+        });
+        panel
+    }
+
+    #[test]
+    fn connect_kit_limit_reads_the_plan_and_counts_lapsed_as_free() {
+        assert_eq!(ConnectAccountPanel::new().connect_kit_limit(), None);
+        assert_eq!(
+            panel(PlanTier::Free, PlanStatus::Active, Some(0)).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Free, PlanStatus::Active, None).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, Some(3)).connect_kit_limit(),
+            Some(3)
+        );
+        assert_eq!(
+            panel(PlanTier::Estate, PlanStatus::Active, Some(10)).connect_kit_limit(),
+            Some(10)
+        );
+        // Entitlements that omit the limit read the tier's published one.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, None).connect_kit_limit(),
+            Some(3)
+        );
+        assert_eq!(
+            panel(PlanTier::Estate, PlanStatus::Active, None).connect_kit_limit(),
+            Some(10)
+        );
+        // Explicit zero is preserved rather than replaced by a tier default.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, Some(0)).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Estate, PlanStatus::Active, Some(0)).connect_kit_limit(),
+            Some(0)
+        );
+        // Non-default positive limits are preserved verbatim.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::Active, Some(5)).connect_kit_limit(),
+            Some(5)
+        );
+        assert_eq!(
+            panel(PlanTier::Free, PlanStatus::Active, Some(2)).connect_kit_limit(),
+            Some(2)
+        );
+        // Past due with no grace: the plan lapsed, so new kits get Free's 0.
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::PastDue, Some(3)).connect_kit_limit(),
+            Some(0)
+        );
+        assert_eq!(
+            panel(PlanTier::Pro, PlanStatus::PastDue, None).connect_kit_limit(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn plan_fetch_failed_tracks_only_latest_failure_when_no_plan_is_loaded() {
+        let mut p = ConnectAccountPanel::new();
+        let gen = p.session_generation;
+        assert!(!p.plan_fetch_failed());
+
+        let _ = p.plan_fetch_task();
+        let seq1 = p.plan_seq;
+        let _ = p.plan_fetch_task();
+        let seq2 = p.plan_seq;
+
+        // An older failed response does not mark the newer in-flight fetch failed.
+        let _ = p.apply_connect_plan_reload(None, gen, seq1);
+        assert!(!p.plan_fetch_failed());
+
+        // The latest failure while no plan is loaded marks it failed.
+        let _ = p.apply_connect_plan_reload(None, gen, seq2);
+        assert!(p.plan_fetch_failed());
+
+        // Starting a new fetch clears the failure.
+        let _ = p.plan_fetch_task();
+        let seq3 = p.plan_seq;
+        assert!(!p.plan_fetch_failed());
+
+        // Loading a plan clears it, and a later failed refresh keeps it false.
+        let loaded = panel(PlanTier::Pro, PlanStatus::Active, Some(3)).plan;
+        let _ = p.apply_connect_plan_reload(loaded, gen, seq3);
+        assert!(!p.plan_fetch_failed());
+        let _ = p.plan_fetch_task();
+        let seq4 = p.plan_seq;
+        let _ = p.apply_connect_plan_reload(None, gen, seq4);
+        assert!(!p.plan_fetch_failed());
     }
 }

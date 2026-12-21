@@ -82,6 +82,10 @@ pub struct Context {
     pub(crate) mcp_proposal: Option<Arc<super::proposal::Session>>,
     #[cfg(feature = "mcp-proposals")]
     pub(crate) creation_lease: Arc<std::sync::Mutex<Option<super::proposal::Lease>>>,
+    /// Unique identifier for this installer attempt so failed-install cleanup
+    /// can never delete seed files or markers written by a newer attempt for
+    /// the same Cube id.
+    pub(crate) restore_attempt_id: String,
     pub bitcoin_config: BitcoinConfig,
     pub bitcoin_backend: Option<BitcoinBackend>,
     pub descriptor_template: DescriptorTemplate,
@@ -414,6 +418,7 @@ impl Context {
             mcp_proposal: None,
             #[cfg(feature = "mcp-proposals")]
             creation_lease: Arc::new(std::sync::Mutex::new(None)),
+            restore_attempt_id: uuid::Uuid::new_v4().to_string(),
             descriptor_template: DescriptorTemplate::default(),
             bitcoin_config: BitcoinConfig::new(chain, Duration::from_secs(10)),
             hws: Vec::new(),

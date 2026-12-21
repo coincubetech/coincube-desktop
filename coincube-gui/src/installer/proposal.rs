@@ -548,7 +548,7 @@ impl Step for Review {
         );
         scrollable(content).into()
     }
-    fn revert(&self, _ctx: &mut Context) {
+    fn revert(&mut self, _ctx: &mut Context) {
         self.session.invalidate();
     }
     fn load(&self) -> Task<Message> {

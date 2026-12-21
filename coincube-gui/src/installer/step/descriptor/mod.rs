@@ -431,7 +431,7 @@ impl Step for ImportDescriptor {
         true
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         ctx.phrase_descriptor_review = None;
         ctx.keys = HashMap::new();
         ctx.keychain_keys_recorded = false;

@@ -77,7 +77,9 @@ pub trait Step {
     fn apply(&mut self, _ctx: &mut Context) -> bool {
         true
     }
-    fn revert(&self, _ctx: &mut Context) {}
+    fn revert(&mut self, _ctx: &mut Context) {}
+    /// Erase transient secrets even when this is not the active step.
+    fn clear_sensitive(&mut self) {}
     fn stop(&mut self) {}
     /// Where this step sits on Import or restore's stepper, if it is one of
     /// a restore path's named steps.

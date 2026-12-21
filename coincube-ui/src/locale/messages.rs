@@ -305,6 +305,10 @@ catalog! {
     KitAsFile => ("A file", "Un archivo"),
     KitAsFileDescription => ("Keep it off this computer: a USB drive or cloud storage.", "Guárdalo fuera de este equipo: en una unidad USB o en la nube."),
     KitConnectSlotsFull => ("All {limit} of your Connect kit slots on {network} are in use.", "Tus {limit} espacios para kits de Connect en {network} están en uso."),
+    // Settings › Backup › Recovery Kit: the Connect copy action (CDSK-13).
+    KitConnectCopyAction => ("Save to Connect…", "Guardar en Connect…"),
+    KitConnectChecking => ("Checking your plan…", "Comprobando tu plan…"),
+    KitConnectPlanKeepsNone => ("Your plan keeps no kits on Connect.", "Tu plan no guarda kits en Connect."),
     KitConnectUnreachable => ("Couldn't reach Connect.", "No se pudo conectar con Connect."),
     KitTryAgain => ("Try again", "Reintentar"),
     KitSavedToConnect => ("Saved to Connect", "Guardado en Connect"),

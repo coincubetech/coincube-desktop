@@ -639,6 +639,11 @@ pub(crate) fn inspect_existing_seed(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingRestoreSeed {
     pub(crate) cube_id: String,
+    /// Per-installer-attempt token binding cleanup to the exact attempt that
+    /// wrote this marker. Optional for deserializing legacy markers written
+    /// before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt_id: Option<String>,
     pub(crate) fingerprint: String,
     /// SHA-256 hex digest of the compressed master public key (33 bytes):
     /// public-key-derived 256-bit identity binding the attempt to the exact
@@ -663,7 +668,33 @@ pub(crate) fn pending_restore_path(
 ) -> PathBuf {
     network_dir
         .path()
+        .join(format!(".pending-restore-v2-{fingerprint}.json"))
+}
+
+pub(crate) fn legacy_pending_restore_path(
+    network_dir: &NetworkDirectory,
+    fingerprint: Fingerprint,
+) -> PathBuf {
+    network_dir
+        .path()
         .join(format!(".pending-restore-{fingerprint}.json"))
+}
+
+fn read_pending_restore_file(
+    path: &std::path::Path,
+) -> Result<Option<PendingRestoreSeed>, ExistingSeedCheckError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(ExistingSeedCheckError::Unreadable);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ExistingSeedCheckError::Unreadable),
+    }
+    let bytes = std::fs::read(path).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+    let record: PendingRestoreSeed =
+        serde_json::from_slice(&bytes).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+    Ok(Some(record))
 }
 
 pub(crate) fn read_pending_restore(
@@ -673,17 +704,16 @@ pub(crate) fn read_pending_restore(
 ) -> Result<Option<PendingRestoreSeed>, ExistingSeedCheckError> {
     let network_dir = datadir_root.network_directory(chain);
     let path = pending_restore_path(&network_dir, fingerprint);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(ExistingSeedCheckError::Unreadable);
+    let record = match read_pending_restore_file(&path)? {
+        Some(record) => record,
+        None => {
+            let legacy_path = legacy_pending_restore_path(&network_dir, fingerprint);
+            match read_pending_restore_file(&legacy_path)? {
+                Some(record) => record,
+                None => return Ok(None),
+            }
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ExistingSeedCheckError::Unreadable),
-    }
-    let bytes = std::fs::read(&path).map_err(|_| ExistingSeedCheckError::Unreadable)?;
-    let record: PendingRestoreSeed =
-        serde_json::from_slice(&bytes).map_err(|_| ExistingSeedCheckError::Unreadable)?;
+    };
     if record.cube_id.is_empty()
         || record.fingerprint != fingerprint.to_string()
         || record.master_pubkey_sha256.is_empty()
@@ -740,6 +770,9 @@ pub(crate) fn write_pending_restore(
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
+    // Remove any legacy marker so an older desktop binary cannot resume this
+    // restore and remove the standalone master seed file.
+    let _ = std::fs::remove_file(legacy_pending_restore_path(&network_dir, fingerprint));
     Ok(())
 }
 
@@ -747,8 +780,8 @@ pub(crate) fn clear_pending_restore_in_network_dir(
     network_dir: &NetworkDirectory,
     fingerprint: Fingerprint,
 ) {
-    let path = pending_restore_path(network_dir, fingerprint);
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(pending_restore_path(network_dir, fingerprint));
+    let _ = std::fs::remove_file(legacy_pending_restore_path(network_dir, fingerprint));
 }
 
 pub(crate) fn clear_pending_restore(
