@@ -990,7 +990,7 @@ mod tab_menu_tests {
             if let iced_runtime::Action::Output(pane::Message::Tab(_, tab_msg)) = action {
                 if let tab::Message::Launch(home::Message::View(view_msg)) = *tab_msg {
                     match view_msg {
-                        home::ViewMessage::GoToSection(home::HomeSection::Cubes) => {
+                        home::ViewMessage::FocusLauncher => {
                             saw_cubes = true;
                         }
                         home::ViewMessage::ShowCreateCube(true) => saw_create_cube = true,
