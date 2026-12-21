@@ -5722,6 +5722,7 @@ mod own_screen_flow_tests {
                 created_at: None,
                 updated_at: None,
                 owner_self: None,
+                min_envelope_version: None,
             });
             let (mut gui, pane_id) = gui_with_app(path, app);
 
@@ -6339,6 +6340,7 @@ mod own_screen_flow_tests {
                 created_at: None,
                 updated_at: None,
                 owner_self: None,
+                min_envelope_version: None,
             });
             let (mut gui, pane_id) = gui_with_app(path, app);
 
@@ -6422,6 +6424,7 @@ mod own_screen_flow_tests {
                 created_at: None,
                 updated_at: None,
                 owner_self: None,
+                min_envelope_version: None,
             });
             let (mut gui, pane_id) = gui_with_app(path, app);
 

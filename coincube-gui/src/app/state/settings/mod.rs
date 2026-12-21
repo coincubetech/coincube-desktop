@@ -685,6 +685,7 @@ mod connect_recheck_invalidation_tests {
             created_at: None,
             updated_at: None,
             owner_self: None,
+            min_envelope_version: None,
         }
     }
 

@@ -6941,6 +6941,7 @@ mod connect_slot_tests {
             created_at: None,
             updated_at: None,
             owner_self: None,
+            min_envelope_version: None,
         }
     }
 
@@ -6953,6 +6954,7 @@ mod connect_slot_tests {
             created_at: Some("2026-12-01T00:00:00Z".into()),
             updated_at: Some("2026-12-01T00:00:00Z".into()),
             owner_self: None,
+            min_envelope_version: None,
         }
     }
 

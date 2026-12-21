@@ -2157,7 +2157,7 @@ fn kit_detail_action(
         )
     } else if status.is_none() || !has_kit {
         (None, primary_label, primary_mode)
-    } else if reseal && primary_mode == RecoveryKitMode::Rotate {
+    } else if reseal && primary_mode == RecoveryKitMode::Rotate && primary_label == "Update" {
         // A complete kit sealed under the old header. Every mode re-seals
         // every half the Cube holds at the current cost, so a gap's own
         // action (Add seed / Add descriptor) already upgrades it; only the
@@ -2923,6 +2923,18 @@ mod tests {
         assert!(reseal);
         assert_eq!(label, "Add Wallet Descriptor");
         assert_eq!(mode, RecoveryKitMode::AddDescriptor);
+    }
+
+    #[test]
+    fn a_complete_v1_password_kit_with_a_phone_gap_keeps_finish_backing_up() {
+        let st = with_version(
+            status(true, true, None, Some(owner(&["seed"], None))),
+            Some(1),
+        );
+        let (reseal, label, mode) = reseal_action(&st, false, false, DescriptorDrift::default());
+        assert!(reseal);
+        assert_eq!(label, "Finish backing up");
+        assert_eq!(mode, RecoveryKitMode::Rotate);
     }
 
     #[test]
