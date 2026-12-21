@@ -2013,6 +2013,7 @@ impl DaemonControl {
         let mut change_address = self.regular_change_address(
             &mut db_conn,
             change_address,
+            expected_change_base,
             &destinations_checked,
             record,
         )?;
@@ -2118,7 +2119,7 @@ impl DaemonControl {
                     return Err(CommandError::ExposedDestination);
                 }
             }
-            if let Some(next_change_address) = self.next_change_on_commit_conflict(
+            if let Some((next_base, next_change_address)) = self.next_change_on_commit_conflict(
                 &mut db_conn,
                 expected_change_base,
                 &change_info,
@@ -2126,7 +2127,7 @@ impl DaemonControl {
                 fresh_change,
                 &mut change_commit_conflicts,
             )? {
-                expected_change_base = db_conn.change_index();
+                expected_change_base = next_base;
                 change_address = next_change_address;
                 continue;
             }
@@ -3313,12 +3314,13 @@ impl DaemonControl {
         &self,
         db: &mut Box<dyn DatabaseConnection>,
         change: Option<bitcoin::Address<bitcoin::address::NetworkUnchecked>>,
+        expected_change_base: bip32::ChildNumber,
         destinations: &[(SpendOutputAddress, bitcoin::Amount)],
         record: SpendRecord,
     ) -> Result<SpendOutputAddress, CommandError> {
         let change_address = match change {
             Some(addr) => self.spend_addr(&mut *db, self.validate_address(addr)?),
-            None => self.next_change_addr(&mut *db)?,
+            None => self.next_change_addr_after(&mut *db, expected_change_base)?,
         };
         let is_sizing_preview = record == SpendRecord::Discard && !destinations.is_empty();
         if self.config.main_descriptor.as_vault().is_some() {
@@ -3704,7 +3706,7 @@ impl DaemonControl {
         has_change: bool,
         fresh_change: bool,
         conflicts: &mut usize,
-    ) -> Result<Option<SpendOutputAddress>, CommandError> {
+    ) -> Result<Option<(bip32::ChildNumber, SpendOutputAddress)>, CommandError> {
         if has_change
             && fresh_change
             && !self.commit_change_from(expected_change_base, change_info)?
@@ -3713,7 +3715,9 @@ impl DaemonControl {
             if *conflicts >= CHANGE_COMMIT_CONFLICT_LIMIT {
                 return Err(CommandError::ChangeReservationContended);
             }
-            return Ok(Some(self.next_change_addr(&mut *db)?));
+            let base = db.change_index();
+            let next = self.next_change_addr_after(&mut *db, base)?;
+            return Ok(Some((base, next)));
         }
         Ok(None)
     }
@@ -3801,11 +3805,11 @@ impl DaemonControl {
         // (for example by CPFP). Commit only after a successful replacement.
         let exposed_change = if quantum_hardening_enabled() {
             match prev_change_address.as_ref() {
-                Some(address) => db
-                    .exposed_scripts()
-                    .map_err(CommandError::ExposureLedger)?
-                    .iter()
-                    .any(|row| row.script_pubkey == address.script_pubkey()),
+                Some(address) => match self.reject_exposed_destination(&mut *db, address) {
+                    Ok(()) => false,
+                    Err(CommandError::ExposedDestination) => true,
+                    Err(err) => return Err(err),
+                },
                 None => false,
             }
         } else {
@@ -3815,7 +3819,7 @@ impl DaemonControl {
         let mut expected_change_base = db.change_index();
         let mut change_address = match prev_change_address {
             Some(addr) if !exposed_change => self.spend_addr(&mut *db, addr),
-            Some(_) | None => self.next_change_addr(&mut *db)?,
+            Some(_) | None => self.next_change_addr_after(&mut *db, expected_change_base)?,
         };
         // If `!is_cancel`, previous coins are mandatory. Legacy selection also
         // offers confirmed coins; hardening preserves the original input set.
@@ -3871,15 +3875,17 @@ impl DaemonControl {
                     warnings,
                 }) => {
                     let change_info = change_address.info;
-                    if let Some(next_change_address) = self.next_change_on_commit_conflict(
-                        &mut *db,
-                        expected_change_base,
-                        &change_info,
-                        has_change,
-                        fresh_change,
-                        &mut change_commit_conflicts,
-                    )? {
-                        expected_change_base = db.change_index();
+                    if let Some((next_base, next_change_address)) = self
+                        .next_change_on_commit_conflict(
+                            &mut *db,
+                            expected_change_base,
+                            &change_info,
+                            has_change,
+                            fresh_change,
+                            &mut change_commit_conflicts,
+                        )?
+                    {
+                        expected_change_base = next_base;
                         change_address = next_change_address;
                         continue;
                     }
