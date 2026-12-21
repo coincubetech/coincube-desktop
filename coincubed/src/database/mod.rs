@@ -78,6 +78,18 @@ pub trait DatabaseInterface: Send {
         Err(ReservationError::Unsupported)
     }
 
+    /// Atomically advance the imported change index from `expected_current` to `target`.
+    /// Returns `Ok(false)` if another writer changed the index before commit.
+    fn commit_imported_change_from(
+        &self,
+        _chain: ChainId,
+        _descriptor: &ImportedWalletDescriptor,
+        _expected_current: bip32::ChildNumber,
+        _target: bip32::ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        Err(ReservationError::Unsupported)
+    }
+
     /// Atomically persist a fresh change allocation before returning. Implementations
     /// without durable allocation refuse; a read followed by set_change_index is unsafe.
     fn reserve_change(
@@ -97,6 +109,19 @@ pub trait DatabaseInterface: Send {
         _descriptor: &CoincubeDescriptor,
         _secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
         _index: bip32::ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        Err(ReservationError::Unsupported)
+    }
+
+    /// Atomically advance the Vault change index from `expected_current` to `target`.
+    /// Returns `Ok(false)` if another writer changed the index before commit.
+    fn commit_change_from(
+        &self,
+        _chain: ChainId,
+        _descriptor: &CoincubeDescriptor,
+        _secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+        _expected_current: bip32::ChildNumber,
+        _target: bip32::ChildNumber,
     ) -> Result<bool, ReservationError> {
         Err(ReservationError::Unsupported)
     }
@@ -123,6 +148,18 @@ impl DatabaseInterface for SqliteDb {
             .map_err(|_| ReservationError::Storage)?
             .commit_imported_change_if_next(chain, descriptor, index)
     }
+
+    fn commit_imported_change_from(
+        &self,
+        chain: ChainId,
+        descriptor: &ImportedWalletDescriptor,
+        expected_current: bip32::ChildNumber,
+        target: bip32::ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        self.connection()
+            .map_err(|_| ReservationError::Storage)?
+            .commit_imported_change_from(chain, descriptor, expected_current, target)
+    }
     fn reserve_change(
         &self,
         chain: ChainId,
@@ -144,6 +181,19 @@ impl DatabaseInterface for SqliteDb {
         self.connection()
             .map_err(|_| ReservationError::Storage)?
             .commit_change_if_next(chain, descriptor, secp, index)
+    }
+
+    fn commit_change_from(
+        &self,
+        chain: ChainId,
+        descriptor: &CoincubeDescriptor,
+        secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+        expected_current: bip32::ChildNumber,
+        target: bip32::ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        self.connection()
+            .map_err(|_| ReservationError::Storage)?
+            .commit_change_from(chain, descriptor, secp, expected_current, target)
     }
 
     fn connection(&self) -> Box<dyn DatabaseConnection> {
@@ -173,6 +223,18 @@ impl DatabaseInterface for sync::Arc<sync::Mutex<dyn DatabaseInterface>> {
             .map_err(|_| ReservationError::Storage)?
             .commit_imported_change_if_next(chain, descriptor, index)
     }
+
+    fn commit_imported_change_from(
+        &self,
+        chain: ChainId,
+        descriptor: &ImportedWalletDescriptor,
+        expected_current: bip32::ChildNumber,
+        target: bip32::ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        self.lock()
+            .map_err(|_| ReservationError::Storage)?
+            .commit_imported_change_from(chain, descriptor, expected_current, target)
+    }
     fn reserve_change(
         &self,
         chain: ChainId,
@@ -194,6 +256,19 @@ impl DatabaseInterface for sync::Arc<sync::Mutex<dyn DatabaseInterface>> {
         self.lock()
             .map_err(|_| ReservationError::Storage)?
             .commit_change_if_next(chain, descriptor, secp, index)
+    }
+
+    fn commit_change_from(
+        &self,
+        chain: ChainId,
+        descriptor: &CoincubeDescriptor,
+        secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+        expected_current: bip32::ChildNumber,
+        target: bip32::ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        self.lock()
+            .map_err(|_| ReservationError::Storage)?
+            .commit_change_from(chain, descriptor, secp, expected_current, target)
     }
 
     fn connection(&self) -> Box<dyn DatabaseConnection> {
@@ -397,20 +472,40 @@ pub trait DatabaseConnection {
     }
 
     /// Every script in the exposure ledger.
-    fn exposed_scripts(&mut self) -> Vec<ExposedScript> {
-        Vec::new()
+    fn exposed_scripts(&mut self) -> Result<Vec<ExposedScript>, String> {
+        Ok(Vec::new())
     }
 
     /// Every disclosed public key (x-only) in the exposure ledger, with the transaction that
     /// first disclosed it.
-    fn exposed_pubkeys(&mut self) -> HashMap<[u8; 32], bitcoin::Txid> {
-        HashMap::new()
+    fn exposed_pubkeys(&mut self) -> Result<HashMap<[u8; 32], bitcoin::Txid>, String> {
+        Ok(HashMap::new())
     }
 
-    /// The exposure ledger's scan-completeness record. `None` when there is no ledger, which
+    /// The exposure ledger's scan-completeness record. `Ok(None)` when there is no ledger, which
     /// makes every exposure status [`crate::exposure::ExposureStatus::IncompleteHistory`].
-    fn exposure_scan(&mut self) -> Option<ExposureScan> {
-        None
+    fn exposure_scan(&mut self) -> Result<Option<ExposureScan>, String> {
+        Ok(None)
+    }
+
+    /// Consistent read snapshot of everything `exposure::exposure_status` inspects.
+    /// SQLite reads every table inside one deferred read transaction.
+    fn exposure_snapshot(&mut self) -> Result<ExposureSnapshot, String> {
+        let scan = self.exposure_scan()?;
+        let wallet = self.wallet();
+        let imported_history = self.imported_history();
+        let exposed_scripts = self.exposed_scripts()?;
+        let exposed_pubkeys = self.exposed_pubkeys()?;
+        let coins = self.coins(&[], &[]);
+        Ok(ExposureSnapshot {
+            scan,
+            rescan_timestamp: wallet.rescan_timestamp,
+            last_poll_timestamp: wallet.last_poll_timestamp,
+            imported_history,
+            exposed_scripts,
+            exposed_pubkeys,
+            coins,
+        })
     }
 }
 
@@ -690,17 +785,33 @@ impl DatabaseConnection for SqliteConn {
         SqliteConn::record_exposures(self, exposures).map_err(|error| error.to_string())
     }
 
-    fn exposed_scripts(&mut self) -> Vec<ExposedScript> {
-        SqliteConn::exposed_scripts(self).expect("Db must not fail")
+    fn exposed_scripts(&mut self) -> Result<Vec<ExposedScript>, String> {
+        SqliteConn::exposed_scripts(self).map_err(|error| error.to_string())
     }
 
-    fn exposed_pubkeys(&mut self) -> HashMap<[u8; 32], bitcoin::Txid> {
-        SqliteConn::exposed_pubkeys(self).expect("Db must not fail")
+    fn exposed_pubkeys(&mut self) -> Result<HashMap<[u8; 32], bitcoin::Txid>, String> {
+        SqliteConn::exposed_pubkeys(self).map_err(|error| error.to_string())
     }
 
-    fn exposure_scan(&mut self) -> Option<ExposureScan> {
-        SqliteConn::exposure_scan(self).ok().flatten()
+    fn exposure_scan(&mut self) -> Result<Option<ExposureScan>, String> {
+        SqliteConn::exposure_scan(self).map_err(|error| error.to_string())
     }
+
+    fn exposure_snapshot(&mut self) -> Result<ExposureSnapshot, String> {
+        SqliteConn::exposure_snapshot(self).map_err(|error| error.to_string())
+    }
+}
+
+/// One consistent read snapshot of all state needed to compute exposure status.
+#[derive(Debug, Clone)]
+pub struct ExposureSnapshot {
+    pub scan: Option<ExposureScan>,
+    pub rescan_timestamp: Option<u32>,
+    pub last_poll_timestamp: Option<u32>,
+    pub imported_history: Option<ImportedHistory>,
+    pub exposed_scripts: Vec<ExposedScript>,
+    pub exposed_pubkeys: HashMap<[u8; 32], bitcoin::Txid>,
+    pub coins: HashMap<bitcoin::OutPoint, Coin>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

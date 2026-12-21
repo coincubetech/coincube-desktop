@@ -1,8 +1,7 @@
 //! AES-256-GCM encrypt/decrypt.
 //!
 //! This module's wire format MUST match byte-for-byte across every Branta SDK — it is the
-//! foundation of cross-SDK zero-knowledge payment interop. Transcribed from
-//! `Branta/Classes/AesEncryption.cs`:
+//! foundation of cross-SDK zero-knowledge payment interop:
 //!
 //! - Key = `SHA-256(UTF-8 secret bytes)` — 32 bytes, used directly as the AES-256 key.
 //! - Nonce/IV = 12 bytes. Random (CSPRNG) when `deterministic_nonce` is false. When true: the
@@ -188,11 +187,10 @@ mod tests {
         assert!(matches!(result, Err(BrantaError::DecryptionFailed(_))));
     }
 
-    /// Proves real cross-SDK interop, not just internal self-consistency: this exact ciphertext
-    /// was produced by running `branta-python`'s `AesEncryption.encrypt("hello world",
-    /// "my-secret", deterministic_nonce=True)` directly.
+    /// Proves real cross-SDK interop, not just internal self-consistency: every Branta SDK
+    /// asserts this exact ciphertext for `encrypt("hello world", "my-secret", deterministic)`.
     #[test]
-    fn cross_sdk_fixed_vector_matches_python() {
+    fn cross_sdk_fixed_vector_matches_every_sdk() {
         let expected_ciphertext = "mPIKHc3ywVlsBHf3Lv2Rwpz2+fKE0kgUePq2m4fPIUidMuGEHVIB";
 
         let ciphertext = encrypt("hello world", "my-secret", true).unwrap();
@@ -200,5 +198,47 @@ mod tests {
 
         let plaintext = decrypt(expected_ciphertext, "my-secret").unwrap();
         assert_eq!(plaintext, "hello world");
+    }
+
+    /// Derived-key vector, asserted by every Branta SDK. The key is the normalized hash of
+    /// `LNBC10U1PTestInvoice` and the value is encrypted lowercased. Do not regenerate these
+    /// from this code.
+    #[test]
+    fn derived_key_fixed_vector_matches_every_sdk() {
+        let key = "261D7974DC0541402A222AC17973D3FF412878C1C179FCD4D866094D610B4496";
+        let expected = "WywBRexAiHTi2mnHK/W1DIN79bF1XVhU3BdC3DWpUsdhs5NMbdyZyzWsdjfuFgIV";
+
+        assert_eq!(
+            encrypt("lnbc10u1ptestinvoice", key, true).unwrap(),
+            expected
+        );
+        assert_eq!(decrypt(expected, key).unwrap(), "lnbc10u1ptestinvoice");
+    }
+
+    /// Shared by every Branta SDK. The crypto vectors pin the derived key and the deterministic ciphertext.
+    const SPARK_INVOICES: &str = include_str!("../../tests/fixtures/spark-invoices.json");
+
+    #[test]
+    fn spark_invoice_derived_key_vectors_match_every_sdk() {
+        use crate::extensions::to_normalized_hash;
+        let fixture: serde_json::Value = serde_json::from_str(SPARK_INVOICES).unwrap();
+        let crypto = fixture["crypto"].as_array().unwrap();
+        assert_eq!(crypto.len(), 2);
+        for vector in crypto {
+            let name = vector["name"].as_str().unwrap();
+            let invoice = vector["invoice"].as_str().unwrap();
+            let secret = vector["secret"].as_str().unwrap();
+            let lookup = vector["lookupValue"].as_str().unwrap();
+            let lowered = invoice.to_lowercase();
+
+            assert_eq!(to_normalized_hash(invoice), secret, "{name}");
+            assert_eq!(
+                to_normalized_hash(&invoice.to_uppercase()),
+                secret,
+                "{name}"
+            );
+            assert_eq!(encrypt(&lowered, secret, true).unwrap(), lookup, "{name}");
+            assert_eq!(decrypt(lookup, secret).unwrap(), lowered, "{name}");
+        }
     }
 }

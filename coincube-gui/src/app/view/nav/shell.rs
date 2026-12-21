@@ -30,10 +30,6 @@ use iced::{
     Alignment, Length,
 };
 
-/// Connect live updates and device registration (Cube Settings → Connections).
-pub const CONNECT_CONNECTIONS_ROUTE: Menu =
-    Menu::Cube(CubeSubMenu::Settings(CubeSettingsOption::Connections));
-
 /// Whether `menu` is a Settings route, whichever scope it is in. The
 /// sidebar then selects Settings rather than the wallet the scope names.
 pub fn is_settings(menu: &Menu) -> bool {
@@ -52,18 +48,16 @@ pub const LAUNCHER_RETURN_ID: &str = "tenshu.launcher.return";
 pub const CUBE_SWITCHER_ID: &str = "tenshu.cube.switcher";
 pub const CUBE_LOCK_ID: &str = "tenshu.cube.lock.ask";
 pub const CUBE_LOCK_CANCEL_ID: &str = "tenshu.cube.lock.cancel";
-pub const SETTINGS_ID: &str = "tenshu.shell.settings";
 /// The Connect control. One id in every state, so a status change while it
 /// has focus keeps focus on it.
 pub const CONNECTION_ID: &str = "tenshu.connect.status";
 pub const CONNECT_PANEL_ACCOUNT_ID: &str = "tenshu.connect.panel.account";
-pub const CONNECT_PANEL_SETTINGS_ID: &str = "tenshu.connect.panel.settings";
 pub const CONNECT_PANEL_SIGN_IN_ID: &str = "tenshu.connect.panel.sign-in";
 pub const CONNECT_PANEL_NOT_NOW_ID: &str = "tenshu.connect.panel.not-now";
 pub const CONNECT_PANEL_TRY_AGAIN_ID: &str = "tenshu.connect.panel.try-again";
 pub const MIDDLE_SCROLL_ID: &str = "tenshu.shell.middle-scroll";
 pub const BALANCE_PRIVACY_ID: &str = "tenshu.balance-privacy.toggle";
-pub const APP_PREFERENCES_ID: &str = "tenshu.shell.app-preferences";
+pub const TOP_BAR_SETTINGS_ID: &str = "tenshu.shell.top-bar-settings";
 
 /// Innermost shell dismissal. The GUI owns Escape dispatch; this helper only
 /// identifies the existing harmless intent for the currently open disclosure.
@@ -186,17 +180,31 @@ pub fn top_bar_with_privacy<'a>(
     ctx: &NavContext<'a>,
     privacy: Option<BalancePrivacyChrome>,
 ) -> Element<'a, Message> {
-    let connect = connect_control(ctx);
+    // The Connect panel hangs from the control's own trailing edge, clear of
+    // Settings regardless of its localized width, and covers the page rather
+    // than pushing it down.
+    let mut connect = Column::new()
+        .align_x(Alignment::End)
+        .push(connect_control(ctx));
+    if ctx.connect.panel_open {
+        connect = connect.push(
+            Floating::new(connect_panel(ctx))
+                .hang()
+                .align_x(iced::alignment::Horizontal::Right)
+                .gap(8.0)
+                .on_dismiss(Message::CloseConnectPanel),
+        );
+    }
     let mut top = bar::top_bar(
         bar::brand_action(
             LAUNCHER_RETURN_ID,
             Message::FocusAction,
             Message::OpenLauncher,
         ),
-        bar::preferences(
-            APP_PREFERENCES_ID,
+        bar::settings(
+            TOP_BAR_SETTINGS_ID,
             Message::FocusAction,
-            Message::OpenAppPreferences,
+            Message::OpenSettings,
         ),
     );
     // The test-network tag beside the wordmark (S1). The bar is pinned
@@ -218,22 +226,9 @@ pub fn top_bar_with_privacy<'a>(
     // The quiet rule under the bar, as on the Launcher.
     // A dialog over the page leaves this bar undimmed: it carries the
     // test-network tag (S1), which a scrim would make unreadable.
-    let mut bar =
-        column![container(column![top, bar::rule()])
-            .id(Id::new(coincube_ui::widget::modal::UNDIMMED_ID))];
-    // The panel hangs from the control's trailing edge, clear of App
-    // preferences, and covers the page rather than pushing it down.
-    if ctx.connect.panel_open {
-        bar = bar.push(
-            Floating::new(
-                container(connect_panel(ctx)).padding(iced::Padding::default().right(64.0)),
-            )
-            .align_x(iced::alignment::Horizontal::Right)
-            .gap(6.0)
-            .on_dismiss(Message::CloseConnectPanel),
-        );
-    }
-    bar.into()
+    container(column![top, bar::rule()])
+        .id(Id::new(coincube_ui::widget::modal::UNDIMMED_ID))
+        .into()
 }
 
 /// The light Connect shows: none while signed out by the user, red while
@@ -451,17 +446,11 @@ fn connect_panel<'a>(ctx: &NavContext<'a>) -> Element<'a, Message> {
                             crate::app::view::SettingsMessage::ReregisterConnectDevice,
                         )),
                     ));
-            } else {
-                foot.push(panel_link(
-                    CONNECT_PANEL_ACCOUNT_ID,
-                    coincube_ui::locale::copy("Connect account"),
-                    Message::OpenConnectSwitchAccount,
-                ));
             }
             foot.push(panel_link(
-                CONNECT_PANEL_SETTINGS_ID,
-                coincube_ui::locale::copy("Connections settings"),
-                Message::Menu(CONNECT_CONNECTIONS_ROUTE),
+                CONNECT_PANEL_ACCOUNT_ID,
+                coincube_ui::locale::copy("Connect account"),
+                Message::OpenConnectSwitchAccount,
             ));
         }
     }
@@ -691,7 +680,6 @@ fn nav_row_focus_id(key: &str, message: &Option<Message>, nested: bool) -> Strin
     } else {
         match key {
             "Lock Cube" => CUBE_LOCK_ID.to_owned(),
-            "Settings" => SETTINGS_ID.to_owned(),
             "All Cubes" => "tenshu.launcher.all-cubes".to_owned(),
             _ => format!("tenshu.shell.nav.{key}"),
         }
@@ -952,7 +940,7 @@ fn backup_attention<'a>(label: &'static str) -> Element<'a, Message> {
     .padding(iced::Padding {
         top: 0.0,
         right: 10.0,
-        bottom: 4.0,
+        bottom: 10.0,
         left: 10.0,
     })
     .into()
@@ -1082,25 +1070,10 @@ pub fn sidebar<'a>(menu: &Menu, ctx: &NavContext<'a>, state: ShellState) -> Elem
     // than the focus ring's 4px outer extent at its first and last actions.
     let mut middle: Column<Message> = Column::new().spacing(4).padding([6, 10]);
     middle = middle.push(section(localized_copy("Wallets")));
-    // Settings scoped to a wallet highlights Settings, not the wallet.
+    // Settings scoped to a wallet does not highlight the wallet row.
     let settings_active = is_settings(menu);
     middle = append_wallet_rows(middle, menu, ctx, settings_active);
     middle = append_marketplace_rows(middle, menu, ctx);
-
-    // No rule above Settings: the foot keeps its inset and Settings its place
-    // at the bottom; the middle group takes the 9px the line and its gap used.
-    let foot = column![container(nav_row(
-        "Settings",
-        Some(NavIcon::Glyph(glyph::GEAR)),
-        settings_active,
-        Some(Message::Menu(Menu::Cube(CubeSubMenu::Settings(
-            CubeSettingsOption::General
-        )))),
-        false,
-        None
-    ))
-    .id("cube-sidebar-settings"),]
-    .padding([8, 10]);
 
     let mut sidebar: Column<Message> = Column::new()
         .push(identity(ctx))
@@ -1123,8 +1096,7 @@ pub fn sidebar<'a>(menu: &Menu, ctx: &NavContext<'a>, state: ShellState) -> Elem
     sidebar = sidebar
         .push(top)
         .push(scrollable(middle).id(MIDDLE_SCROLL_ID).height(Length::Fill))
-        .push_maybe(state.backup_attention.map(backup_attention))
-        .push(foot);
+        .push_maybe(state.backup_attention.map(backup_attention));
     // `.side { border-right: 1px solid var(--rule) }`: the rail's one edge,
     // painted over the rail's fill as a CSS border is.
     container(

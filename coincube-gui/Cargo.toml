@@ -18,11 +18,11 @@ path = "src/main.rs"
 
 [dependencies]
 tempfile = "3.27"
-# Official SDK 4.0.0 source at 6292bbd0; manifest-only reqwest adjustment avoids
+# Official SDK 4.8.0 source at 661f5935; the reqwest version adjustment avoids
 # the existing Breez iOS build-dependency pin conflict. Drop the adaptation when
 # upstream relaxes that pin or provides compatible HTTP/TLS configuration.
 # See vendor/branta/TENSHU_PROVENANCE.md and its enforced source hashes.
-branta = { path = "../vendor/branta", version = "=4.0.0", default-features = false }
+branta = { path = "../vendor/branta", version = "=4.8.0", default-features = false }
 # Decodes BIP21 query values in the Branta request pre-filter, matching the SDK.
 percent-encoding = "2.3"
 async-trait = "0.1"
@@ -296,6 +296,11 @@ regtest-harness = []
 integration-tests = ["coincubed/native-recovery"]
 # Debug-only signed macOS fault probe. Release builds reject its entry point.
 native-anchor-probe = []
+# Opt-in cheap Argon2id write parameters for fast GUI unit-test runs (guarded by
+# `debug_assertions` in `coincube-core`). Kept out of `default` and
+# `[dev-dependencies]` so debug binaries and `cargo run --example` targets
+# (including `testnet4_provision`) always persist production `KdfParams::SEED`.
+test-kdf = ["coincube-core/test-kdf"]
 
 [build-dependencies]
 dotenvy = "0.15.7"

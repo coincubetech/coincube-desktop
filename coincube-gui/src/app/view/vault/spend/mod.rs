@@ -4507,6 +4507,67 @@ mod tests {
         }
     }
 
+    /// Send is an action surface: worldview aliases stay out of it. A
+    /// Bitcoin Blake2b Vault's compose form reads BTCB2 in every mode, never
+    /// Luke's XBT, and the whole-coin amount helper agrees.
+    #[test]
+    fn spend_amount_keeps_the_canonical_ticker_in_every_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai, Suitcoiner};
+        use crate::app::view::shared::landing::capture;
+        use crate::chain::ChainId;
+        for mode in [Samurai, Suitcoiner, Luke] {
+            let mut fixture = Fixture::new(ThemeMode::Dark, 3);
+            fixture.cache.fiat_chain = ChainId::BitcoinBlake2b;
+            fixture.cache.balance_privacy =
+                Some(crate::app::state::preferences::BalancePrivacyChrome {
+                    privacy: crate::app::state::preferences::BalancePrivacy::Shown,
+                    busy: false,
+                    interactive: false,
+                });
+            fixture.unconfirmed = Amount::from_sat(5_000);
+            fixture.amounts[0] = value("", true);
+            let scenario = Scenario {
+                unit: BitcoinDisplayUnit::BTC,
+                fee: true,
+                ..Scenario::valid_send()
+            };
+            let probe = coincube_ui::worldview_copy::render_in(mode, || {
+                Harness::new(compose(&fixture, &scenario), TALL).probe()
+            });
+            let count = |w: &str| probe.text.iter().filter(|(value, _)| value == w).count();
+            assert_eq!(count("BTCB2"), 7, "{mode:?}: {:?}", probe.text);
+            assert_eq!(count("XBT"), 0, "{mode:?}: {:?}", probe.text);
+            assert_eq!(count("Amount BTCB2"), 1, "{mode:?}");
+            assert!(
+                !probe.text.iter().any(|(value, _)| value.contains("XBT")
+                    || value.contains("LukeCoin")
+                    || value.contains("Spamcoin")),
+                "{mode:?}: {:?}",
+                probe.text
+            );
+
+            let unit = coincube_ui::worldview_copy::render_in(mode, || {
+                capture::inspect(
+                    "spend-amount-unit",
+                    Element::<'_, Message>::from(btc_amount(
+                        &Amount::from_sat(250_000),
+                        P1_SIZE,
+                        ChainId::BitcoinBlake2b,
+                    )),
+                    (1024, 768),
+                    "dark",
+                    theme::Theme::dark(),
+                )
+            });
+            assert!(
+                unit.text.iter().any(|(v, _)| v == "BTCB2"),
+                "{mode:?}: {:?}",
+                unit.text
+            );
+            assert!(!unit.contains("XBT"), "{mode:?}: {:?}", unit.text);
+        }
+    }
+
     /// The amount field's invalid-amount warning names the chain's coin.
     #[test]
     fn recipient_amount_warning_names_the_chains_coin() {

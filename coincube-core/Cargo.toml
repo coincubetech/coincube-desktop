@@ -46,6 +46,10 @@ blake2 = "0.10"
 # targets only (`tests/pq_kat.rs`, `tests/pq_bench.rs`): no dependency, no
 # library code and nothing reachable from production or the Mobile FFI.
 pq-kat = []
+# Cheap Argon2id write parameters for downstream test suites only.
+# Strictly gated behind `debug_assertions` so release builds always use
+# production `KdfParams::SEED`.
+test-kdf = []
 
 [dev-dependencies]
 serde_json = "1.0"

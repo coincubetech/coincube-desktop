@@ -23,6 +23,95 @@ Connect code through a native test adapter. It does not drive desktop widgets or
 assert the balance shown in Tenshu's window; those visual acceptance checks
 remain separate. The COINCUBE Mobile steps operate the actual iPhone interface.
 
+## Desktop restart after Mobile signing
+
+Use the strict runner's sign-only restart scenario with an ordinary Bitcoin
+Testnet4 Vault provisioned for a disposable Android emulator. Use a signed
+Desktop build containing #295 and a private data directory (`QA_PROFILE`) that
+is an absolute, resolved, owner-only (mode 700) directory outside `~/Library`
+(and not `~`). Launch Desktop with `--datadir <profile> --testnet4`, open the
+disposable Vault and save a fresh unsigned self-transfer with exactly one input
+and a fee not exceeding `--max-fee-sats` (500 sats in the example below). From
+the draft's signing view request the 1-of-1 signature from the emulator's
+enrolled Connect signer.
+
+On macOS 14 or later, build the Desktop helper once into a private directory
+and record the printed SHA-256. Grant its app bundle Accessibility and Screen
+& System Audio Recording access under **System Settings → Privacy & Security**.
+It runs as a background helper. Select the bundle with the settings picker.
+Use an English Desktop fixture at 100% zoom with a 1024 × 800 window.
+
+```sh
+tests/e2e/harness/build-desktop-restart-driver "$QA_DESKTOP_DRIVER"
+```
+
+Save the disposable Cube's normal four-digit PIN as a generic password in
+macOS Keychain. Use service `io.coincube.qa.strict-restart.desktop-pin` and the
+profile-bound account printed below. Add the item in Keychain Access so the PIN
+stays out of shell history. Authorize the Keychain read for this QA item during
+setup. The profile must already contain its single ordinary Testnet4 Cube.
+For automated unlock, use an 8–40-character Cube name with ASCII letters,
+digits, single internal spaces, periods, underscores or hyphens (no leading or
+trailing spaces), such as `Sandbox Cube`.
+Run the setup command with Python 3.11.4 or later.
+
+```sh
+PYTHONPATH=tests/e2e python3.11 - "$QA_PROFILE" "$QA_EMAIL" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+from harness.mobile_restart import desktop_pin_account
+
+profile = Path(sys.argv[1]).resolve(strict=True)
+cube, = json.loads((profile / "testnet4/settings.json").read_text())["cubes"]
+print(desktop_pin_account(profile, sys.argv[2], cube["id"]))
+PYTHON
+```
+
+```sh
+tests/e2e/run --qa-mobile-restart \
+  --desktop-app "$QA_APP" --app-sha256 "$QA_APP_BINARY_SHA256" \
+  --desktop-driver "$QA_DESKTOP_DRIVER" --desktop-driver-sha256 "$QA_DESKTOP_DRIVER_SHA256" \
+  --profile "$QA_PROFILE" --qa-account "$QA_EMAIL" \
+  --adb "$ANDROID_SDK_ROOT/platform-tools/adb" --emulator-binding "$QA_EMULATOR_BINDING" \
+  --fingerprint "$QA_SIGNER_FINGERPRINT" \
+  --txid "$QA_DRAFT_TXID" \
+  --receive-index "$QA_RECEIVE_INDEX" --change-index "$QA_CHANGE_INDEX" \
+  --max-fee-sats 500 --run-dir "$QA_RUN_DIR"
+```
+
+Keep the emulator enrollment binding in an owner-only JSON file (mode 600).
+Record it when you enroll and verify the signer on the disposable emulator.
+Include `version` (1), `qa_account`, `serial` (an `emulator-<port>` serial),
+`avd`, `android_id` (from `adb -s <serial> shell settings get secure android_id`),
+`connect_device_id` (the enrolled signer’s Connect device ID, as a decimal
+string), and `signer_fingerprint` (eight lowercase hex digits). Regenerate the
+binding if you re-enroll the signer or recreate the emulator.
+
+The runner finds the pending
+Desktop-created request for the supplied draft. Supply the same-Vault receive
+and change derivation indices used by the proposal. Use a fresh private run
+directory for each attempt. The runner pins the signed Desktop executable,
+unsigned proposal, emulator identity and encrypted request before approval.
+
+Follow the prompts to close the signing view and quit Desktop, then approve
+the request on the emulator after the runner verifies that Desktop is closed
+and that Connect has zero signatures. The runner waits for one bound emulator
+submission while Desktop remains closed and restarts the same Desktop build.
+The helper uses the saved Keychain PIN once, opens the Vault's proposal list
+and opens the unique row matching the draft ID. It recognizes public controls
+from the exact foreground Desktop window in memory and saves no captures. Leave
+the restarted QA window in the foreground during this step. The helper stops
+if its window, expected controls or unique draft cannot be verified.
+`--manual-desktop` is available for an interactive comparison.
+
+Desktop reads back the signature when the proposal opens. The runner verifies
+that the saved draft reaches 1/1, independently verifies the signature and
+checks that Desktop consumed its original request reference. It writes a
+private checkpoint and prints the verified draft ID. Screenshot protection
+stays enabled and the emulator supplies the only signature. The runner leaves
+the draft unbroadcast.
+
 ## Android USB preflight
 
 ```sh

@@ -77,7 +77,9 @@ pub trait Step {
     fn apply(&mut self, _ctx: &mut Context) -> bool {
         true
     }
-    fn revert(&self, _ctx: &mut Context) {}
+    fn revert(&mut self, _ctx: &mut Context) {}
+    /// Erase transient secrets even when this is not the active step.
+    fn clear_sensitive(&mut self) {}
     fn stop(&mut self) {}
     /// Where this step sits on Import or restore's stepper, if it is one of
     /// a restore path's named steps.
@@ -88,6 +90,17 @@ pub trait Step {
     /// Cube. Only a restore's final step reaches it.
     fn restore_done(&self) -> bool {
         false
+    }
+    /// True once installation has already committed its seed/wallet state to
+    /// disk on this step; stepping back to earlier steps would desynchronize
+    /// the cached install from edited PIN/descriptor values.
+    fn install_committed(&self) -> bool {
+        false
+    }
+    /// The Connect session a restore step runs under, when it has one: the
+    /// account it decided which Cubes here to show.
+    fn restore_session(&self) -> Option<crate::services::coincube::CoincubeClient> {
+        None
     }
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     fn qa_kit_restore(&self) -> Option<crate::qa_recovery_controls::KitRestore> {
@@ -134,6 +147,11 @@ pub struct Final {
     restore_done_screen: bool,
     /// Every write has finished and Done waits for Open Cube.
     restored: bool,
+    /// True once `Message::Installed(_, Ok(_))` committed seed/wallet state
+    /// (including seed-only restores where `wallet_settings` is `None`).
+    installed: bool,
+    /// Phrase plus descriptor restore: Done repeats which keys sign here.
+    phrase_review: Option<crate::installer::phrase_descriptor::VaultKeyReview>,
 }
 
 impl Final {
@@ -156,6 +174,8 @@ impl Final {
             connect_vault_outcome: None,
             restore_done_screen: false,
             restored: false,
+            installed: false,
+            phrase_review: None,
         }
     }
 
@@ -193,6 +213,9 @@ impl Step for Final {
     fn restore_done(&self) -> bool {
         self.restored
     }
+    fn install_committed(&self) -> bool {
+        self.installed || self.restored
+    }
     fn load_context(&mut self, ctx: &Context) {
         self.claim_setup = ctx.claim_source.is_some();
         self.internal_bitcoind.clone_from(&ctx.internal_bitcoind);
@@ -205,6 +228,7 @@ impl Step for Final {
         self.connect_vault_members
             .clone_from(&ctx.connect_vault_members);
         self.connect_vault_timelock_days = ctx.connect_vault_timelock_days;
+        self.phrase_review.clone_from(&ctx.phrase_descriptor_review);
         self.vault_fingerprint = ctx
             .descriptor
             .as_ref()
@@ -213,7 +237,7 @@ impl Step for Final {
     fn load(&self) -> Task<Message> {
         if self.generating {
             Task::none()
-        } else if self.wallet_settings.is_some() {
+        } else if self.installed {
             // If installation is already done, just retry cube save
             Task::perform(async {}, |_| Message::RetryCubeSave)
         } else {
@@ -241,10 +265,12 @@ impl Step for Final {
             Message::Installed(_, res) => match res {
                 Err(e) => {
                     self.generating = false;
+                    self.installed = false;
                     self.wallet_settings = None;
                     self.warning = Some(e.to_string());
                 }
                 Ok(Some(wallet_settings)) => {
+                    self.installed = true;
                     self.wallet_settings = Some(wallet_settings);
                     // Kick off the backend vault-create orchestration
                     // before finishing. If it isn't applicable
@@ -282,6 +308,7 @@ impl Step for Final {
                 }
                 Ok(None) => {
                     self.generating = false;
+                    self.installed = true;
                     self.wallet_settings = None;
                     return Task::perform(async move {}, |_| Message::InstallFinished);
                 }
@@ -382,6 +409,7 @@ impl Step for Final {
             }
             Message::Install => {
                 self.generating = true;
+                self.installed = false;
                 self.wallet_settings = None;
                 self.warning = None;
             }
@@ -414,14 +442,20 @@ impl Step for Final {
                     .as_deref()
                     .unwrap_or(localized_copy("Your Cube")),
                 self.warning.as_ref(),
+                self.phrase_review.as_ref(),
             )
         } else if self.claim_setup {
-            view::claim_setup_install(progress, self.generating, self.warning.as_ref())
-        } else {
-            view::install(
+            view::claim_setup_install(
                 progress,
                 self.generating,
-                self.wallet_settings.is_some() && self.warning.is_none(),
+                self.installed,
+                self.warning.as_ref(),
+            )
+        } else {
+            view::install_final(
+                progress,
+                self.generating,
+                self.installed,
                 self.warning.as_ref(),
                 caption,
             )

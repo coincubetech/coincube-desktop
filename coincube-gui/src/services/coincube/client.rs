@@ -513,6 +513,27 @@ impl CoincubeClient {
         let res = res.check_success().await?;
         Ok(res.json().await?)
     }
+
+    pub async fn fetch_registered_accounts_timeseries(
+        &self,
+        period: StatsPeriod,
+    ) -> Result<TimeseriesResponse, CoincubeError> {
+        let url = format!(
+            "{}/api/v1/stats/registered-accounts?period={}",
+            self.base_url,
+            period.as_str()
+        );
+        // This public aggregate needs neither a session nor device identity.
+        let client = Self::client_builder(
+            &self.base_url,
+            &reqwest::header::HeaderMap::new(),
+            None,
+            Duration::from_secs(20),
+        )?
+        .build()?;
+        let res = client.get(&url).send().await?.check_success().await?;
+        Ok(res.json().await?)
+    }
 }
 
 impl CoincubeClient {
@@ -2329,6 +2350,51 @@ pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duratio
     // Unparseable — use the default cooldown rather than retrying
     // immediately and slamming the server again.
     Duration::from_secs(60)
+}
+
+#[cfg(test)]
+mod registered_account_stats_tests {
+    use super::*;
+    use httpmock::{Method, MockServer};
+
+    #[tokio::test]
+    async fn public_account_series_sends_no_session_or_device_identity() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/api/v1/stats/registered-accounts")
+                .query_param("period", "month")
+                .matches(|request| {
+                    request.headers.as_ref().is_none_or(|headers| {
+                        !headers.iter().any(|(name, _)| {
+                            ["authorization", "x-device-fingerprint", "x-device-name"]
+                                .iter()
+                                .any(|private| name.eq_ignore_ascii_case(private))
+                        })
+                    })
+                });
+            then.status(200)
+                .body(r#"{"points":[{"date":"2026-12-16","count":412}]}"#);
+        });
+
+        let mut identity = reqwest::header::HeaderMap::new();
+        identity.insert(
+            "x-device-fingerprint",
+            reqwest::header::HeaderValue::from_static("fixture-fingerprint"),
+        );
+        identity.insert(
+            "x-device-name",
+            reqwest::header::HeaderValue::from_static("fixture-device"),
+        );
+        let mut client = CoincubeClient::for_test_with_identity(server.base_url(), identity);
+        client.set_token("sample-token");
+        let series = client
+            .fetch_registered_accounts_timeseries(StatsPeriod::Month)
+            .await
+            .unwrap();
+        mock.assert();
+        assert_eq!(series.points[0].count, 412);
+    }
 }
 
 #[cfg(test)]

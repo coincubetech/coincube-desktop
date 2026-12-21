@@ -201,7 +201,7 @@ pub enum CoincubeConnectMsg {
         result: Result<(), String>,
     },
     OtpEdited(String),
-    OtpVerified(Result<zeroize::Zeroizing<String>, String>),
+    OtpVerified(Result<(zeroize::Zeroizing<String>, u32), String>),
     ResendOtp,
     OtpResent(Result<(), String>),
     Skip,
@@ -295,12 +295,16 @@ pub enum RecoveryKitRestoreMsg {
     RequestOtp,
     OtpSent(Result<(), String>),
     OtpEdited(zeroize::Zeroizing<String>),
-    OtpVerified(Result<zeroize::Zeroizing<String>, String>),
+    /// The session's JWT and the Connect account's ID.
+    OtpVerified(Result<(zeroize::Zeroizing<String>, u32), String>),
+    /// The picker's Cubes, the account's email, and its ID when the load
+    /// resolved the account.
     CubesLoaded(
         Result<
             (
                 Vec<super::step::recovery_kit_restore::RestoreCubeCandidate>,
                 String,
+                Option<u32>,
             ),
             super::step::recovery_kit_restore::CubeLoadError,
         >,
@@ -347,7 +351,7 @@ impl std::fmt::Debug for RecoveryKitRestoreMsg {
                 .debug_tuple("OtpVerified")
                 .field(&Err::<(), _>(e))
                 .finish(),
-            Self::CubesLoaded(Ok((cubes, _))) => f
+            Self::CubesLoaded(Ok((cubes, ..))) => f
                 .debug_struct("CubesLoaded")
                 .field("cube_count", &cubes.len())
                 .field("account_email", &"<redacted>")
@@ -526,6 +530,15 @@ pub enum InternalBitcoindMsg {
 pub enum DefineDescriptor {
     ChangeTemplate(context::DescriptorTemplate),
     ImportDescriptor(String),
+    /// Phrase plus descriptor restore: open the file picker.
+    ChooseDescriptorFile,
+    /// Phrase plus descriptor restore: clear the chosen file and return to pasting.
+    ClearDescriptorFile,
+    /// The chosen descriptor file's name and contents, or why it couldn't be read,
+    /// tagged with the request ID that started the read so stale results are ignored.
+    DescriptorFileLoaded(u64, Result<(String, String), String>),
+    /// The file picker was closed without a choice.
+    DescriptorFileCancelled,
     // NOTE: KeysEdit & KeysEdited takes a Vec<coordinate>
     // in order to assign a key to several path from a single
     // modal call
@@ -580,7 +593,7 @@ mod coincube_connect_msg_debug_tests {
 
     #[test]
     fn otp_verified_ok_is_redacted() {
-        let msg = CoincubeConnectMsg::OtpVerified(Ok(Zeroizing::new(CANARY_JWT.to_string())));
+        let msg = CoincubeConnectMsg::OtpVerified(Ok((Zeroizing::new(CANARY_JWT.to_string()), 42)));
         let rendered = format!("{:?}", msg);
         assert!(
             !rendered.contains(CANARY_JWT),

@@ -314,6 +314,55 @@ pub(crate) mod capture {
     }
 
     impl Inspection {
+        /// Check the reserved quote area independently of the quote's length.
+        pub fn assert_loader_quote_box(
+            &self,
+            scenario: &str,
+            words: (&str, &str),
+            status: &str,
+            box_size: Size,
+            gap: f32,
+        ) -> (f32, f32, f32) {
+            let cubes = self.turning_cubes();
+            assert_eq!(cubes.len(), 1, "{scenario}: one Cube");
+            let cube = cubes[0];
+            let find = |needle: &str| {
+                self.text_bounds(needle)
+                    .unwrap_or_else(|| panic!("{}", format!("{scenario}: missing {needle:?}")))
+            };
+            let said = find(words.0);
+            let by = find(words.1);
+            let state = find(status);
+            let top = cube.y + cube.height + gap;
+            let left = cube.center_x() - box_size.width / 2.0;
+            let bottom = top + box_size.height;
+            assert!(
+                (state.y - gap - bottom).abs() <= 0.5,
+                "{scenario}: quote box must reserve {} px, Cube {cube:?}, status {state:?}",
+                box_size.height
+            );
+            for (what, bounds) in [("quote", said), ("author", by)] {
+                assert!(
+                    bounds.y >= top - 0.5 && bounds.y + bounds.height <= bottom + 0.5
+                        && bounds.x >= left - 0.5
+                        && bounds.x + bounds.width <= left + box_size.width + 0.5,
+                    "{}",
+                    format!("{scenario}: {what} {bounds:?} exceeds quote box at ({left}, {top}), {box_size:?}")
+                );
+            }
+            assert!(
+                said.y + said.height <= by.y,
+                "{}",
+                format!("{scenario}: author overlaps quote")
+            );
+            assert!(
+                ((said.y - top) - (bottom - by.y - by.height)).abs() <= 0.5,
+                "{}",
+                format!("{scenario}: quote and author must be vertically centred")
+            );
+            (cube.y, state.y, by.y + by.height - said.y)
+        }
+
         /// Whether the drawn screen holds no raster image or SVG. Panics when
         /// the inspection did not draw, so the check can never pass vacuously.
         pub fn draws_no_image(&self) -> bool {
@@ -433,10 +482,13 @@ pub(crate) mod capture {
             };
             let group = one(crate::loader::cube_loader_group_id(), "Cube loader group");
             let frame = one(crate::loader::cube_loader_frame_id(), "Cube loader frame");
+            // Summing nested f32 bounds can differ by a few ULPs at touching edges.
+            let rounding_tolerance = 0.001;
             assert!(
-                group.y <= cube.y && state.y + state.height <= group.y + group.height,
+                group.y <= cube.y + rounding_tolerance
+                    && state.y + state.height <= group.y + group.height + rounding_tolerance,
                 "{}",
-                format!("{scenario}: the group {group:?} holds the Cube and the status")
+                format!("{scenario}: the group {group:?} holds the Cube {cube:?} and the status {state:?}")
             );
             let middle = |r: Rectangle| r.y + r.height / 2.0;
             assert!(

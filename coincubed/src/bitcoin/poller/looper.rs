@@ -812,6 +812,7 @@ fn updates(
     descs: &[miniscript::Descriptor<miniscript::DescriptorPublicKey>],
     secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
     reorg_alert: &ReorgAlertCache,
+    pending_exposures: &mut Vec<exposure::ScriptExposure>,
 ) -> Result<(), String> {
     let current_tip = db_conn.chain_tip().expect("Always set at first startup");
     let latest_tip = sync_wallet_tip(db_conn, bit, current_tip, reorg_alert)?;
@@ -868,7 +869,7 @@ fn updates(
     // Record the public keys these spends disclosed before the coins are updated: a failure
     // here fails the poll, and a later poll would no longer report a spend it recorded as
     // confirmed.
-    record_poll_exposures(db_conn, descs, secp, &updated_coins)?;
+    record_poll_exposures(db_conn, descs, secp, &updated_coins, pending_exposures)?;
     reorg_alert.clear();
     if updated_coins.receive_index > db_conn.receive_index() {
         db_conn.set_receive_index(updated_coins.receive_index, secp);
@@ -905,62 +906,83 @@ fn updates(
 /// wallet coin discloses its script's public keys, and a new Taproot deposit discloses its
 /// output key at rest. A new deposit to a script sharing an already disclosed key is recorded
 /// too (see [`exposure::record_exposures`]).
+///
+/// Newly observed exposures are retained in `pending_exposures` until the ledger write succeeds,
+/// so a spend evicted from the mempool after a transient write failure is still recorded on the
+/// next successful poll (PR #438 Inline #2).
 fn record_poll_exposures(
     db_conn: &mut Box<dyn DatabaseConnection>,
     descs: &[miniscript::Descriptor<miniscript::DescriptorPublicKey>],
     secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
     updated_coins: &UpdatedCoins,
+    pending_exposures: &mut Vec<exposure::ScriptExposure>,
 ) -> Result<(), String> {
-    if updated_coins.spending.is_empty()
-        && updated_coins.spent.is_empty()
-        && updated_coins.received.is_empty()
+    if !updated_coins.spending.is_empty()
+        || !updated_coins.spent.is_empty()
+        || !updated_coins.received.is_empty()
     {
+        let mut coins = db_conn.coins(&[], &[]);
+        for coin in &updated_coins.received {
+            coins.entry(coin.outpoint).or_insert(*coin);
+        }
+        // Confirmed first: a spend first seen already confirmed is recorded as such.
+        let spends = updated_coins
+            .spent
+            .iter()
+            .map(|(op, txid, _, _)| (op, txid, exposure::ExposureSource::ConfirmedSpend))
+            .chain(
+                updated_coins
+                    .spending
+                    .iter()
+                    .map(|(op, txid)| (op, txid, exposure::ExposureSource::MempoolSpend)),
+            );
+        for (outpoint, txid, source) in spends {
+            match coins.get(outpoint) {
+                Some(coin) => {
+                    let item = exposure::spend_exposure(descs, coin, *txid, source, secp)?;
+                    if !pending_exposures.contains(&item) {
+                        pending_exposures.push(item);
+                    }
+                }
+                None => log::error!(
+                    "BUG: spend {} of {} reported for a coin we do not know.",
+                    txid,
+                    outpoint
+                ),
+            }
+        }
+        for coin in &updated_coins.received {
+            // A deposit the descriptor cannot derive must not stop the poll; it discloses nothing we
+            // can attribute to a wallet script, and `exposure_status` refuses to vouch for the wallet
+            // while it is unspent.
+            match exposure::taproot_at_rest_exposure(descs, coin, secp) {
+                Ok(Some(at_rest)) => {
+                    if !pending_exposures.contains(&at_rest) {
+                        pending_exposures.push(at_rest);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!(
+                    "Skipping the at-rest exposure check of new coin {}: {}",
+                    coin.outpoint,
+                    e
+                ),
+            }
+        }
+    }
+    if pending_exposures.is_empty() && updated_coins.received.is_empty() {
         return Ok(());
     }
-    let mut coins = db_conn.coins(&[], &[]);
-    for coin in &updated_coins.received {
-        coins.entry(coin.outpoint).or_insert(*coin);
-    }
-    let mut exposures = Vec::new();
-    // Confirmed first: a spend first seen already confirmed is recorded as such.
-    let spends = updated_coins
-        .spent
-        .iter()
-        .map(|(op, txid, _, _)| (op, txid, exposure::ExposureSource::ConfirmedSpend))
-        .chain(
-            updated_coins
-                .spending
-                .iter()
-                .map(|(op, txid)| (op, txid, exposure::ExposureSource::MempoolSpend)),
-        );
-    for (outpoint, txid, source) in spends {
-        match coins.get(outpoint) {
-            Some(coin) => {
-                exposures.push(exposure::spend_exposure(descs, coin, *txid, source, secp)?)
-            }
-            None => log::error!(
-                "BUG: spend {} of {} reported for a coin we do not know.",
-                txid,
-                outpoint
-            ),
-        }
-    }
-    for coin in &updated_coins.received {
-        // A deposit the descriptor cannot derive must not stop the poll; it discloses nothing we
-        // can attribute to a wallet script, and `exposure_status` refuses to vouch for the wallet
-        // while it is unspent.
-        match exposure::taproot_at_rest_exposure(descs, coin, secp) {
-            Ok(Some(at_rest)) => exposures.push(at_rest),
-            Ok(None) => {}
-            Err(e) => log::warn!(
-                "Skipping the at-rest exposure check of new coin {}: {}",
-                coin.outpoint,
-                e
-            ),
-        }
-    }
-    exposure::record_exposures(db_conn, descs, exposures, &updated_coins.received, secp)
-        .map_err(|e| format!("Recording public-key exposure failed: {}", e))
+    exposure::record_exposures(
+        db_conn,
+        descs,
+        pending_exposures.clone(),
+        &updated_coins.received,
+        secp,
+    )
+    .map_err(|e| format!("Recording public-key exposure failed: {}", e))?;
+    pending_exposures.clear();
+    Ok(())
 }
 
 /// After the indices are updated, widen an imported wallet's range on the node
@@ -1043,6 +1065,7 @@ pub fn poll(
     descs: &[miniscript::Descriptor<miniscript::DescriptorPublicKey>],
     reorg_alert: &ReorgAlertCache,
     history_sync: &HistorySyncCache,
+    pending_exposures: &mut Vec<exposure::ScriptExposure>,
 ) {
     let mut db_conn = db.connection();
     let replay_ticket = bit.wallet_record_replay_pending();
@@ -1052,14 +1075,28 @@ pub fn poll(
         // coins are still unconfirmed and recovery is temporarily unavailable.
         if let RescanObservation::Completed(tip) = rescan {
             db_conn.rollback_tip(&tip);
-            updates(&mut db_conn, bit, descs, secp, reorg_alert)?;
+            updates(
+                &mut db_conn,
+                bit,
+                descs,
+                secp,
+                reorg_alert,
+                pending_exposures,
+            )?;
             db_conn.complete_rescan();
             return Ok(());
         }
         if let RescanObservation::Running(progress) = rescan {
             log::info!("Rescan progress: {:.2}%.", progress * 100.0);
         }
-        updates(&mut db_conn, bit, descs, secp, reorg_alert)
+        updates(
+            &mut db_conn,
+            bit,
+            descs,
+            secp,
+            reorg_alert,
+            pending_exposures,
+        )
     });
     let now: u32 = time::SystemTime::now()
         .duration_since(time::UNIX_EPOCH)
@@ -1415,7 +1452,14 @@ mod tests {
         let alert = ReorgAlertCache::default();
         let mut db_conn = db.connection();
 
-        let _ = updates(&mut db_conn, &mut bit, &descs, &secp, &alert);
+        let _ = updates(
+            &mut db_conn,
+            &mut bit,
+            &descs,
+            &secp,
+            &alert,
+            &mut Vec::new(),
+        );
 
         assert!(
             db.rollbacks().is_empty(),
@@ -1472,7 +1516,14 @@ mod tests {
         let alert = ReorgAlertCache::default();
         let mut db_conn = db.connection();
 
-        let _ = updates(&mut db_conn, &mut bit, &descs, &secp, &alert);
+        let _ = updates(
+            &mut db_conn,
+            &mut bit,
+            &descs,
+            &secp,
+            &alert,
+            &mut Vec::new(),
+        );
 
         assert!(
             db.rollbacks().is_empty(),
@@ -1547,7 +1598,14 @@ mod tests {
         // Backend at our height on a different chain: the zero-gap case the old heuristic
         // recorded as "no alert".
         let mut bit = diverged_backend(&our_tip, our_tip.height);
-        let _ = updates(&mut db_conn, &mut bit, &descs, &secp, &alert);
+        let _ = updates(
+            &mut db_conn,
+            &mut bit,
+            &descs,
+            &secp,
+            &alert,
+            &mut Vec::new(),
+        );
 
         assert_eq!(
             alert.load(),
@@ -1575,7 +1633,14 @@ mod tests {
 
         // First poll: diverged. The status is published and wallet state is held.
         let mut bit = diverged_backend(&our_tip, our_tip.height + 5);
-        let _ = updates(&mut db_conn, &mut bit, &descs, &secp, &alert);
+        let _ = updates(
+            &mut db_conn,
+            &mut bit,
+            &descs,
+            &secp,
+            &alert,
+            &mut Vec::new(),
+        );
         assert_eq!(alert.load(), ChainAlert::Diverged);
         assert_eq!(
             db_conn.chain_tip(),
@@ -1587,7 +1652,14 @@ mod tests {
         // the next poll takes the ordinary forward-progress path and resumes syncing.
         bit.in_chain = true;
         bit.tip = tip(our_tip.height + 5, 0xaa);
-        let _ = updates(&mut db_conn, &mut bit, &descs, &secp, &alert);
+        let _ = updates(
+            &mut db_conn,
+            &mut bit,
+            &descs,
+            &secp,
+            &alert,
+            &mut Vec::new(),
+        );
 
         assert_eq!(
             alert.load(),
@@ -1646,6 +1718,7 @@ mod tests {
             &test_descs(),
             &secp256k1::Secp256k1::verification_only(),
             &alert,
+            &mut Vec::new(),
         );
         (db, alert)
     }
@@ -1740,7 +1813,14 @@ mod tests {
 
         // After the rollback the recursive call sees a tip equal to the rolled-back one.
         bit.tip = tip(20_000 - 3, 0xcc);
-        let _ = updates(&mut db_conn, &mut bit, &descs, &secp, &alert);
+        let _ = updates(
+            &mut db_conn,
+            &mut bit,
+            &descs,
+            &secp,
+            &alert,
+            &mut Vec::new(),
+        );
 
         assert_eq!(db.rollbacks(), vec![tip(20_000 - 3, 0xcc)]);
         assert_eq!(
@@ -1778,6 +1858,7 @@ mod failure_tests {
             &super::tests::test_descs(),
             &Default::default(),
             &Default::default(),
+            &mut Vec::new(),
         );
         assert_eq!(state.lock().unwrap().pending(), Some(2));
         assert!(db.connection().last_poll_timestamp().is_some());
@@ -1847,6 +1928,7 @@ mod failure_tests {
                 &descs,
                 &Default::default(),
                 &Default::default(),
+                &mut Vec::new(),
             );
             let coins = db.connection().coins(&[], &[]);
             assert_eq!(
@@ -1896,7 +1978,15 @@ mod failure_tests {
             let db: sync::Arc<sync::Mutex<dyn DatabaseInterface>> =
                 sync::Arc::new(sync::Mutex::new(database));
             let history = HistorySyncCache::default();
-            poll(&mut bit, &db, &secp, &descs, &Default::default(), &history);
+            poll(
+                &mut bit,
+                &db,
+                &secp,
+                &descs,
+                &Default::default(),
+                &history,
+                &mut Vec::new(),
+            );
             assert_eq!(
                 state.lock().unwrap().pending(),
                 if explicit { Some(2) } else { None }
@@ -1904,7 +1994,15 @@ mod failure_tests {
             assert_eq!(db.connection().last_poll_timestamp().is_some(), !explicit);
             if !explicit {
                 // A second ordinary poll can advance the chain after the startup outlier.
-                poll(&mut bit, &db, &secp, &descs, &Default::default(), &history);
+                poll(
+                    &mut bit,
+                    &db,
+                    &secp,
+                    &descs,
+                    &Default::default(),
+                    &history,
+                    &mut Vec::new(),
+                );
                 assert!(db.connection().last_poll_timestamp().is_some());
             }
         }
@@ -2130,6 +2228,7 @@ mod failure_tests {
                 &descs,
                 &alert,
                 &HistorySyncCache::default(),
+                &mut Vec::new(),
             );
             assert_eq!(conn.chain_tip(), Some(tip));
             assert_eq!(conn.last_poll_timestamp(), Some(123));
@@ -2168,6 +2267,7 @@ mod rescan_completion_tests {
             &descs,
             &alert,
             &HistorySyncCache::default(),
+            &mut Vec::new(),
         );
         assert_eq!(conn.rescan_timestamp(), Some(1000));
         assert_eq!(conn.last_poll_timestamp(), Some(123));
@@ -2180,6 +2280,7 @@ mod rescan_completion_tests {
             &descs,
             &alert,
             &HistorySyncCache::default(),
+            &mut Vec::new(),
         );
         assert_eq!(conn.rescan_timestamp(), None);
         assert_eq!(conn.chain_tip(), Some(tip));
@@ -2231,6 +2332,7 @@ mod history_sync_tests {
                 &self.descs,
                 &self.alert,
                 &self.history,
+                &mut Vec::new(),
             );
         }
     }
@@ -2538,6 +2640,7 @@ mod coinbase_maturity_tests {
             &super::tests::test_descs(),
             &secp256k1::Secp256k1::verification_only(),
             &ReorgAlertCache::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -2567,6 +2670,7 @@ mod coinbase_maturity_tests {
             &super::tests::test_descs(),
             &secp256k1::Secp256k1::verification_only(),
             &ReorgAlertCache::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -2615,6 +2719,7 @@ mod exposure_tests {
         secp: secp256k1::Secp256k1<secp256k1::VerifyOnly>,
         bit: DummyBitcoind,
         alert: ReorgAlertCache,
+        pending_exposures: Vec<exposure::ScriptExposure>,
     }
 
     fn paying(script: ScriptBuf, sats: u64, seed: u8) -> Transaction {
@@ -2657,6 +2762,7 @@ mod exposure_tests {
             secp,
             bit,
             alert: ReorgAlertCache::default(),
+            pending_exposures: Vec::new(),
         }
     }
 
@@ -2710,6 +2816,7 @@ mod exposure_tests {
                 &self.descs,
                 &self.secp,
                 &self.alert,
+                &mut self.pending_exposures,
             )
         }
 
@@ -2728,7 +2835,7 @@ mod exposure_tests {
         let mempool = f.deposit(0, 10_000, 1);
         let confirmed = f.deposit(1, 20_000, 2);
         let untouched = f.deposit(2, 40_000, 3);
-        assert!(f.conn().exposed_scripts().is_empty());
+        assert!(f.conn().exposed_scripts().unwrap().is_empty());
 
         // One spend seen in the mempool, one seen straight in a block.
         let mempool_txid = f.spend(&mempool, 4);
@@ -2740,7 +2847,7 @@ mod exposure_tests {
         f.bit.spent = vec![(confirmed.outpoint, confirmed_txid, 100, 1_700_000_100)];
         f.poll().unwrap();
 
-        let rows = f.conn().exposed_scripts();
+        let rows = f.conn().exposed_scripts().unwrap();
         assert_eq!(rows.len(), 2, "{:?}", rows);
         let row = |index: u32| {
             rows.iter()
@@ -2755,7 +2862,7 @@ mod exposure_tests {
         assert_eq!(row(1).first_exposed_txid, confirmed_txid);
         assert!(rows.iter().all(|r| r.script_pubkey != f.script(2)));
         // Owner and heir keys of both spent scripts.
-        assert_eq!(f.conn().exposed_pubkeys().len(), 4);
+        assert_eq!(f.conn().exposed_pubkeys().unwrap().len(), 4);
         // The coin updates were applied as usual alongside.
         let coins = f.conn().coins(&[], &[]);
         assert_eq!(coins[&mempool.outpoint].spend_txid, Some(mempool_txid));
@@ -2775,7 +2882,7 @@ mod exposure_tests {
         // is written and the first record stands when it confirms.
         f.bit.spent = vec![(mempool.outpoint, mempool_txid, 101, 1_700_000_200)];
         f.poll().unwrap();
-        let after = f.conn().exposed_scripts();
+        let after = f.conn().exposed_scripts().unwrap();
         assert_eq!(after.len(), 2);
         assert_eq!(
             after
@@ -2814,11 +2921,56 @@ mod exposure_tests {
             .execute_batch("DROP TRIGGER refuse_exposure")
             .unwrap();
         f.poll().unwrap();
-        assert_eq!(f.conn().exposed_scripts().len(), 1);
+        assert_eq!(f.conn().exposed_scripts().unwrap().len(), 1);
         assert_eq!(
             f.conn().coins(&[], &[])[&coin.outpoint].spend_txid,
             Some(txid)
         );
+        f.done();
+    }
+
+    /// PR #438 Inline #2: if a ledger write fails transiently and the mempool
+    /// spend disappears before the next poll, the buffered disclosure is still
+    /// committed on retry.
+    #[test]
+    fn exposed_scripts_retried_after_mempool_eviction() {
+        let mut f = fixture();
+        let coin = f.deposit(0, 10_000, 1);
+        let txid = f.spend(&coin, 2);
+        f.bit.spending = vec![(coin.outpoint, txid)];
+        rusqlite::Connection::open(f.db.path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_exposure BEFORE INSERT ON exposed_scripts
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert!(f.poll().is_err());
+        assert_eq!(f.pending_exposures.len(), 1);
+        assert!(f.conn().exposed_scripts().unwrap().is_empty());
+
+        // Spend leaves the mempool before the next successful poll.
+        f.bit.spending.clear();
+        f.bit.txs.remove(&txid);
+        rusqlite::Connection::open(f.db.path())
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse_exposure")
+            .unwrap();
+        f.poll().unwrap();
+        assert!(f.pending_exposures.is_empty());
+        let rows = f.conn().exposed_scripts().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].first_exposed_txid, txid);
+        assert_eq!(rows[0].source, ExposureSource::MempoolSpend);
+        assert_eq!(f.conn().exposed_pubkeys().unwrap().len(), 2);
+        assert!(matches!(
+            f.status(),
+            ExposureStatus::Exposed {
+                amount_sat: 10_000,
+                coin_count: 1,
+                ..
+            }
+        ));
         f.done();
     }
 
@@ -2833,7 +2985,7 @@ mod exposure_tests {
         f.bit.spending = vec![(coin.outpoint, txid)];
         f.bit.spent = vec![(coin.outpoint, txid, 100, 1_700_000_100)];
         f.poll().unwrap();
-        let rows = f.conn().exposed_scripts();
+        let rows = f.conn().exposed_scripts().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].first_exposed_txid, txid);
         assert_eq!(f.status(), ExposureStatus::Clean);
@@ -2853,14 +3005,14 @@ mod exposure_tests {
         let rolled_back = f.conn().coins(&[], &[])[&coin.outpoint];
         assert_eq!(rolled_back.spend_txid, Some(txid));
         assert!(rolled_back.spend_block.is_none());
-        assert_eq!(f.conn().exposed_scripts(), rows);
+        assert_eq!(f.conn().exposed_scripts().unwrap(), rows);
 
         // The new chain has no trace of the spend and neither has the mempool.
         f.bit.spend_expired = vec![coin.outpoint];
         f.poll().unwrap();
         let unspent = f.conn().coins(&[], &[])[&coin.outpoint];
         assert!(unspent.spend_txid.is_none());
-        assert_eq!(f.conn().exposed_scripts(), rows);
+        assert_eq!(f.conn().exposed_scripts().unwrap(), rows);
         assert!(matches!(
             f.status(),
             ExposureStatus::Exposed {

@@ -197,6 +197,10 @@ pub enum Method {
     /// map contains it. Handles that have already been consumed or
     /// have expired return [`ErrorKind::BadRequest`].
     SendPayment(SendPaymentParams),
+    /// Pay only if the stored preparation is for this exact matched BOLT11 invoice.
+    SendMatchedBolt11(SendMatchedBolt11Params),
+    /// Pay only if the stored preparation matches the native Spark invoice and its receiving asset.
+    SendMatchedSparkInvoice(SendMatchedSparkInvoiceParams),
     /// Generate a BOLT11 Lightning invoice to receive funds.
     ReceiveBolt11(ReceiveBolt11Params),
     /// Generate an on-chain Bitcoin deposit address. Spark's on-chain
@@ -472,6 +476,39 @@ pub struct SendPaymentParams {
     /// gated by [`CrossChainQuote::retry_safe`] and the panel's retry policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+}
+
+pub const RECIPIENT_BINDING_MISMATCH: &str =
+    "This payment request’s address does not match its verification data. Do not send.";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SendMatchedBolt11Params {
+    #[serde(flatten)]
+    pub payment: SendPaymentParams,
+    pub invoice: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SendMatchedSparkInvoiceParams {
+    #[serde(flatten)]
+    pub payment: SendPaymentParams,
+    pub invoice: String,
+    /// The invoice's receiving asset, independent of the wallet's funding balance.
+    pub receiving_asset: WalletAsset,
+}
+
+impl std::fmt::Debug for SendMatchedSparkInvoiceParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendMatchedSparkInvoiceParams")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SendMatchedBolt11Params {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendMatchedBolt11Params")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1164,6 +1201,10 @@ pub struct PrepareSendFromOk {
     /// without a conversion only in that shape, paying from USDB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_payment: Option<TokenPayment>,
+    /// The bridge can bind this native invoice's handle during the send.
+    /// A bridge that predates the matched send method omits this capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_matched_spark_invoice: bool,
 }
 
 /// A send that moves a token directly, as [`PrepareSendFromOk::token_payment`]
@@ -3001,6 +3042,7 @@ mod tests {
             pay_from: WalletAsset::Usdb,
             conversion: Some(Box::new(quote())),
             token_payment: None,
+            supports_matched_spark_invoice: false,
         };
         assert_eq!(
             response_json(1, OkPayload::PrepareSendFrom(ok)),
@@ -3032,6 +3074,7 @@ mod tests {
                 pay_from: WalletAsset::Usdb,
                 conversion: Some(Box::new(quote())),
                 token_payment: None,
+                supports_matched_spark_invoice: false,
             }))
         else {
             panic!("expected prepare_send_from");
@@ -3050,6 +3093,7 @@ mod tests {
             pay_from: WalletAsset::Bitcoin,
             conversion: None,
             token_payment: None,
+            supports_matched_spark_invoice: false,
         })
         .expect("serialize");
         assert!(value.get("conversion").is_none(), "{value}");
@@ -3081,6 +3125,7 @@ mod tests {
             pay_from: WalletAsset::Usdb,
             conversion: None,
             token_payment: Some(token_payment),
+            supports_matched_spark_invoice: true,
         };
         let value = serde_json::to_value(&ok).expect("serialize");
         assert_eq!(
@@ -3092,14 +3137,20 @@ mod tests {
         );
         let back: PrepareSendFromOk = serde_json::from_value(value.clone()).expect("parse");
         assert_eq!(back.token_payment, Some(token_payment));
+        assert!(back.supports_matched_spark_invoice);
 
         let mut legacy = value;
         legacy
             .as_object_mut()
             .expect("object")
             .remove("token_payment");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("supports_matched_spark_invoice");
         let back: PrepareSendFromOk = serde_json::from_value(legacy).expect("parse");
         assert!(back.token_payment.is_none());
+        assert!(!back.supports_matched_spark_invoice);
 
         // `usdb_invoice` defaults to false from an older bridge.
         let parsed: ParseInputOk =

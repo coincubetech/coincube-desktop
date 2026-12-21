@@ -442,6 +442,25 @@ impl DatabaseInterface for DummyDatabase {
         Ok(true)
     }
 
+    fn commit_change_from(
+        &self,
+        _: coincube_core::chain::ChainId,
+        _: &coincube_core::descriptors::CoincubeDescriptor,
+        _: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+        expected_current: bip32::ChildNumber,
+        target: bip32::ChildNumber,
+    ) -> Result<bool, crate::database::ReservationError> {
+        if expected_current.is_hardened() || target.is_hardened() || target <= expected_current {
+            return Err(crate::database::ReservationError::Exhausted);
+        }
+        let mut state = self.db.write().unwrap();
+        if state.change_index != expected_current {
+            return Ok(false);
+        }
+        state.change_index = target;
+        Ok(true)
+    }
+
     fn connection(&self) -> Box<dyn DatabaseConnection> {
         Box::new(DummyDatabase {
             db: self.db.clone(),
@@ -937,20 +956,20 @@ impl DatabaseConnection for DummyDatabase {
         Ok(())
     }
 
-    fn exposed_scripts(&mut self) -> Vec<ExposedScript> {
-        self.db.read().unwrap().exposed_scripts.clone()
+    fn exposed_scripts(&mut self) -> Result<Vec<ExposedScript>, String> {
+        Ok(self.db.read().unwrap().exposed_scripts.clone())
     }
 
-    fn exposed_pubkeys(&mut self) -> HashMap<[u8; 32], bitcoin::Txid> {
-        self.db.read().unwrap().exposed_pubkeys.clone()
+    fn exposed_pubkeys(&mut self) -> Result<HashMap<[u8; 32], bitcoin::Txid>, String> {
+        Ok(self.db.read().unwrap().exposed_pubkeys.clone())
     }
 
-    fn exposure_scan(&mut self) -> Option<ExposureScan> {
-        Some(ExposureScan {
+    fn exposure_scan(&mut self) -> Result<Option<ExposureScan>, String> {
+        Ok(Some(ExposureScan {
             ledger_started_at: 0,
             backfill_complete: true,
             backfill_unresolved: 0,
-        })
+        }))
     }
 }
 

@@ -354,9 +354,13 @@ Enum 3 sessions MUST leave `SigningSession.psbt`, create-request `psbt` and
 signature `signed_psbt` empty, carry only v2 envelopes, and have exactly one
 expected envelope of each required purpose per target. No mixed-scheme signer
 set, plaintext TxSummary, server PSBT parsing, or plaintext copy in telemetry.
-Reject a missing creator binding/PSK, descriptor mismatch, unexpected target,
-mixed fields or scheme mismatch before biometric approval/decryption. Apply
-existing duress and authorization refusals before any secret-dependent work.
+Reject a missing creator binding/PSK, unexpected target, mixed fields, scheme
+mismatch, or any pre-decryption `descriptor_id` header mismatch against a known
+local Vault before biometric approval/decryption. Because `descriptor_id` hashes
+the decrypted descriptor bytes (`grpc/connect.proto`), verify that the decrypted
+purpose-12 descriptor matches `descriptor_id` and the expected Vault descriptor
+after decryption and before approval or signing. Apply existing duress and
+authorization refusals before any secret-dependent work.
 Externally return one generic authentication failure for a wrong PSK, bad
 signature, wrong binding or bad GCM tag; do not expose a decryption oracle.
 

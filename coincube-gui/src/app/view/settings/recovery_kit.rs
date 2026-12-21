@@ -101,9 +101,12 @@ pub fn password_entry_view<'a, M: Clone + 'a>(
     confirm: &'a Zeroizing<String>,
     acknowledged: bool,
     error: Option<&'a str>,
+    identity: &[String],
     on: fn(RecoveryKitMessage) -> M,
 ) -> Element<'a, M> {
-    let (strength, hint) = score_password(password, &[]);
+    // Scored against the account email and Cube name (CDSK-79 D7).
+    let refs: Vec<&str> = identity.iter().map(String::as_str).collect();
+    let (strength, hint) = score_password(password, &refs);
     let can_submit = password.len() >= MIN_PASSWORD_LEN
         && password.as_str() == confirm.as_str()
         && strength.is_acceptable()
@@ -292,6 +295,82 @@ pub fn phone_sealing_view() -> Element<'static, Message> {
     .into()
 }
 
+pub fn phone_preparing_view() -> Element<'static, Message> {
+    flow(
+        CopyText::CheckYourPhoneRecoveryKey.get(),
+        CopyText::PhoneKeyCheckBody.get(),
+    )
+    .push(page::status(
+        page::Status::Busy,
+        CopyText::ReadingYourPhoneRecoveryKey.get(),
+    ))
+    .into()
+}
+
+/// CDSK-79 D1: the owner compares the phone key's verification code with
+/// COINCUBE Mobile and, for a Full-Cube key, agrees to seal the seed to it.
+pub fn phone_verify_view<'a>(
+    code: &'a str,
+    includes_seed: bool,
+    key_changed: bool,
+    code_confirmed: bool,
+    seed_confirmed: bool,
+) -> Element<'a, Message> {
+    let mut content = flow(
+        CopyText::CheckYourPhoneRecoveryKey.get(),
+        CopyText::PhoneKeyCheckBody.get(),
+    );
+    if key_changed {
+        content = content.push(page::note(
+            Tone::Bad,
+            design::body(CopyText::PhoneKeyChangedSinceLastCheck.get())
+                .style(|t| theme::design::text::tone(t, Tone::Bad)),
+            None,
+        ));
+    }
+    content = content.push(
+        Column::new()
+            .spacing(6)
+            .push(design::label(CopyText::VerificationCode.get()))
+            .push(design::title(code).font(coincube_ui::font::MONO_REGULAR)),
+    );
+    content = content.push(
+        CheckBox::new(code_confirmed)
+            .label(CopyText::TheCodeOnMyPhoneMatches.get())
+            .on_toggle(|value| wrap(RecoveryKitMessage::PhoneVerifyCodeConfirmed(value)))
+            .text_size(14)
+            .size(18)
+            .spacing(10)
+            .width(Length::Fill)
+            .style(theme::checkbox::primary),
+    );
+    if includes_seed {
+        content = content
+            .push(design::caption(CopyText::PhoneKeyFullCubeNotice.get()))
+            .push(
+                CheckBox::new(seed_confirmed)
+                    .label(CopyText::IncludeMyMasterSeedPhrase.get())
+                    .on_toggle(|value| wrap(RecoveryKitMessage::PhoneVerifySeedConfirmed(value)))
+                    .text_size(14)
+                    .size(18)
+                    .spacing(10)
+                    .width(Length::Fill)
+                    .style(theme::checkbox::primary),
+            );
+    } else {
+        content = content.push(design::caption(CopyText::PhoneKeyVaultOnlyNotice.get()));
+    }
+    let can_submit = code_confirmed && (seed_confirmed || !includes_seed);
+    content
+        .push(actions(
+            CopyText::BackUpToThisPhone.get(),
+            can_submit,
+            RecoveryKitMessage::PhoneVerifySubmit,
+            wrap,
+        ))
+        .into()
+}
+
 pub fn passkey_reauth_view() -> Element<'static, Message> {
     flow(
         CopyText::ConfirmWithTouchId.get(),
@@ -317,6 +396,68 @@ pub fn uploading_view() -> Element<'static, Message> {
     )
     .push(page::status(page::Status::Busy, CopyText::BackingUp.get()))
     .into()
+}
+
+/// The kit file is being sealed on this computer. Nothing is uploaded.
+pub fn sealing_file_view() -> Element<'static, Message> {
+    flow(
+        CopyText::NewCubeKitBusyTitle.get(),
+        CopyText::KitStepBusyBody.get(),
+    )
+    .push(page::status(page::Status::Busy, CopyText::BackingUp.get()))
+    .into()
+}
+
+/// The sealed kit, waiting to be saved as a file. Before a save: Cancel and
+/// "Save kit file…". After one: where it went, "Save another copy…" and the
+/// way back. Both buttons wait while the save dialog is open.
+pub fn kit_file_view(kit: &crate::home::kit_step::KitFlow) -> Element<'_, Message> {
+    use crate::home::kit_step::KitFlowMessage;
+    let mut content = flow(CopyText::KitSaveTitle.get(), CopyText::KitSaveBody.get());
+    if let Some(saved) = &kit.file {
+        content = content.push(page::status(
+            page::Status::Ok,
+            CopyText::KitSavedTo
+                .get()
+                .replacen("{folder}", &saved.folder, 1),
+        ));
+    }
+    if kit.file_error {
+        content = content.push(error_note(CopyText::KitSaveError.get()));
+    }
+    let idle = !kit.busy();
+    let save = idle.then(|| wrap(RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile)));
+    let leave = idle.then(|| wrap(RecoveryKitMessage::Cancel));
+    let (left, right) = if kit.file_saved() {
+        (
+            page::button(
+                "tenshu.kit.file.save-another",
+                CopyText::KitSaveAnotherCopy.get(),
+                save,
+            ),
+            page::primary(
+                "tenshu.kit.file.done",
+                CopyText::BackToSettings.get(),
+                leave,
+            ),
+        )
+    } else {
+        (
+            page::button("tenshu.kit.file.cancel", CopyText::Cancel.get(), leave),
+            page::primary("tenshu.kit.file.save", CopyText::KitSaveFile.get(), save),
+        )
+    };
+    content
+        .push(page::rule())
+        .push(
+            Row::new()
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(left)
+                .push(Space::new().width(Length::Fill))
+                .push(right),
+        )
+        .into()
 }
 
 /// Name exactly the hosted paths being removed, always password first.
@@ -435,6 +576,7 @@ pub fn dispatch<'a>(
     state: &'a RecoveryKitState,
     pin: &'a PinInput,
     status: Option<&'a RecoveryKitStatus>,
+    identity: &[String],
 ) -> Option<Element<'a, Message>> {
     match state {
         RecoveryKitState::None => None,
@@ -451,6 +593,20 @@ pub fn dispatch<'a>(
             ))
         }
         RecoveryKitState::PhoneSealing { .. } => Some(phone_sealing_view()),
+        RecoveryKitState::PhonePreparing { .. } => Some(phone_preparing_view()),
+        RecoveryKitState::PhoneVerify {
+            resolved,
+            key_changed,
+            code_confirmed,
+            seed_confirmed,
+            ..
+        } => Some(phone_verify_view(
+            resolved.code.as_str(),
+            resolved.includes_seed,
+            *key_changed,
+            *code_confirmed,
+            *seed_confirmed,
+        )),
         RecoveryKitState::PasskeyReauth { .. } => Some(passkey_reauth_view()),
         RecoveryKitState::PasswordEntry {
             password,
@@ -463,9 +619,12 @@ pub fn dispatch<'a>(
             confirm,
             *acknowledged,
             error.as_deref(),
+            identity,
             wrap,
         )),
         RecoveryKitState::Uploading { .. } => Some(uploading_view()),
+        RecoveryKitState::SealingFile { .. } => Some(sealing_file_view()),
+        RecoveryKitState::KitFile { kit, .. } => Some(kit_file_view(kit)),
         RecoveryKitState::ConfirmRemove => {
             // Name exactly which backup paths the confirm will delete, from the
             // current per-method presence (master F5).
@@ -498,6 +657,15 @@ mod tests {
         let empty = Zeroizing::new(String::new());
         let sample = Zeroizing::new("SYNTHETIC recovery fixture 2026!".to_owned());
         let mismatch = Zeroizing::new("SYNTHETIC mismatch fixture".to_owned());
+        let unsaved = crate::home::kit_step::KitFlow::default();
+        let saved = crate::home::kit_step::KitFlow {
+            file: Some(crate::home::kit_step::KitFileSaved {
+                at: 1_700_000_000,
+                folder: "USB Drive/COINCUBE".into(),
+            }),
+            file_error: true,
+            ..Default::default()
+        };
         for (appearance, palette) in [
             ("dark", theme::Theme::dark()),
             ("light", theme::Theme::light()),
@@ -511,7 +679,7 @@ mod tests {
                     ),
                     (
                         "password",
-                        password_entry_view(&empty, &empty, false, None, wrap),
+                        password_entry_view(&empty, &empty, false, None, &[], wrap),
                     ),
                     (
                         "password-mismatch",
@@ -520,12 +688,13 @@ mod tests {
                             &mismatch,
                             true,
                             Some("Couldn't upload. Try again."),
+                            &[],
                             wrap,
                         ),
                     ),
                     (
                         "password-ready",
-                        password_entry_view(&sample, &sample, true, None, wrap),
+                        password_entry_view(&sample, &sample, true, None, &[], wrap),
                     ),
                     (
                         "choice-ready",
@@ -542,6 +711,9 @@ mod tests {
                     ("phone-sealing", phone_sealing_view()),
                     ("passkey", passkey_reauth_view()),
                     ("uploading", uploading_view()),
+                    ("sealing-file", sealing_file_view()),
+                    ("kit-file", kit_file_view(&unsaved)),
+                    ("kit-file-saved", kit_file_view(&saved)),
                     ("remove-both", confirm_remove_view(true, true)),
                     ("remove-password", confirm_remove_view(true, false)),
                     ("remove-phone", confirm_remove_view(false, true)),
@@ -681,5 +853,58 @@ mod tests {
                 "The copy sealed to your phone (COINCUBE Mobile)",
             ]
         );
+    }
+
+    #[test]
+    fn kit_file_view_buttons_join_focus_order_when_idle_and_disable_when_busy() {
+        use crate::app::view::shared::landing::capture;
+        use crate::home::kit_step::{KitFileSaved, KitFlow};
+        use iced::advanced::widget::Id;
+
+        for (saved, busy, ids) in [
+            (
+                false,
+                false,
+                ["tenshu.kit.file.cancel", "tenshu.kit.file.save"],
+            ),
+            (
+                false,
+                true,
+                ["tenshu.kit.file.cancel", "tenshu.kit.file.save"],
+            ),
+            (
+                true,
+                false,
+                ["tenshu.kit.file.save-another", "tenshu.kit.file.done"],
+            ),
+            (
+                true,
+                true,
+                ["tenshu.kit.file.save-another", "tenshu.kit.file.done"],
+            ),
+        ] {
+            let flow = KitFlow {
+                file: saved.then(|| KitFileSaved {
+                    at: 1,
+                    folder: "USB Drive".into(),
+                }),
+                file_busy: busy,
+                ..KitFlow::default()
+            };
+            let inspection = capture::inspect(
+                "kit-file-focus",
+                kit_file_view(&flow),
+                (1024, 768),
+                "dark",
+                theme::Theme::dark(),
+            );
+            for id in ids {
+                assert_eq!(
+                    inspection.has_focus(Id::new(id)),
+                    !busy,
+                    "saved={saved} busy={busy} id={id}"
+                );
+            }
+        }
     }
 }
