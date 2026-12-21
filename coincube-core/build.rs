@@ -43,15 +43,15 @@ fn read_dotenv_value(path: &Path, key: &str) -> Option<String> {
         }
         let v = v.trim();
         let parsed = if let Some(stripped) = v.strip_prefix('"') {
-            stripped
-                .strip_suffix('"')
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| stripped.to_string())
+            match stripped.find('"') {
+                Some(end) => stripped[..end].to_string(),
+                None => stripped.to_string(),
+            }
         } else if let Some(stripped) = v.strip_prefix('\'') {
-            stripped
-                .strip_suffix('\'')
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| stripped.to_string())
+            match stripped.find('\'') {
+                Some(end) => stripped[..end].to_string(),
+                None => stripped.to_string(),
+            }
         } else {
             // Strip inline comments preceded by whitespace in unquoted values.
             match v.find(" #") {
