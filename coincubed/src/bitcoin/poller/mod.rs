@@ -51,6 +51,10 @@ pub struct Poller {
     // The coins held out of coin selection for a transaction just broadcast.
     // Each poll ends the holds the database now accounts for.
     broadcast_holds: sync::Arc<crate::commands::BroadcastHolds>,
+    // Observed disclosures waiting to be written to the exposure ledger after
+    // a transient write failure, so eviction from the mempool before the next
+    // poll cannot lose them (PR #438 Inline #2).
+    pending_exposures: Vec<crate::exposure::ScriptExposure>,
 }
 
 impl Poller {
@@ -87,6 +91,7 @@ impl Poller {
             history_sync,
             tip_cache,
             broadcast_holds: Default::default(),
+            pending_exposures: Vec::new(),
         })
     }
 
@@ -155,6 +160,7 @@ impl Poller {
             &self.descs,
             &self.reorg_alert,
             &self.history_sync,
+            &mut self.pending_exposures,
         );
         // After the poll's writes: a hold ends only once its coin is marked.
         self.broadcast_holds

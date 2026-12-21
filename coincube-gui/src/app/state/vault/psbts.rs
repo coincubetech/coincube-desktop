@@ -429,8 +429,8 @@ impl State for PsbtsPanel {
                 if let Some(tx) = self.spend_txs.get(i) {
                     self.note = None;
                     self.import = None;
-                    let tx = psbt::PsbtState::new(self.wallet.clone(), tx.clone(), true);
-                    let cmd = tx.load(daemon);
+                    let mut tx = psbt::PsbtState::new(self.wallet.clone(), tx.clone(), true);
+                    let cmd = Task::batch([tx.load(daemon), tx.resume_mobile_signing(cache)]);
                     self.selected_tx = Some(tx);
                     self.opened_from_activity = false;
                     return cmd;

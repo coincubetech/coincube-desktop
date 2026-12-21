@@ -1,0 +1,52 @@
+#!/bin/bash
+# Build the local Accessibility helper used by the strict emulator restart check.
+set -euo pipefail
+umask 077
+
+if [[ $# -ne 1 || $1 != /*.app || -e $1 || -L $1 ]]; then
+    echo 'Usage: build-desktop-restart-driver /absolute/new/QA-driver.app' >&2
+    exit 2
+fi
+
+source_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+destination=$1
+build=$(mktemp -d "${TMPDIR:-/tmp}/coincube-qa-restart.XXXXXXXX")
+reserved_identity=
+cleanup() {
+    if [[ -n "$reserved_identity" && ! -L "$destination" ]] &&
+        [[ "$(/usr/bin/stat -f '%d:%i' "$destination" 2>/dev/null)" == "$reserved_identity" ]]; then
+        rm -rf -- "$destination"
+    fi
+    rm -rf -- "$build"
+}
+trap cleanup EXIT
+bundle="$build/helper.app"
+mkdir -p "$bundle/Contents/MacOS"
+cat > "$bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>coincube-qa-restart</string>
+    <key>CFBundleIdentifier</key><string>io.coincube.qa.strict-restart.driver</string>
+    <key>CFBundleName</key><string>COINCUBE QA Restart Driver</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+</dict>
+</plist>
+PLIST
+
+binary="$bundle/Contents/MacOS/coincube-qa-restart"
+/usr/bin/swiftc -parse-as-library -warnings-as-errors -module-cache-path "$build/cache" \
+    "$source_dir/desktop_restart.swift" -o "$binary"
+/usr/bin/codesign --sign - "$bundle"
+/usr/bin/codesign --verify --strict "$bundle"
+digest=$(/usr/bin/shasum -a 256 "$binary")
+# mkdir refuses an existing output, including one created while compiling.
+mkdir -- "$destination"
+reserved_identity=$(/usr/bin/stat -f '%d:%i' "$destination")
+/usr/bin/ditto "$bundle" "$destination"
+reserved_identity=
+printf '%s  %s\n' "${digest%% *}" "$destination/Contents/MacOS/coincube-qa-restart"

@@ -48,6 +48,29 @@ type Msg = ConnectAccountMessage;
 
 const TIERS: [PlanTier; 3] = [PlanTier::Free, PlanTier::Pro, PlanTier::Estate];
 
+/// Tiers shown in the comparison table.
+///
+/// When `/connect/features` is loaded and lists at least one recognized tier,
+/// show the catalog's tiers in canonical order plus the user's current tier
+/// (so a grandfathered Pro subscriber still sees their own tier). Offline or
+/// before the catalog arrives, default to the public launch lineup (Free and
+/// Estate), again keeping a grandfathered Pro subscriber's current tier.
+pub(super) fn visible_tiers(state: &ConnectAccountPanel) -> Vec<PlanTier> {
+    let current = current_tier(state);
+    let has_catalog = TIERS.iter().any(|t| plan_info(state, t).is_some());
+    TIERS
+        .iter()
+        .filter(|tier| {
+            if has_catalog {
+                plan_info(state, tier).is_some() || **tier == current
+            } else {
+                matches!(tier, PlanTier::Free | PlanTier::Estate) || **tier == current
+            }
+        })
+        .cloned()
+        .collect()
+}
+
 // ── Shared pieces ────────────────────────────────────────────────────────────
 
 fn rank(tier: &PlanTier) -> u8 {
@@ -93,15 +116,27 @@ fn price_for(state: &ConnectAccountPanel, tier: &PlanTier, cycle: BillingCycle) 
     })
 }
 
-/// Offline fallback for a tier's entitlements (I4: the server value wins).
-fn fallback_entitlements(tier: &PlanTier) -> PlanEntitlements {
-    let account_tier = match tier {
+fn account_tier(tier: &PlanTier) -> AccountTier {
+    match tier {
         PlanTier::Free => AccountTier::Free,
         PlanTier::Pro => AccountTier::Pro,
         PlanTier::Estate => AccountTier::Estate,
-    };
+    }
+}
+
+/// Hosted Recovery Kits per network for `tier`: Free 0, Pro 3, Estate 10
+/// (Robert, Dec 1, 2026), matching [`crate::home::kit_step::plan_kit_limit`].
+/// Connect still decides whether a kit can upload.
+fn fallback_recovery_kit_limit(tier: &PlanTier) -> u32 {
+    crate::home::kit_step::plan_kit_limit(account_tier(tier))
+}
+
+/// Offline fallback for a tier's entitlements (I4: the server value wins).
+fn fallback_entitlements(tier: &PlanTier) -> PlanEntitlements {
+    let account_tier = account_tier(tier);
     PlanEntitlements {
         cube_limit: account_tier.cube_limit() as u32,
+        recovery_kit_limit: Some(fallback_recovery_kit_limit(tier)),
         recovery_alerts: true,
         inheritance_escrow: *tier == PlanTier::Estate,
         collaborative_invitations: *tier == PlanTier::Estate,
@@ -124,12 +159,33 @@ fn entitlements_for(state: &ConnectAccountPanel, tier: &PlanTier) -> PlanEntitle
                 .map(|plan| plan.entitlements.cube_limit)
                 .unwrap_or_else(|| fallback_entitlements(tier).cube_limit);
         }
+        // An omitted recoveryKitLimit parses as None: fall back to
+        // /connect/plan's value, else the offline default. An explicit
+        // Some(0) from Connect is preserved as "not included".
+        if ent.recovery_kit_limit.is_none() {
+            ent.recovery_kit_limit = state
+                .plan
+                .as_ref()
+                .filter(|plan| plan.tier() == tier)
+                .and_then(|plan| plan.entitlements.recovery_kit_limit)
+                .or_else(|| Some(fallback_recovery_kit_limit(tier)));
+        }
         return ent;
     }
     if let Some(plan) = state.plan.as_ref().filter(|plan| plan.tier() == tier) {
-        if plan.entitlements.cube_limit > 0 {
-            return plan.entitlements.clone();
+        let mut ent = if plan.entitlements.cube_limit > 0 {
+            plan.entitlements.clone()
+        } else {
+            let mut fallback = fallback_entitlements(tier);
+            if let Some(limit) = plan.entitlements.recovery_kit_limit {
+                fallback.recovery_kit_limit = Some(limit);
+            }
+            fallback
+        };
+        if ent.recovery_kit_limit.is_none() {
+            ent.recovery_kit_limit = Some(fallback_recovery_kit_limit(tier));
         }
+        return ent;
     }
     fallback_entitlements(tier)
 }
@@ -706,14 +762,32 @@ pub(super) enum FeatureValue {
     ComingSoon,
 }
 
-/// Each Cube has one Recovery Kit, so the kit allowance is the Cube
-/// allowance. The server's "Cube Recovery Kit (up to N)" bullet is
-/// hand-written and can lag the `cubeLimit` entitlement; restate it from
-/// the entitlement, as the "Cubes per network" row is.
-fn recovery_kit_copy(name: &str, cube_limit: u32) -> Option<String> {
-    name.to_ascii_lowercase()
-        .starts_with("cube recovery kit")
-        .then(|| format!("Cube Recovery Kit (up to {cube_limit})"))
+fn is_recovery_kit_feature(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("cube recovery kit")
+}
+
+fn recovery_kit_row(recovery_kit_limit: u32) -> (String, FeatureValue) {
+    if recovery_kit_limit == 0 {
+        (
+            "Cube Recovery Kit (not included)".to_string(),
+            FeatureValue::Muted("Not included".to_string()),
+        )
+    } else {
+        (
+            format!("Cube Recovery Kit (up to {recovery_kit_limit} per network)"),
+            FeatureValue::Included,
+        )
+    }
+}
+
+/// The server's "Cube Recovery Kit (up to N)" bullet is hand-written and
+/// can lag the plan's `recoveryKitLimit` entitlement; restate it from the
+/// entitlement, as the "Cubes per network" row is. A plan without hosted
+/// kits (limit 0) shows the row muted, as not included. Server-marked
+/// coming-soon bullets keep their `ComingSoon` status in
+/// [`append_catalog_feature_rows`].
+fn recovery_kit_copy(name: &str, recovery_kit_limit: u32) -> Option<(String, FeatureValue)> {
+    is_recovery_kit_feature(name).then(|| recovery_kit_row(recovery_kit_limit))
 }
 
 /// "Features on this account" (board 1): "Cubes per network" first, then
@@ -757,6 +831,16 @@ pub(super) fn account_feature_rows(state: &ConnectAccountPanel) -> Vec<(String, 
     )];
     let mut coming_soon = Vec::new();
     append_catalog_feature_rows(state, tier, &ent, &mut rows, &mut coming_soon);
+    // Hosted Recovery Kit allowance is an entitlement (Free 0, Pro 3, Estate 10),
+    // so list it even when the catalog omits its bullet (as Free does) or is
+    // unavailable.
+    if !rows
+        .iter()
+        .chain(coming_soon.iter())
+        .any(|(n, _)| is_recovery_kit_feature(n))
+    {
+        rows.push(recovery_kit_row(ent.recovery_kit_limit.unwrap_or(0)));
+    }
     // Recovery alerts are on every tier (decision 10); inheritance escrow is
     // Estate's. Both are entitlements, so list them even when the catalog's
     // bullets don't.
@@ -1137,7 +1221,8 @@ fn plan_description(tier: &PlanTier) -> &'static str {
             "More Cubes per network, with Connect-enforced spending policies coming soon."
         }
         PlanTier::Estate => {
-            "Maximum Cube capacity, inheritance escrow and collaborative multi-sig keyholder \
+            "Founding Member rate locked while continuously subscribed (planned standard rate \
+             $20/mo or $200/yr). Maximum Cube capacity, inheritance escrow, and keyholder \
              invitations."
         }
     }
@@ -1236,13 +1321,14 @@ pub(super) fn change_plan_cta(
     )
 }
 
-/// Comparison table rows (board 2): name and one cell per tier.
+/// Comparison table rows (board 2): name and one cell per visible tier.
 pub(super) fn comparison_rows(
     state: &ConnectAccountPanel,
-) -> Vec<(&'static str, [FeatureValue; 3])> {
-    let ents = TIERS.map(|tier| entitlements_for(state, &tier));
-    let each = |f: &dyn Fn(&PlanEntitlements) -> FeatureValue| -> [FeatureValue; 3] {
-        [f(&ents[0]), f(&ents[1]), f(&ents[2])]
+) -> Vec<(&'static str, Vec<FeatureValue>)> {
+    let tiers = visible_tiers(state);
+    let ents: Vec<PlanEntitlements> = tiers.iter().map(|t| entitlements_for(state, t)).collect();
+    let each = |f: &dyn Fn(&PlanEntitlements) -> FeatureValue| -> Vec<FeatureValue> {
+        ents.iter().map(f).collect()
     };
     let yes_no = |on: bool| {
         if on {
@@ -1288,7 +1374,8 @@ pub(super) fn comparison_rows(
 }
 
 fn comparison_table<'a>(state: &'a ConnectAccountPanel, selected: &PlanTier) -> Element<'a, Msg> {
-    let sel = TIERS.iter().position(|t| t == selected);
+    let tiers = visible_tiers(state);
+    let sel = tiers.iter().position(|t| t == selected);
     let cell_width = Length::Fixed(96.0);
     let cell = move |i: usize, content: Element<'a, Msg>| -> Element<'a, Msg> {
         let picked = sel == Some(i);
@@ -1305,7 +1392,7 @@ fn comparison_table<'a>(state: &'a ConnectAccountPanel, selected: &PlanTier) -> 
     let mut header = Row::new()
         .align_y(Alignment::Center)
         .push(footnote(localized_copy("Feature")).width(Length::Fill));
-    for (i, tier) in TIERS.iter().enumerate() {
+    for (i, tier) in tiers.iter().enumerate() {
         let picked = sel == Some(i);
         let label = design_text::caption(tier.to_string());
         header = header.push(
@@ -1372,10 +1459,24 @@ fn back_link<'a>(label: &'a str, on_press: Msg) -> Element<'a, Msg> {
 fn change_plan_ux<'a>(state: &'a ConnectAccountPanel) -> Element<'a, Msg> {
     let cycle = state.selected_billing_cycle;
     let current = current_tier(state);
+    let purchasable_tiers: Vec<PlanTier> = TIERS
+        .iter()
+        .filter(|t| plan_info(state, t).is_some())
+        .cloned()
+        .collect();
     let selected = state
         .selected_plan_tier
         .clone()
-        .unwrap_or_else(|| current.clone());
+        .filter(|t| purchasable_tiers.is_empty() || purchasable_tiers.contains(t))
+        .unwrap_or_else(|| {
+            if purchasable_tiers.is_empty() || purchasable_tiers.contains(&current) {
+                current.clone()
+            } else if purchasable_tiers.contains(&PlanTier::Estate) {
+                PlanTier::Estate
+            } else {
+                purchasable_tiers[0].clone()
+            }
+        });
     let lead_text = change_plan_lead(state.plan.as_ref(), state.plan_lifecycle());
     let mut col = Column::new()
         .width(Length::Fill)
@@ -2506,23 +2607,39 @@ fn append_catalog_feature_rows(
     rows: &mut Vec<(String, FeatureValue)>,
     coming_soon: &mut Vec<(String, FeatureValue)>,
 ) {
+    let kit_limit = ent.recovery_kit_limit.unwrap_or(0);
     if let Some(info) = plan_info(state, tier) {
         for feature in &info.features {
             let Some((name, value)) = launch_feature_copy(feature) else {
                 continue;
             };
-            let name = recovery_kit_copy(&name, ent.cube_limit).unwrap_or(name);
-            if rows
-                .iter()
-                .chain(coming_soon.iter())
-                .any(|(n, _)| n == &name)
-            {
+            let is_kit = is_recovery_kit_feature(&name);
+            let (name, value) = if value == FeatureValue::ComingSoon {
+                (name, value)
+            } else {
+                recovery_kit_copy(&name, kit_limit).unwrap_or((name, value))
+            };
+            let same_feature = |existing: &str| {
+                if is_kit {
+                    is_recovery_kit_feature(existing)
+                } else {
+                    existing == name
+                }
+            };
+            if coming_soon.iter().any(|(n, _)| same_feature(n)) {
                 continue;
             }
-            match value {
-                FeatureValue::ComingSoon => coming_soon.push((name, value)),
-                value => rows.push((name, value)),
+            if value == FeatureValue::ComingSoon {
+                // Preserve an explicit ComingSoon status even if an earlier
+                // catalog bullet already added this feature as included/muted.
+                rows.retain(|(n, _)| !same_feature(n));
+                coming_soon.push((name, value));
+                continue;
             }
+            if rows.iter().any(|(n, _)| same_feature(n)) {
+                continue;
+            }
+            rows.push((name, value));
         }
     }
 }
@@ -2805,9 +2922,11 @@ fn priced_plan_selection<'a>(
     cycle: BillingCycle,
     mut col: Column<'a, Msg>,
 ) -> Column<'a, Msg> {
-    let cycle_note = match cycle {
-        BillingCycle::Annual => "Paid once a year, upfront.",
-        BillingCycle::Monthly => "Paid each month, upfront. No auto-renewal.",
+    let cycle_note = match (cycle, state.card_payments_enabled()) {
+        (BillingCycle::Annual, true) => "Paid once a year.",
+        (BillingCycle::Monthly, true) => "Paid each month. Bitcoin payments do not auto-renew.",
+        (BillingCycle::Annual, false) => "Paid once a year, upfront. No auto-renewal.",
+        (BillingCycle::Monthly, false) => "Paid each month, upfront. No auto-renewal.",
     };
     col = col.push(space(20.0)).push(
         Row::new()
@@ -3688,5 +3807,367 @@ fn card_checkout_change_amounts(
                 None => format!("{tier} at the end of this period"),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::coincube::FeaturesResponse;
+    use serde_json::json;
+
+    const KIT_BULLET: &str = "Cube Recovery Kit (up to 7)";
+
+    /// A panel on `tier` (active, renewing) whose `/connect/features` catalog
+    /// lists the kit bullet with `catalog_kits` as the tier's
+    /// `recoveryKitLimit` (`None` omits the field), and whose `/connect/plan`
+    /// reports `plan_kits` (`None` omits it).
+    fn panel(tier: &str, catalog_kits: Option<u32>, plan_kits: Option<u32>) -> ConnectAccountPanel {
+        let ent = |kits: Option<u32>| {
+            let mut e = json!({ "cubeLimit": 3, "recoveryAlerts": true });
+            if let Some(kits) = kits {
+                e["recoveryKitLimit"] = json!(kits);
+            }
+            e
+        };
+        let mut state = ConnectAccountPanel::new();
+        state.plan = Some(
+            serde_json::from_value::<ConnectPlan>(json!({
+                "plan": tier,
+                "status": "active",
+                "renewalAt": "2099-01-01T00:00:00Z",
+                "entitlements": ent(plan_kits),
+            }))
+            .expect("plan"),
+        );
+        state.features = Some(
+            serde_json::from_value::<FeaturesResponse>(json!({
+                "plans": [{
+                    "name": tier,
+                    "price": null,
+                    "features": [KIT_BULLET],
+                    "entitlements": ent(catalog_kits),
+                }],
+            }))
+            .expect("features"),
+        );
+        state
+    }
+
+    fn kit_row(state: &ConnectAccountPanel) -> (String, FeatureValue) {
+        account_feature_rows(state)
+            .into_iter()
+            .find(|(name, _)| name.starts_with("Cube Recovery Kit"))
+            .expect("kit row")
+    }
+
+    #[test]
+    fn fallback_kit_limits_match_hosted_plan_limits() {
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Free).recovery_kit_limit,
+            Some(0)
+        );
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Pro).recovery_kit_limit,
+            Some(3)
+        );
+        assert_eq!(
+            fallback_entitlements(&PlanTier::Estate).recovery_kit_limit,
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn fallback_kit_limits_match_plan_kit_limit() {
+        // Billing's offline fallback and the kit step's refusal wording
+        // state the same per-network kit limit for every tier.
+        for (plan, account) in [
+            (PlanTier::Free, AccountTier::Free),
+            (PlanTier::Pro, AccountTier::Pro),
+            (PlanTier::Estate, AccountTier::Estate),
+        ] {
+            assert_eq!(
+                fallback_entitlements(&plan).recovery_kit_limit,
+                Some(crate::home::kit_step::plan_kit_limit(account)),
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_kit_copy_reads_the_kit_limit() {
+        assert_eq!(
+            recovery_kit_copy(KIT_BULLET, 0),
+            Some((
+                "Cube Recovery Kit (not included)".to_string(),
+                FeatureValue::Muted("Not included".to_string()),
+            ))
+        );
+        assert_eq!(
+            recovery_kit_copy(KIT_BULLET, 3),
+            Some((
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                FeatureValue::Included,
+            ))
+        );
+        assert_eq!(
+            recovery_kit_copy("cube recovery kit", 10),
+            Some((
+                "Cube Recovery Kit (up to 10 per network)".to_string(),
+                FeatureValue::Included,
+            ))
+        );
+        assert_eq!(recovery_kit_copy("Esplora access", 3), None);
+    }
+
+    #[test]
+    fn kit_row_uses_recovery_kit_limit_not_cube_limit() {
+        // cubeLimit is 3 everywhere; the row follows recoveryKitLimit.
+        assert_eq!(
+            kit_row(&panel("estate", Some(10), Some(10))),
+            (
+                "Cube Recovery Kit (up to 10 per network)".to_string(),
+                FeatureValue::Included,
+            )
+        );
+        assert_eq!(
+            kit_row(&panel("pro", Some(3), Some(3))),
+            (
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                FeatureValue::Included,
+            )
+        );
+        assert_eq!(
+            kit_row(&panel("free", Some(0), Some(0))),
+            (
+                "Cube Recovery Kit (not included)".to_string(),
+                FeatureValue::Muted("Not included".to_string()),
+            )
+        );
+    }
+
+    #[test]
+    fn explicit_zero_kit_limit_is_preserved_on_paid_tiers() {
+        let not_included = (
+            "Cube Recovery Kit (not included)".to_string(),
+            FeatureValue::Muted("Not included".to_string()),
+        );
+        // Catalog explicitly reports 0 for Pro / Estate: do not replace with 3 / 10.
+        assert_eq!(kit_row(&panel("pro", Some(0), Some(3))), not_included);
+        assert_eq!(kit_row(&panel("estate", Some(0), Some(10))), not_included);
+        // Catalog omits recoveryKitLimit, /connect/plan explicitly reports 0.
+        assert_eq!(kit_row(&panel("pro", None, Some(0))), not_included);
+        assert_eq!(kit_row(&panel("estate", None, Some(0))), not_included);
+        // Catalog omits entitlements entirely, /connect/plan explicitly reports 0.
+        let mut state = panel("estate", None, Some(0));
+        state.features.as_mut().unwrap().plans[0].entitlements = None;
+        assert_eq!(
+            entitlements_for(&state, &PlanTier::Estate).recovery_kit_limit,
+            Some(0)
+        );
+        assert_eq!(kit_row(&state), not_included);
+
+        // Catalog unavailable (or omits entitlements) and /connect/plan omits
+        // cubeLimit while explicitly reporting recoveryKitLimit: 0.
+        for (tier_name, tier, expected_cubes) in
+            [("pro", PlanTier::Pro, 3), ("estate", PlanTier::Estate, 10)]
+        {
+            let mut state = ConnectAccountPanel::new();
+            state.plan = Some(
+                serde_json::from_value::<ConnectPlan>(json!({
+                    "plan": tier_name,
+                    "status": "active",
+                    "renewalAt": "2099-01-01T00:00:00Z",
+                    "entitlements": { "recoveryKitLimit": 0 },
+                }))
+                .expect("plan"),
+            );
+            let ent = entitlements_for(&state, &tier);
+            assert_eq!(ent.cube_limit, expected_cubes);
+            assert_eq!(ent.recovery_kit_limit, Some(0));
+            assert_eq!(kit_row(&state), not_included);
+        }
+    }
+
+    #[test]
+    fn omitted_kit_limit_is_not_shown_as_excluded() {
+        // The catalog omits recoveryKitLimit: /connect/plan's value wins…
+        assert_eq!(
+            kit_row(&panel("estate", None, Some(10))).0,
+            "Cube Recovery Kit (up to 10 per network)"
+        );
+        // …else the offline fallback.
+        assert_eq!(
+            kit_row(&panel("pro", None, None)).0,
+            "Cube Recovery Kit (up to 3 per network)"
+        );
+        assert_eq!(
+            kit_row(&panel("free", None, None)).0,
+            "Cube Recovery Kit (not included)"
+        );
+        // No catalog entitlements, /connect/plan omits the kit limit.
+        let mut state = panel("estate", None, None);
+        state.features.as_mut().unwrap().plans[0].entitlements = None;
+        assert_eq!(
+            entitlements_for(&state, &PlanTier::Estate).recovery_kit_limit,
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn kit_row_is_added_when_catalog_omits_bullet_or_is_unavailable() {
+        let not_included = (
+            "Cube Recovery Kit (not included)".to_string(),
+            FeatureValue::Muted("Not included".to_string()),
+        );
+        // Catalog present without a Recovery Kit bullet (matches Connect's Free payload).
+        for (tier, kits, expected) in [
+            ("free", Some(0), not_included.clone()),
+            (
+                "pro",
+                Some(3),
+                (
+                    "Cube Recovery Kit (up to 3 per network)".to_string(),
+                    FeatureValue::Included,
+                ),
+            ),
+            (
+                "estate",
+                Some(10),
+                (
+                    "Cube Recovery Kit (up to 10 per network)".to_string(),
+                    FeatureValue::Included,
+                ),
+            ),
+        ] {
+            let mut state = panel(tier, kits, kits);
+            state.features.as_mut().unwrap().plans[0].features.clear();
+            assert_eq!(kit_row(&state), expected);
+
+            // Catalog completely unavailable (offline / not yet fetched).
+            state.features = None;
+            assert_eq!(kit_row(&state), expected);
+        }
+    }
+
+    #[test]
+    fn per_network_kit_bullet_is_not_filtered_out() {
+        let mut state = panel("pro", Some(3), Some(3));
+        state.features.as_mut().unwrap().plans[0].features = vec![
+            "Cube Recovery Kit (up to 7 per network)".to_string(),
+            "Esplora access".to_string(),
+        ];
+        let rows = account_feature_rows(&state);
+        // Stays in its catalog slot (index 1, right after "Cubes per network")
+        // rather than being dropped by launch_feature_copy and re-appended.
+        assert_eq!(
+            rows[1],
+            (
+                "Cube Recovery Kit (up to 3 per network)".to_string(),
+                FeatureValue::Included,
+            )
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(n, _)| n.starts_with("Cube Recovery Kit"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn coming_soon_kit_bullet_preserves_coming_soon_status_even_with_positive_limit() {
+        for (bullet, expected_label) in [
+            (
+                "Cube Recovery Kit (up to 3 per network) (coming soon)",
+                "Cube Recovery Kit (up to 3 per network)",
+            ),
+            ("Cube Recovery Kit (coming soon)", "Cube Recovery Kit"),
+        ] {
+            let mut state = panel("pro", Some(3), Some(3));
+            state.features.as_mut().unwrap().plans[0].features =
+                vec![bullet.to_string(), "Esplora access".to_string()];
+            let rows = account_feature_rows(&state);
+            let kit_rows: Vec<_> = rows
+                .iter()
+                .filter(|(n, _)| is_recovery_kit_feature(n))
+                .collect();
+            assert_eq!(
+                kit_rows,
+                vec![&(expected_label.to_string(), FeatureValue::ComingSoon)]
+            );
+            // Appears in the trailing Coming soon section rather than among
+            // included features.
+            let kit_pos = rows
+                .iter()
+                .position(|(n, _)| is_recovery_kit_feature(n))
+                .expect("kit row");
+            let esplora_pos = rows
+                .iter()
+                .position(|(n, _)| n == "Esplora access")
+                .expect("esplora row");
+            assert!(kit_pos > esplora_pos);
+        }
+    }
+
+    #[test]
+    fn duplicate_coming_soon_and_included_kit_bullets_deduplicate_to_coming_soon() {
+        let cases = [
+            (
+                vec![
+                    "Cube Recovery Kit (coming soon)",
+                    "Cube Recovery Kit (up to 3 per network)",
+                    "Esplora access",
+                ],
+                "Cube Recovery Kit",
+            ),
+            (
+                vec![
+                    "Cube Recovery Kit (up to 3 per network)",
+                    "Esplora access",
+                    "Cube Recovery Kit (coming soon)",
+                ],
+                "Cube Recovery Kit",
+            ),
+            (
+                vec![
+                    "Cube Recovery Kit (up to 3 per network)",
+                    "Cube Recovery Kit (up to 3 per network) (coming soon)",
+                    "Esplora access",
+                ],
+                "Cube Recovery Kit (up to 3 per network)",
+            ),
+            (
+                vec![
+                    "Cube Recovery Kit (coming soon)",
+                    "Cube Recovery Kit (up to 3 per network) (coming soon)",
+                    "Esplora access",
+                ],
+                "Cube Recovery Kit",
+            ),
+        ];
+
+        for (bullets, expected_label) in cases {
+            let mut state = panel("pro", Some(3), Some(3));
+            state.features.as_mut().unwrap().plans[0].features =
+                bullets.into_iter().map(str::to_string).collect();
+            let rows = account_feature_rows(&state);
+            let kit_rows: Vec<_> = rows
+                .iter()
+                .filter(|(n, _)| is_recovery_kit_feature(n))
+                .collect();
+            assert_eq!(
+                kit_rows,
+                vec![&(expected_label.to_string(), FeatureValue::ComingSoon)]
+            );
+            let kit_pos = rows
+                .iter()
+                .position(|(n, _)| is_recovery_kit_feature(n))
+                .expect("kit row");
+            let esplora_pos = rows
+                .iter()
+                .position(|(n, _)| n == "Esplora access")
+                .expect("esplora row");
+            assert!(kit_pos > esplora_pos);
+        }
     }
 }

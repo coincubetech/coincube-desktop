@@ -276,6 +276,7 @@ mod decrypt;
 mod descriptor;
 mod message;
 pub(crate) mod migration;
+pub(crate) mod phrase_descriptor;
 mod prompt;
 #[cfg(feature = "mcp-proposals")]
 pub(crate) mod proposal;
@@ -467,6 +468,14 @@ use step::{
 pub enum UserFlow {
     CreateWallet,
     AddWallet,
+    /// Local Cube restore: phrase, descriptor, PIN, node, name and Done.
+    /// This path never receives a Connect client; `signed_in` / `user_id` only
+    /// enforce the Launcher's account-visibility rule when an existing Cube is
+    /// already on this device.
+    RestoreFromPhraseAndDescriptor {
+        signed_in: bool,
+        user_id: Option<u32>,
+    },
     /// W13 — full install restore from a Cube Recovery Kit.
     /// Skips the descriptor-editor, backup-mnemonic, and register-
     /// descriptor steps because the kit provides both the seed and
@@ -508,6 +517,7 @@ pub enum UserFlow {
     RecoverInheritedVault {
         cube_id: u64,
         full_cube: bool,
+        user_id: Option<u32>,
     },
     /// Owner self-recovery via Keychain (PLAN-owner-keychain-recovery PR 3).
     /// Launched from the "Recover a Cube I own → with my phone" surface. Same
@@ -519,6 +529,7 @@ pub enum UserFlow {
     RecoverOwnCubeWithPhone {
         cube_id: u64,
         full_cube: bool,
+        user_id: Option<u32>,
     },
     /// Bitcoin Blake2b **Claim target** creation (Lane B1.4). Builds a fork
     /// Cube from a Bitcoin Cube's Vault descriptor so it watches — and can
@@ -547,6 +558,7 @@ pub enum RestorePath {
     KitFile,
     /// Recover with phone (the owner's Keychain).
     Phone,
+    PhraseAndDescriptor,
 }
 
 /// A row of Import or restore's path list, pressed in the installer: the
@@ -559,6 +571,7 @@ pub enum RestoreDestination {
     /// Restore from a Recovery Kit file, at its file step.
     KitFile,
     Phone,
+    PhraseAndDescriptor,
 }
 
 /// Where a restore step sits on its path's stepper. Steps with none are
@@ -569,12 +582,15 @@ pub enum RestoreStage {
     Cube,
     Password,
     Approve,
+    Phrase,
+    Descriptor,
     Pin,
 }
 
 impl RestorePath {
     fn of(flow: &UserFlow) -> Option<Self> {
         match flow {
+            UserFlow::RestoreFromPhraseAndDescriptor { .. } => Some(Self::PhraseAndDescriptor),
             UserFlow::RestoreFromRecoveryKit { .. } => Some(Self::Kit),
             UserFlow::RestoreFromRecoveryKitFile { .. } => Some(Self::KitFile),
             UserFlow::RecoverOwnCubeWithPhone {
@@ -589,6 +605,9 @@ impl RestorePath {
             Self::Kit => localized_copy("Restore from Cube Recovery Kit"),
             Self::KitFile => localized_copy("Restore from a Recovery Kit file"),
             Self::Phone => localized_copy("Recover with phone"),
+            Self::PhraseAndDescriptor => {
+                localized_copy("Restore from recovery phrase and descriptor")
+            }
         }
     }
 
@@ -597,6 +616,7 @@ impl RestorePath {
             Self::Kit => &["Cube", "Password", "PIN", "Done"],
             Self::KitFile => &["File", "Password", "PIN", "Done"],
             Self::Phone => &["Cube", "Approve", "PIN", "Done"],
+            Self::PhraseAndDescriptor => &["Phrase", "Descriptor", "PIN", "Done"],
         }
     }
 
@@ -613,6 +633,9 @@ impl RestorePath {
             (coincube_ui::locale::Language::Spanish, Self::Phone) => {
                 &["Cube", "Aprobar", "PIN", "Listo"]
             }
+            (coincube_ui::locale::Language::Spanish, Self::PhraseAndDescriptor) => {
+                &["Frase", "Descriptor", "PIN", "Listo"]
+            }
             _ => self.steps(),
         }
     }
@@ -626,6 +649,8 @@ impl RestorePath {
             Some(RestoreStage::Cube) => "Cube",
             Some(RestoreStage::Password) => "Password",
             Some(RestoreStage::Approve) => "Approve",
+            Some(RestoreStage::Phrase) => "Phrase",
+            Some(RestoreStage::Descriptor) => "Descriptor",
             Some(RestoreStage::Pin) => "PIN",
             None => "Done",
         };
@@ -744,6 +769,15 @@ pub struct Installer {
     /// The Cube already on this device that a kit file restore left for,
     /// for the Launcher to open.
     restore_open_cube: Option<String>,
+    /// The Connect session the restore that left for `restore_open_cube`
+    /// ran under, for the Launcher to admit: that account's list holds it.
+    restore_open_session: Option<crate::services::coincube::CoincubeClient>,
+    /// Whether the Launcher can currently admit `ImportBitcoin` from the
+    /// restore sidebar without discarding the active restore draft.
+    restore_import_bitcoin_available: bool,
+    /// Whether the Launcher can currently admit `PhraseAndDescriptor` from the
+    /// restore sidebar without discarding the active restore draft.
+    restore_phrase_descriptor_available: bool,
     /// Create Vault from inside an open Cube, drawn under its own heading
     /// and stepper. Bitcoin Blake2b keeps the installer's layout.
     create_vault: bool,
@@ -833,6 +867,13 @@ impl Installer {
     }
 
     fn previous(&mut self) -> Task<Message> {
+        if self
+            .steps
+            .get(self.current)
+            .is_some_and(|step| step.install_committed())
+        {
+            return Task::none();
+        }
         #[cfg(feature = "mcp-proposals")]
         if let Some(session) = &self.context.mcp_proposal {
             session.invalidate();
@@ -860,7 +901,7 @@ impl Installer {
             }
         }
 
-        if let Some(step) = self.steps.get(self.current) {
+        if let Some(step) = self.steps.get_mut(self.current) {
             step.revert(&mut self.context)
         }
         Task::none()
@@ -884,6 +925,54 @@ impl Installer {
         self.restore_open_cube.take()
     }
 
+    /// The Connect session of the restore that left a Cube to open, if it
+    /// ran under one.
+    pub fn take_restore_open_session(
+        &mut self,
+    ) -> Option<crate::services::coincube::CoincubeClient> {
+        self.restore_open_session.take()
+    }
+
+    /// Record which Launcher restore destinations can be entered right now
+    /// (verified local count, chain, and Cube-slot capacity) so clicking an
+    /// unavailable sidebar row keeps the current restore draft open.
+    pub(crate) fn set_restore_nav_availability(
+        &mut self,
+        import_bitcoin: bool,
+        phrase_descriptor: bool,
+    ) {
+        let chain = self.context.bitcoin_config.chain;
+        self.restore_import_bitcoin_available =
+            chain == crate::chain::ChainId::Bitcoin && import_bitcoin;
+        self.restore_phrase_descriptor_available = !chain.is_blake2b() && phrase_descriptor;
+    }
+
+    fn can_leave_restore_destination(&self, destination: RestoreDestination) -> bool {
+        let Some((_path, chain)) = self.restore else {
+            return false;
+        };
+        if self
+            .steps
+            .get(self.current)
+            .and_then(|step| step.restore_stage())
+            .is_none()
+        {
+            return false;
+        }
+        match destination {
+            RestoreDestination::Overview => true,
+            RestoreDestination::ImportBitcoin => {
+                chain == crate::chain::ChainId::Bitcoin && self.restore_import_bitcoin_available
+            }
+            RestoreDestination::Kit => true,
+            RestoreDestination::KitFile => !chain.is_blake2b(),
+            RestoreDestination::PhraseAndDescriptor => {
+                !chain.is_blake2b() && self.restore_phrase_descriptor_available
+            }
+            RestoreDestination::Phone => crate::feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED,
+        }
+    }
+
     /// Public identifier of the generated Cube master signer.
     pub fn master_signer_fingerprint(&self) -> bitcoin::bip32::Fingerprint {
         self.signer.lock().unwrap().fingerprint()
@@ -903,6 +992,13 @@ impl Installer {
         developer_mode: bool,
         coincube_client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Result<(Installer, Task<Message>), Error> {
+        if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor { .. })
+            && chain.is_blake2b()
+        {
+            return Err(Error::Unexpected(
+                "This restore brings back Bitcoin Vaults only.".into(),
+            ));
+        }
         if let crate::chain::RuntimeSupport::Dormant { reason } =
             crate::chain::authenticated_connect_support(chain)
         {
@@ -1076,6 +1172,13 @@ impl Installer {
         developer_mode: bool,
         coincube_client: Option<crate::services::coincube::CoincubeClient>,
     ) -> Result<(Installer, Task<Message>), Error> {
+        // Local recovery must stay local even when its caller has a session.
+        let coincube_client =
+            if matches!(&user_flow, UserFlow::RestoreFromPhraseAndDescriptor { .. }) {
+                None
+            } else {
+                coincube_client
+            };
         let network = chain.bitcoin_network();
         // A kit file restore runs without Connect whatever session the
         // caller holds: it is handed no client, so no step can call out.
@@ -1104,6 +1207,24 @@ impl Installer {
                 .as_ref()
                 .is_some_and(|cube| cube.network == chain && cube.vault_wallet_id.is_none());
         Self::set_claim_context(&mut context, &user_flow);
+        match &user_flow {
+            UserFlow::RestoreFromPhraseAndDescriptor { signed_in, user_id } => {
+                // Do not mint a Cube UUID before the phrase passes the
+                // duplicate-seed check in `RecoverMnemonic::apply`.
+                context.restore_source = Some(RestoreSource::PhraseAndDescriptor);
+                context.connect_account_signed_in = *signed_in;
+                context.connect_account_user_id = *user_id;
+            }
+            UserFlow::RestoreFromRecoveryKitFile { limit, .. } => {
+                context.connect_account_signed_in = limit.signed_in;
+                context.connect_account_user_id = limit.user_id;
+            }
+            UserFlow::RecoverInheritedVault { user_id, .. }
+            | UserFlow::RecoverOwnCubeWithPhone { user_id, .. } => {
+                context.connect_account_user_id = *user_id;
+            }
+            _ => {}
+        }
         // Inherit the open Cube's PIN when the installer was launched from
         // inside one (`SetupVault` from the app or the loader). Every seed the
         // installer writes is encrypted, so without this there is nothing to
@@ -1178,6 +1299,9 @@ impl Installer {
             restore,
             restore_exit: None,
             restore_open_cube: None,
+            restore_open_session: None,
+            restore_import_bitcoin_available: chain == crate::chain::ChainId::Bitcoin,
+            restore_phrase_descriptor_available: !chain.is_blake2b(),
             create_vault,
             navigation_error: None,
             claim_target_saved: false,
@@ -1255,6 +1379,16 @@ impl Installer {
                         DefineNode::new(crate::node::NodeType::Esplora).into(),
                         WalletAlias::default().into(),
                         Final::new().into(),
+                    ],
+                    UserFlow::RestoreFromPhraseAndDescriptor { signed_in, user_id } => vec![
+                        RecoverMnemonic::required(signed_in, user_id).into(),
+                        ImportDescriptor::phrase_restore(network).into(),
+                        RestorePinSetupStep::new().into(),
+                        SelectBitcoindTypeStep::new().into(),
+                        InternalBitcoindStep::new(&context.coincube_directory).into(),
+                        DefineNode::default().into(),
+                        WalletAlias::restore_cube().into(),
+                        Final::restored().into(),
                     ],
                     UserFlow::AddWallet => vec![
                         ImportDescriptor::new(network).into(),
@@ -1351,7 +1485,9 @@ impl Installer {
                     // the owner restore flows, but `InheritanceRestoreStep`
                     // (ECIES relay) is the decrypt source instead of the
                     // owner-password Recovery-Kit step.
-                    UserFlow::RecoverInheritedVault { cube_id, full_cube } => {
+                    UserFlow::RecoverInheritedVault {
+                        cube_id, full_cube, ..
+                    } => {
                         if full_cube {
                             // Full-Cube: seed + descriptor → a real Cube. Mirror
                             // RestoreFromRecoveryKit (incl. PIN setup for the
@@ -1387,7 +1523,9 @@ impl Installer {
                     // `OwnerKeychainRestoreStep` (owner's own envelope set +
                     // Keychain relay) is the decrypt source instead of the heir
                     // release. No recovery password.
-                    UserFlow::RecoverOwnCubeWithPhone { cube_id, full_cube } => {
+                    UserFlow::RecoverOwnCubeWithPhone {
+                        cube_id, full_cube, ..
+                    } => {
                         if full_cube {
                             // Full-Cube: seed + descriptor → a real Cube. Mirror
                             // RestoreFromRecoveryKit (incl. PIN setup for the
@@ -1528,6 +1666,9 @@ impl Installer {
     }
 
     pub fn stop(&mut self) {
+        for step in &mut self.steps {
+            step.clear_sensitive();
+        }
         #[cfg(feature = "mcp-proposals")]
         self.expire_mcp_proposal();
         // Use current step's `stop()` method for any changes not yet written to context.
@@ -1627,6 +1768,11 @@ impl Installer {
         if matches!(&message, Message::Next | Message::Previous) {
             self.navigation_error = None;
         }
+        if matches!(&message, Message::Installed(_, Ok(_))) {
+            for step in &mut self.steps {
+                step.clear_sensitive();
+            }
+        }
         match message {
             Message::HardwareWallets(msg) => self.update_hardware_wallets(msg),
             Message::Clipboard(s) => clipboard::write(s),
@@ -1649,6 +1795,9 @@ impl Installer {
             }
             Message::Previous => self.previous(),
             Message::LeaveRestore(destination) => {
+                if !self.can_leave_restore_destination(destination) {
+                    return Task::none();
+                }
                 self.restore_exit = Some(destination);
                 Task::done(Message::BackToApp(self.network))
             }
@@ -1658,6 +1807,10 @@ impl Installer {
                     return Task::none();
                 }
                 self.restore_open_cube = Some(cube_id);
+                self.restore_open_session = self
+                    .steps
+                    .get(self.current)
+                    .and_then(|step| step.restore_session());
                 Task::done(Message::BackToApp(self.network))
             }
             Message::Install => self.start_install(),
@@ -1766,14 +1919,19 @@ impl Installer {
                 "Vault installation could not finish. Partial local data is retained. Return to the launcher and inspect the outcome before retrying."
             });
         }
+        let pre_write_refusal = matches!(e, Error::DuplicateSeed(_) | Error::CreationPolicy(_));
         #[cfg(feature = "mcp-proposals")]
         let may_cleanup = self.context.mcp_proposal.is_none()
-            && !matches!(e, Error::CreationAdmission(_) | Error::CreationPolicy(_));
+            && !matches!(e, Error::CreationAdmission(_))
+            && !pre_write_refusal;
         #[cfg(not(feature = "mcp-proposals"))]
-        let may_cleanup = !matches!(e, Error::CreationPolicy(_));
-        // A rejected admission or creation policy owns no wallet to delete. An admitted
+        let may_cleanup = !pre_write_refusal;
+        // A rejected admission, duplicate seed, or creation policy owns no wallet to delete. An admitted
         // proposal may have partial durable state: preserve it and its
         // tombstone for inspection rather than guessing at rollback.
+        let mut wallet_cleanup_ok = true;
+        #[cfg(feature = "mcp-proposals")]
+        let mut release_creation_lease = false;
         if let Some(wallet_id) = wallet_id.as_ref().filter(|_| may_cleanup) {
             let network_directory = self
                 .context
@@ -1785,6 +1943,7 @@ impl Installer {
             if let Err(e) = Handle::current()
                 .block_on(delete::delete_failed_install(&network_directory, wallet_id))
             {
+                wallet_cleanup_ok = false;
                 error!(
                     "Failed to completely clean the network directory (path: '{}'): {}",
                     network_directory.path().to_string_lossy(),
@@ -1797,12 +1956,21 @@ impl Installer {
                 );
                 #[cfg(feature = "mcp-proposals")]
                 {
-                    // Keep the shared lease during cleanup. Ordinary
-                    // native setup may retry the same Context afterward.
-                    if let Ok(mut lease) = self.context.creation_lease.lock() {
-                        lease.take();
-                    }
+                    release_creation_lease = true;
                 }
+            }
+        }
+        if may_cleanup {
+            if let Some(signer) = &self.context.recovered_signer {
+                cleanup_failed_pending_restore(&self.context, signer, wallet_cleanup_ok);
+            }
+        }
+        #[cfg(feature = "mcp-proposals")]
+        if release_creation_lease {
+            // Keep the shared lease until both wallet and pending-restore
+            // cleanup complete. Ordinary native setup may retry the same Context afterward.
+            if let Ok(mut lease) = self.context.creation_lease.lock() {
+                lease.take();
             }
         }
         self.steps
@@ -1923,13 +2091,13 @@ impl Installer {
     fn create_vault_frame<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
         use crate::home::restore_frame;
         use coincube_ui::{component::text::h2, theme, widget::Container};
-        use iced::Length;
+        use iced::{Alignment, Length};
 
         let (steps, active) = self.create_vault_steps();
-        let column = Column::new()
+        let heading = Column::new()
             .spacing(20)
             .width(Length::Fill)
-            .max_width(960)
+            .max_width(view::FRAMED_STEP_MAX_WIDTH)
             .push(h2(localized_copy(CREATE_VAULT_TITLE)))
             .push_maybe(
                 coincube_ui::worldview_copy::VoiceLine::CreateVault
@@ -1937,13 +2105,25 @@ impl Installer {
                     .map(|line| {
                         coincube_ui::component::text::p2_regular(line).style(theme::text::secondary)
                     }),
-            )
-            .push(restore_frame::stepper(&steps, active))
-            .push(content);
+            );
+        // The step strip can be wider than the 800 px step column (8-step
+        // default, 9-step hardware-key path, or longer translations). Give it
+        // its own centred row across the padded window, wrapping only when
+        // narrower than the strip, while the heading and step share the
+        // centred `FRAMED_STEP_MAX_WIDTH` column.
+        let frame = Column::new()
+            .spacing(20)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .push(heading)
+            .push(restore_frame::wrapping_stepper(&steps, active))
+            .push(
+                Container::new(content)
+                    .width(Length::Fill)
+                    .max_width(view::FRAMED_STEP_MAX_WIDTH),
+            );
         Container::new(iced::widget::scrollable(
-            Container::new(column)
-                .padding([40, 24])
-                .center_x(Length::Fill),
+            Container::new(frame).padding([40, 24]).width(Length::Fill),
         ))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1992,7 +2172,8 @@ impl Installer {
         // Before anything is written, as for Close, the path list leaves
         // for the Launcher's path; after, it only shows where the user is.
         let leave = |destination: RestoreDestination, open: bool| {
-            (stage.is_some() && open).then_some(Message::LeaveRestore(destination))
+            (open && self.can_leave_restore_destination(destination))
+                .then_some(Message::LeaveRestore(destination))
         };
         let nav = restore_frame::nav()
             .push(restore_frame::nav_action(
@@ -2003,10 +2184,7 @@ impl Installer {
             .push(restore_frame::nav_action(
                 localized_copy("Import Bitcoin wallet"),
                 false,
-                leave(
-                    RestoreDestination::ImportBitcoin,
-                    chain == crate::chain::ChainId::Bitcoin,
-                ),
+                leave(RestoreDestination::ImportBitcoin, true),
             ))
             .push(restore_frame::nav_action(
                 localized_copy("Recovery Kit"),
@@ -2018,6 +2196,16 @@ impl Installer {
                     localized_copy("Recovery Kit file"),
                     path == RestorePath::KitFile,
                     leave(RestoreDestination::KitFile, path != RestorePath::KitFile),
+                )
+            }))
+            .push_maybe((!chain.is_blake2b()).then(|| {
+                restore_frame::nav_action(
+                    localized_copy("Phrase and descriptor"),
+                    path == RestorePath::PhraseAndDescriptor,
+                    leave(
+                        RestoreDestination::PhraseAndDescriptor,
+                        path != RestorePath::PhraseAndDescriptor,
+                    ),
                 )
             }))
             .push_maybe(
@@ -2035,7 +2223,10 @@ impl Installer {
                 .padding([24, 28])
                 // The kit file path's steps each carry their own title.
                 .push((!done && path != RestorePath::KitFile).then(|| h2(path.title())))
-                .push(content),
+                // A step narrower than the region is centred in it, as the
+                // Launcher centres the same path's steps before the installer
+                // takes over: the step does not move when it does.
+                .push(coincube_ui::widget::Container::new(content).center_x(Length::Fill)),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2301,6 +2492,11 @@ async fn install_local_wallet_with_seed_mode(
 ) -> Result<WalletSettings, Error> {
     creation::validate_install(&ctx)?;
     require_installable_chain(&ctx)?;
+    // Before touching disk or network, ensure a recovered phrase does not
+    // collide with another Cube or seed file already on this datadir.
+    if let Some(recovered) = &ctx.recovered_signer {
+        verify_recovered_seed_write_allowed(&ctx, recovered)?;
+    }
     #[cfg(feature = "mcp-proposals")]
     {
         let mut reservation = ctx
@@ -2462,27 +2658,7 @@ async fn install_local_wallet_with_seed_mode(
     }
 
     if let Some(signer) = &ctx.recovered_signer {
-        let timestamp = wallet_id
-            .timestamp
-            .expect("Every new wallet have now a timestamp");
-        // Recovery Kit restore: encrypt with the PIN the user chose in
-        // `RestorePinSetupStep` so the on-disk layout matches what a
-        // fresh-install Cube produces. The `RestoreVaultFromRecoveryKit` /
-        // legacy AddWallet flows have no `restore_pin` but do run inside an
-        // already-open Cube, so they fall through to the session PIN — which is
-        // the same PIN that Cube's other seed files already use.
-        let password = seed_password(&ctx)?;
-        signer
-            .store_encrypted_for_chain(
-                &ctx.coincube_directory,
-                cfg.bitcoin_config.chain,
-                &wallet_id.descriptor_checksum,
-                timestamp,
-                password.as_str(),
-                ctx.seed_cube_id(),
-                seed_device_secret(&ctx)?.as_ref(),
-            )
-            .map_err(|e| Error::Unexpected(format!("Failed to store encrypted mnemonic: {}", e)))?;
+        persist_recovered_signer(&ctx, signer, &wallet_id, cfg.bitcoin_config.chain)?;
         info!("Recovered signer mnemonic stored (PIN-encrypted)");
     }
 
@@ -2535,6 +2711,631 @@ pub(crate) fn claim_seed_error(error: Error) -> Error {
     }
 }
 
+fn allow_seed_file_overwrite(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+struct VerifiedExistingSeedFiles {
+    /// True when a Cube record with `id == ctx.seed_cube_id()` already exists
+    /// in `settings.json`. Pre-existing seed files of an already-saved Cube
+    /// must never be removed when adding/retrying a wallet.
+    saved_cube_exists: bool,
+    /// True when the existing seed file(s) were verified via a durable
+    /// pending-restore record for this exact unfinished attempt (allowing a
+    /// relaunch to replace them even if the user enters a new PIN).
+    resumed_pending: bool,
+    paths: Vec<std::path::PathBuf>,
+}
+
+/// Serialize recovered-seed duplicate scans and writes across GUI processes
+/// (and concurrent tasks) sharing a datadir/chain. Uses a stable lockfile so
+/// waiting processes serialize on the same inode.
+fn lock_recovered_seed_write(
+    coincube_directory: &CoincubeDirectory,
+    chain: crate::chain::ChainId,
+) -> Result<std::fs::File, Error> {
+    use fs4::fs_std::FileExt;
+
+    let network_dir = coincube_directory.network_directory(chain);
+    network_dir
+        .init()
+        .map_err(|e| Error::Unexpected(format!("Failed to initialize network directory: {}", e)))?;
+    let lock_path = network_dir.path().join(".recovered-seed.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(Error::DuplicateSeed(
+                phrase_descriptor::DuplicateSeedRefusal::Unreadable,
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path).map_err(|e| {
+        Error::Unexpected(format!("Failed to open recovered-seed lock file: {}", e))
+    })?;
+    file.lock_exclusive()
+        .map_err(|e| Error::Unexpected(format!("Failed to lock recovered-seed write: {}", e)))?;
+    Ok(file)
+}
+
+fn verify_same_cube_seed_file(
+    path: &std::path::Path,
+    recovered: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+    saved_cube_exists: bool,
+    existing_refusal: &phrase_descriptor::DuplicateSeedRefusal,
+) -> Result<(), Error> {
+    let refusal = || Error::DuplicateSeed(existing_refusal.clone());
+    if cube_id.is_empty() {
+        return Err(refusal());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|_| Error::DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal::Unreadable))?;
+    let version = coincube_core::seed_crypt::format_version(&bytes);
+    if !matches!(version, Some(2) | Some(3)) {
+        return Err(refusal());
+    }
+    let plaintext =
+        coincube_core::seed_crypt::decrypt_with(&bytes, password, cube_id, device_secret)
+            .map_err(|_| refusal())?;
+    // Without a `settings.json` record proving this Cube owns `cube_id`, refuse
+    // an unbound legacy v2 file (`cube_id == ""`) whose fallback AAD also opens
+    // under any `cube_id`.
+    if !saved_cube_exists
+        && version == Some(2)
+        && coincube_core::seed_crypt::decrypt_with(&bytes, password, "", None).is_ok()
+    {
+        return Err(refusal());
+    }
+    let expected = zeroize::Zeroizing::new(recovered.mnemonic().join(" "));
+    if plaintext.as_slice() != expected.as_bytes() {
+        return Err(refusal());
+    }
+    Ok(())
+}
+
+/// Roll back pending seed files owned by this exact failed, unsaved restore
+/// attempt so a post-seed-write failure does not strand `mnemonic-{fp}.txt`
+/// and `.pending-restore-{fp}.json` and block switching to another restore path
+/// (e.g., Recovery Kit or Phone recovery with a different Cube UUID).
+fn cleanup_failed_pending_restore(ctx: &Context, signer: &Signer, wallet_cleanup_ok: bool) {
+    let chain = ctx.bitcoin_config.chain;
+    let _seed_lock = match lock_recovered_seed_write(&ctx.coincube_directory, chain) {
+        Ok(lock) => lock,
+        Err(err) => {
+            warn!("Skipping failed-restore pending seed cleanup (lock unavailable): {err}");
+            return;
+        }
+    };
+    let fingerprint = signer.fingerprint();
+    let owns_pending_marker = |record: &phrase_descriptor::PendingRestoreSeed| {
+        record.cube_id == ctx.seed_cube_id()
+            && record.attempt_id.as_deref() == Some(ctx.restore_attempt_id.as_str())
+    };
+    match phrase_descriptor::inspect_existing_seed(&ctx.coincube_directory, chain, fingerprint) {
+        Ok(None) => {
+            if let Ok(Some(record)) =
+                phrase_descriptor::read_pending_restore(&ctx.coincube_directory, chain, fingerprint)
+            {
+                if owns_pending_marker(&record) {
+                    phrase_descriptor::clear_pending_restore(
+                        &ctx.coincube_directory,
+                        chain,
+                        fingerprint,
+                    );
+                }
+            }
+        }
+        Ok(Some(found))
+            if wallet_cleanup_ok
+                && found.cube.is_none()
+                && ctx.restore_source.is_some()
+                && !ctx.seed_cube_id().is_empty() =>
+        {
+            if let Ok(Some(record)) = phrase_descriptor::resumable_pending_restore(
+                &ctx.coincube_directory,
+                chain,
+                signer,
+                &found,
+            ) {
+                if owns_pending_marker(&record) {
+                    let mut all_removed = true;
+                    for path in &found.mnemonic_files {
+                        allow_seed_file_overwrite(path);
+                        match std::fs::remove_file(path) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                all_removed = false;
+                                error!(
+                                    "Failed to remove pending restore seed '{}': {}",
+                                    path.display(),
+                                    err
+                                );
+                            }
+                        }
+                    }
+                    if all_removed
+                        && matches!(
+                            phrase_descriptor::inspect_existing_seed(
+                                &ctx.coincube_directory,
+                                chain,
+                                fingerprint,
+                            ),
+                            Ok(None)
+                        )
+                    {
+                        phrase_descriptor::clear_pending_restore(
+                            &ctx.coincube_directory,
+                            chain,
+                            fingerprint,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Inspect existing Cubes and mnemonic files for `recovered.fingerprint()` on
+/// `ctx.bitcoin_config.chain`. Stops before any write when another Cube or
+/// another Cube's seed file already holds that fingerprint; returns any
+/// verified files owned by this same `ctx.seed_cube_id()` so a retry may
+/// replace that Cube's own file.
+fn verify_recovered_seed_write_allowed(
+    ctx: &Context,
+    recovered: &Signer,
+) -> Result<VerifiedExistingSeedFiles, Error> {
+    verify_recovered_seed_write_allowed_with_secret_loader(ctx, recovered, || {
+        seed_device_secret(ctx)
+    })
+}
+
+fn verify_recovered_seed_write_allowed_with_secret_loader(
+    ctx: &Context,
+    recovered: &Signer,
+    load_secret: impl FnOnce() -> Result<Option<coincube_core::seed_crypt::DeviceSecret>, Error>,
+) -> Result<VerifiedExistingSeedFiles, Error> {
+    let found = phrase_descriptor::inspect_existing_seed(
+        &ctx.coincube_directory,
+        ctx.bitcoin_config.chain,
+        recovered.fingerprint(),
+    )
+    .map_err(|_| Error::DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal::Unreadable))?;
+    let Some(found) = found else {
+        return Ok(VerifiedExistingSeedFiles {
+            saved_cube_exists: false,
+            resumed_pending: false,
+            paths: Vec::new(),
+        });
+    };
+    let cube_hidden = found.cube.is_some()
+        && crate::app::settings::cube_hidden_from_account(
+            found.connect_owner.as_ref(),
+            ctx.connect_account_signed_in(),
+            ctx.connect_account_user_id,
+        );
+    let existing_refusal = match &found.cube {
+        Some(_) if cube_hidden => phrase_descriptor::DuplicateSeedRefusal::HiddenCube,
+        Some(cube) => phrase_descriptor::DuplicateSeedRefusal::NamedCube(cube.name.clone()),
+        None => phrase_descriptor::DuplicateSeedRefusal::UnnamedSeed,
+    };
+    let cube_id = ctx.seed_cube_id();
+    if let Some(cube) = &found.cube {
+        if cube_id.is_empty() || cube.id != cube_id || (cube_hidden && ctx.restore_source.is_some())
+        {
+            return Err(Error::DuplicateSeed(existing_refusal));
+        }
+    }
+    let saved_cube_exists = found
+        .cube
+        .as_ref()
+        .is_some_and(|cube| !cube_id.is_empty() && cube.id == cube_id);
+    if found.mnemonic_files.is_empty() {
+        return Ok(VerifiedExistingSeedFiles {
+            saved_cube_exists,
+            resumed_pending: false,
+            paths: Vec::new(),
+        });
+    }
+    if !saved_cube_exists && ctx.restore_source.is_some() && !cube_id.is_empty() {
+        let pending = phrase_descriptor::resumable_pending_restore(
+            &ctx.coincube_directory,
+            ctx.bitcoin_config.chain,
+            recovered,
+            &found,
+        )
+        .map_err(|_| Error::DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal::Unreadable))?;
+        if let Some(record) = pending {
+            if record.cube_id == cube_id {
+                return Ok(VerifiedExistingSeedFiles {
+                    saved_cube_exists: false,
+                    resumed_pending: true,
+                    paths: found.mnemonic_files,
+                });
+            }
+        }
+    }
+    let password = seed_password(ctx)?;
+    let device_secret = load_secret()?;
+    for path in &found.mnemonic_files {
+        verify_same_cube_seed_file(
+            path,
+            recovered,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+            saved_cube_exists,
+            &existing_refusal,
+        )?;
+    }
+    Ok(VerifiedExistingSeedFiles {
+        saved_cube_exists,
+        resumed_pending: false,
+        paths: found.mnemonic_files,
+    })
+}
+
+fn replace_seed_file_atomically(
+    target_path: &std::path::Path,
+    signer: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+) -> Result<(), Error> {
+    use std::io::Write;
+
+    let folder = target_path
+        .parent()
+        .ok_or_else(|| Error::Unexpected("Seed file path has no parent directory".to_string()))?;
+    let plaintext = zeroize::Zeroizing::new(signer.mnemonic().join(" "));
+    let sealed =
+        coincube_core::seed_crypt::encrypt(plaintext.as_bytes(), password, cube_id, device_secret)
+            .map_err(|e| Error::Unexpected(format!("Failed to encrypt mnemonic: {}", e)))?;
+
+    let tmp_path = folder.join(format!(".tmp-mnemonic-{}", uuid::Uuid::new_v4()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o400);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Unexpected(format!(
+            "Failed to stage replacement mnemonic: {}",
+            e
+        )));
+    }
+    allow_seed_file_overwrite(target_path);
+    if let Err(e) = std::fs::rename(&tmp_path, target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Unexpected(format!(
+            "Failed to replace encrypted mnemonic: {}",
+            e
+        )));
+    }
+    coincube_core::signer::restrict_permissions(target_path).map_err(|e| {
+        Error::Unexpected(format!("Failed to restrict mnemonic permissions: {}", e))
+    })?;
+    Ok(())
+}
+
+/// Stage a new encrypted seed file in a private temporary file and publish it
+/// to `target_path` without overwriting an existing file. Any write or publish
+/// failure removes the temp file and never leaves a truncated `target_path`.
+fn store_new_seed_file_atomically(
+    target_path: &std::path::Path,
+    signer: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    store_new_seed_file_atomically_with_writer(
+        target_path,
+        signer,
+        password,
+        cube_id,
+        device_secret,
+        |file, sealed| {
+            file.write_all(sealed)?;
+            file.sync_all()
+        },
+    )
+}
+
+fn store_new_seed_file_atomically_with_writer(
+    target_path: &std::path::Path,
+    signer: &Signer,
+    password: &str,
+    cube_id: &str,
+    device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
+    write_staged: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let folder = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Seed file path has no parent directory",
+        )
+    })?;
+    if !folder.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700).recursive(true).create(folder)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(folder)?;
+    }
+    match std::fs::symlink_metadata(target_path) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Seed file already exists",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let plaintext = zeroize::Zeroizing::new(signer.mnemonic().join(" "));
+    let sealed =
+        coincube_core::seed_crypt::encrypt(plaintext.as_bytes(), password, cube_id, device_secret)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    let tmp_path = folder.join(format!(".tmp-mnemonic-{}", uuid::Uuid::new_v4()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o400);
+        }
+        let mut file = options.open(&tmp_path)?;
+        write_staged(&mut file, &sealed)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Publish atomically without ever overwriting an existing target. Fail
+    // closed if the filesystem does not support hard links rather than falling
+    // back to a non-atomic check-then-rename.
+    let publish_res = std::fs::hard_link(&tmp_path, target_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    publish_res?;
+    coincube_core::signer::restrict_permissions(target_path)?;
+    Ok(())
+}
+
+fn record_pending_restore_files(
+    coincube_directory: &CoincubeDirectory,
+    chain: crate::chain::ChainId,
+    signer: &Signer,
+    cube_id: &str,
+    attempt_id: &str,
+    tracked_files: Vec<String>,
+) -> Result<(), Error> {
+    let record = phrase_descriptor::PendingRestoreSeed {
+        cube_id: cube_id.to_owned(),
+        attempt_id: Some(attempt_id.to_owned()),
+        fingerprint: signer.fingerprint().to_string(),
+        master_pubkey_sha256: phrase_descriptor::master_pubkey_sha256(signer),
+        mnemonic_files: tracked_files,
+    };
+    phrase_descriptor::write_pending_restore(
+        coincube_directory,
+        chain,
+        signer.fingerprint(),
+        &record,
+    )
+    .map_err(|e| Error::Unexpected(format!("Failed to record pending restore state: {}", e)))
+}
+
+fn persist_recovered_signer(
+    ctx: &Context,
+    signer: &Signer,
+    wallet_id: &WalletId,
+    chain: crate::chain::ChainId,
+) -> Result<(), Error> {
+    persist_recovered_signer_with_secret_loader(ctx, signer, wallet_id, chain, || {
+        seed_device_secret(ctx)
+    })
+}
+
+fn persist_recovered_signer_with_secret_loader(
+    ctx: &Context,
+    signer: &Signer,
+    wallet_id: &WalletId,
+    chain: crate::chain::ChainId,
+    load_secret: impl Fn() -> Result<Option<coincube_core::seed_crypt::DeviceSecret>, Error>,
+) -> Result<(), Error> {
+    let _seed_lock =
+        lock_recovered_seed_write(&ctx.coincube_directory, chain).map_err(|e| match e {
+            Error::DuplicateSeed(refusal) => Error::Unexpected(refusal.to_string()),
+            other => other,
+        })?;
+    // Re-check right before writing to close any TOCTOU window during
+    // `daemon_check_authenticated`. By this point `daemon.toml` has already
+    // been written for this `wallet_id`, so a race refusal maps to
+    // `Error::Unexpected` so `handle_install_failure` cleans up this attempt's
+    // `daemon.toml`.
+    let existing =
+        verify_recovered_seed_write_allowed_with_secret_loader(ctx, signer, &load_secret).map_err(
+            |e| match e {
+                Error::DuplicateSeed(refusal) => Error::Unexpected(refusal.to_string()),
+                other => other,
+            },
+        )?;
+    let timestamp = wallet_id
+        .timestamp
+        .expect("Every new wallet have now a timestamp");
+    // Recovery Kit / Phrase+Descriptor restore: encrypt with the PIN the user
+    // chose in `RestorePinSetupStep` so the on-disk layout matches what a
+    // fresh-install Cube produces. The `RestoreVaultFromRecoveryKit` / legacy
+    // AddWallet flows have no `restore_pin` but do run inside an already-open
+    // Cube, so they fall through to the session PIN — which is the same PIN
+    // that Cube's other seed files already use.
+    let password = seed_password(ctx)?;
+    let device_secret = load_secret()?;
+    let cube_id = ctx.seed_cube_id();
+
+    let mnemonics_folder = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
+        ctx.coincube_directory.path(),
+        chain,
+    );
+    let vault_seed_name = coincube_core::signer::MnemonicFileName {
+        fingerprint: signer.fingerprint(),
+        descriptor_info: Some((wallet_id.descriptor_checksum.clone(), timestamp)),
+    }
+    .to_string();
+    let vault_seed_path = mnemonics_folder.join(&vault_seed_name);
+    // Any newly restored Cube needs an independent master-seed file alongside
+    // its Vault seed: deleting the Vault removes the descriptor-tagged sibling.
+    let master_seed_name =
+        (ctx.restore_source.is_some() && !existing.saved_cube_exists).then(|| {
+            coincube_core::signer::MnemonicFileName {
+                fingerprint: signer.fingerprint(),
+                descriptor_info: None,
+            }
+            .to_string()
+        });
+    let master_seed_path = master_seed_name
+        .as_ref()
+        .map(|name| mnemonics_folder.join(name));
+    let mut owned_seed_names = vec![vault_seed_name];
+    if let Some(name) = &master_seed_name {
+        owned_seed_names.push(name.clone());
+    }
+    let track_pending =
+        ctx.restore_source.is_some() && !existing.saved_cube_exists && !cube_id.is_empty();
+
+    if track_pending {
+        let mut tracked: Vec<String> = existing
+            .paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .collect();
+        for name in &owned_seed_names {
+            if !tracked.contains(name) {
+                tracked.push(name.clone());
+            }
+        }
+        record_pending_restore_files(
+            &ctx.coincube_directory,
+            chain,
+            signer,
+            cube_id,
+            &ctx.restore_attempt_id,
+            tracked,
+        )?;
+    }
+
+    if existing.paths.contains(&vault_seed_path) {
+        replace_seed_file_atomically(
+            &vault_seed_path,
+            signer,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+        )?;
+    } else {
+        store_new_seed_file_atomically(
+            &vault_seed_path,
+            signer,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+        )
+        .map_err(|e| Error::Unexpected(format!("Failed to store encrypted mnemonic: {}", e)))?;
+    }
+
+    if let Some(path) = &master_seed_path {
+        if existing.paths.contains(path) {
+            // An interrupted restore may choose a new PIN on retry. Re-encrypt
+            // both owned files before publishing the new Cube credentials.
+            replace_seed_file_atomically(
+                path,
+                signer,
+                password.as_str(),
+                cube_id,
+                device_secret.as_ref(),
+            )?;
+        } else {
+            persist_cube_master_seed(
+                signer,
+                &ctx.coincube_directory,
+                chain,
+                password.as_str(),
+                cube_id,
+                device_secret.as_ref(),
+            )?;
+        }
+    }
+
+    // On a retry of an unsaved restore for this same Cube id, remove any
+    // superseded seed files belonging to this Cube id, keeping the current
+    // Vault and master seed files. Never remove pre-existing seed files of a
+    // Cube already saved in `settings.json` (deleting its Vault later removes the
+    // descriptor-tagged file and relies on its original seed file surviving).
+    if ctx.restore_source.is_some() && !existing.saved_cube_exists {
+        for old_path in existing.paths {
+            if old_path != vault_seed_path && Some(&old_path) != master_seed_path.as_ref() {
+                allow_seed_file_overwrite(&old_path);
+                std::fs::remove_file(&old_path).map_err(|e| {
+                    Error::Unexpected(format!("Failed to replace prior mnemonic file: {}", e))
+                })?;
+            }
+        }
+    }
+
+    if track_pending {
+        record_pending_restore_files(
+            &ctx.coincube_directory,
+            chain,
+            signer,
+            cube_id,
+            &ctx.restore_attempt_id,
+            owned_seed_names,
+        )?;
+    }
+
+    Ok(())
+}
+
 /// A failed wallet install preserves the Cube's seed-only file. Retry only
 /// when that exact file decrypts to the same complete mnemonic; a fingerprint
 /// match (or a descriptor-specific sibling) is not proof of seed identity.
@@ -2546,34 +3347,27 @@ pub(crate) fn persist_cube_master_seed(
     cube_id: &str,
     device_secret: Option<&coincube_core::seed_crypt::DeviceSecret>,
 ) -> Result<(), Error> {
-    match signer.store_encrypted_seed_only_for_chain(
-        coincube_directory,
+    let filename = coincube_core::signer::MnemonicFileName {
+        fingerprint: signer.fingerprint(),
+        descriptor_info: None,
+    };
+    let path = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
+        coincube_directory.path(),
         chain,
-        password,
-        cube_id,
-        device_secret,
-    ) {
+    )
+    .join(filename.to_string());
+    match store_new_seed_file_atomically(&path, signer, password, cube_id, device_secret) {
         Ok(()) => Ok(()),
-        Err(coincube_core::signer::SignerError::MnemonicStorage(ref error))
-            if error.kind() == std::io::ErrorKind::AlreadyExists =>
-        {
-            let filename = coincube_core::signer::MnemonicFileName {
-                fingerprint: signer.fingerprint(),
-                descriptor_info: None,
-            };
-            let path = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
-                coincube_directory.path(),
-                chain,
-            )
-            .join(filename.to_string());
-            let bytes = std::fs::read(path).map_err(|e| {
-                Error::Unexpected(format!("Failed to read existing Cube master seed: {e}"))
+        Err(ref error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                Error::Unexpected(format!("Failed to read existing Cube master seed: {}", e))
             })?;
             let plaintext =
                 coincube_core::seed_crypt::decrypt_with(&bytes, password, cube_id, device_secret)
                     .map_err(|e| {
                     Error::Unexpected(format!(
-                        "Existing seed file conflicted with unlock credentials: {e}"
+                        "Existing seed file conflicted with unlock credentials: {}",
+                        e
                     ))
                 })?;
             let expected = zeroize::Zeroizing::new(signer.mnemonic().join(" "));
@@ -2585,7 +3379,8 @@ pub(crate) fn persist_cube_master_seed(
             Ok(())
         }
         Err(error) => Err(Error::Unexpected(format!(
-            "Failed to store Cube master seed: {error}"
+            "Failed to store Cube master seed: {}",
+            error
         ))),
     }
 }
@@ -2611,19 +3406,94 @@ fn persist_no_descriptor_install(ctx: &Context) -> Result<(), Error> {
     let recovered = ctx.recovered_signer.as_ref().ok_or_else(|| {
         Error::Unexpected("Seed-only install is missing the recovered signer".into())
     })?;
+    let chain = ctx.bitcoin_config.chain;
+    let _seed_lock = lock_recovered_seed_write(&ctx.coincube_directory, chain)?;
+    let existing = verify_recovered_seed_write_allowed(ctx, recovered)?;
     let password = ctx
         .restore_pin
         .as_ref()
         .ok_or_else(|| Error::Unexpected("Seed-only install is missing the restore PIN".into()))?;
+    let cube_id = ctx.seed_cube_id();
+    let device_secret = seed_device_secret(ctx)?;
 
-    persist_seed_only_install(
-        recovered,
-        &ctx.coincube_directory,
-        ctx.bitcoin_config.chain,
-        password.as_str(),
-        ctx.seed_cube_id(),
-        seed_device_secret(ctx)?.as_ref(),
-    )
+    let mnemonics_folder = coincube_core::signer::MasterSigner::mnemonics_folder_for_chain(
+        ctx.coincube_directory.path(),
+        chain,
+    );
+    let target_filename = coincube_core::signer::MnemonicFileName {
+        fingerprint: recovered.fingerprint(),
+        descriptor_info: None,
+    };
+    let target_name = target_filename.to_string();
+    let target_path = mnemonics_folder.join(&target_name);
+    let track_pending =
+        ctx.restore_source.is_some() && !existing.saved_cube_exists && !cube_id.is_empty();
+
+    if track_pending {
+        let mut tracked: Vec<String> = existing
+            .paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .collect();
+        if !tracked.iter().any(|n| n == &target_name) {
+            tracked.push(target_name.clone());
+        }
+        record_pending_restore_files(
+            &ctx.coincube_directory,
+            chain,
+            recovered,
+            cube_id,
+            &ctx.restore_attempt_id,
+            tracked,
+        )?;
+    }
+
+    if existing.resumed_pending && existing.paths.iter().any(|p| p == &target_path) {
+        replace_seed_file_atomically(
+            &target_path,
+            recovered,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+        )?;
+        let network_datadir = ctx.coincube_directory.network_directory(chain);
+        network_datadir
+            .init()
+            .map_err(|e| Error::Unexpected(format!("Failed to create datadir path: {}", e)))?;
+        ensure_gui_config(&network_datadir, false)?;
+    } else {
+        persist_seed_only_install(
+            recovered,
+            &ctx.coincube_directory,
+            chain,
+            password.as_str(),
+            cube_id,
+            device_secret.as_ref(),
+        )?;
+    }
+
+    if ctx.restore_source.is_some() && !existing.saved_cube_exists {
+        for old_path in existing.paths {
+            if old_path != target_path {
+                allow_seed_file_overwrite(&old_path);
+                std::fs::remove_file(&old_path).map_err(|e| {
+                    Error::Unexpected(format!("Failed to replace prior mnemonic file: {}", e))
+                })?;
+            }
+        }
+    }
+
+    if track_pending {
+        record_pending_restore_files(
+            &ctx.coincube_directory,
+            chain,
+            recovered,
+            cube_id,
+            &ctx.restore_attempt_id,
+            vec![target_name],
+        )?;
+    }
+    Ok(())
 }
 
 /// Persist a seed-only (Vault-less) restore and ensure its GUI config exists.
@@ -2759,6 +3629,7 @@ pub enum Error {
     CannotGetAvailablePort(String),
     Unexpected(String),
     CreationPolicy(String),
+    DuplicateSeed(phrase_descriptor::DuplicateSeedRefusal),
     #[cfg(feature = "mcp-proposals")]
     CreationAdmission(String),
     HardwareWallet(async_hwi::Error),
@@ -2809,6 +3680,7 @@ impl std::fmt::Display for Error {
             Self::CannotCreateFile(e) => write!(f, "Failed to create file: {}", e),
             Self::Unexpected(e) => write!(f, "Unexpected: {}", e),
             Self::CreationPolicy(e) => write!(f, "Can't create this Vault: {}", e),
+            Self::DuplicateSeed(e) => write!(f, "{}", e),
             #[cfg(feature = "mcp-proposals")]
             Self::CreationAdmission(e) => write!(f, "Creation not admitted: {}", e),
             Self::HardwareWallet(e) => write!(f, "Hardware Wallet: {}", e),
@@ -4069,6 +4941,7 @@ mod pending_rescan_tests {
                 UserFlow::RecoverOwnCubeWithPhone {
                     cube_id: 7,
                     full_cube: true,
+                    user_id: None,
                 },
             ] {
                 let root = std::env::temp_dir()
@@ -4875,6 +5748,9 @@ mod connect_activation_tests;
 mod claim_target_tests;
 
 #[cfg(test)]
+mod phrase_descriptor_restore_tests;
+
+#[cfg(test)]
 mod create_vault_frame_tests {
     use super::*;
     use crate::chain::ChainId;
@@ -5131,6 +6007,238 @@ mod create_vault_frame_tests {
                 Ok((installer, _)) => assert!(!installer.create_vault, "{}", name),
                 // Refused before it is built: nothing to frame.
                 Err(_) => assert!(chain.is_blake2b(), "{}", name),
+            }
+        }
+    }
+
+    /// The heading and the step share one centred `FRAMED_STEP_MAX_WIDTH`
+    /// column in the window, not narrower and left of it.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn create_vault_step_is_centred_in_the_window() {
+        let _guard = crate::app::session::test_guard();
+        let vault = in_cube(ChainId::Bitcoin);
+        for window in [1100.0_f32, 1440.0, 1920.0] {
+            let node = crate::home::restore_frame::layout_at(vault.view(), window, 900.0).await;
+            let mut frame = iced::advanced::Layout::new(&node);
+            while (frame.bounds().width - window).abs() < 0.5 {
+                frame = frame.children().next().expect("the frame's column");
+            }
+            let mut children = frame.children();
+            let heading = children.next().expect("the heading").bounds();
+            let _stepper = children.next().expect("the stepper");
+            let step_box = children.next().expect("the step container");
+            let step = step_box.children().next().expect("the step").bounds();
+            for (name, bounds) in [("heading", heading), ("step", step)] {
+                assert!(
+                    (bounds.width - view::FRAMED_STEP_MAX_WIDTH).abs() < 0.5,
+                    "{} {}: {:?}",
+                    window,
+                    name,
+                    bounds
+                );
+                assert!(
+                    (bounds.x - (window - bounds.x - bounds.width)).abs() < 1.0,
+                    "{} {}: {:?}",
+                    window,
+                    name,
+                    bounds
+                );
+            }
+            assert!(
+                (step.x - heading.x).abs() < 0.5,
+                "{}: heading {:?} vs step {:?}",
+                window,
+                heading,
+                step
+            );
+        }
+    }
+
+    /// Every Create Vault stepper label renders unclipped inside the padded
+    /// window — on one centred line whenever the window fits the strip, and
+    /// wrapping cleanly when a narrower window does not — across both the
+    /// default 8-step path and the 9-step hardware-key path, in English and
+    /// Spanish.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn create_vault_stepper_is_unclipped_and_centred() {
+        use coincube_ui::locale::{render_in, Language};
+        use iced::advanced::{
+            layout,
+            renderer::Headless,
+            widget::{Id, Operation, Tree},
+            Layout,
+        };
+
+        #[derive(Default)]
+        struct TextBounds(Vec<(String, iced::Rectangle)>);
+        impl Operation for TextBounds {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _: Option<&Id>, bounds: iced::Rectangle, value: &str) {
+                self.0.push((value.to_owned(), bounds));
+            }
+        }
+
+        async fn text_bounds<M>(
+            element: Element<'_, M>,
+            width: f32,
+            height: f32,
+        ) -> Vec<(String, iced::Rectangle)> {
+            for bytes in coincube_ui::font::load() {
+                iced::advanced::graphics::text::font_system()
+                    .write()
+                    .unwrap()
+                    .load_font(bytes);
+            }
+            let renderer = <iced::Renderer as Headless>::new(
+                coincube_ui::font::REGULAR,
+                iced::Pixels(14.0),
+                Some("tiny-skia"),
+            )
+            .await
+            .expect("software renderer");
+            let mut element = element;
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, height)),
+            );
+            let mut found = TextBounds::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+            found.0
+        }
+
+        const HORIZONTAL_PADDING: f32 = 24.0;
+
+        let _guard = crate::app::session::test_guard();
+        for language in [Language::English, Language::Spanish] {
+            for hw in [false, true] {
+                let mut vault = in_cube(ChainId::Bitcoin);
+                vault.context.hw_is_used = hw;
+                let (steps, active) = render_in(language, || vault.create_vault_steps());
+                let expected_labels: Vec<String> = render_in(language, || {
+                    steps
+                        .iter()
+                        .map(|label| localized_copy(label).to_owned())
+                        .collect()
+                });
+                let unconstrained = text_bounds(
+                    render_in(language, || {
+                        crate::home::restore_frame::stepper::<Message>(&steps, active)
+                    }),
+                    2000.0,
+                    900.0,
+                )
+                .await;
+                let raw_node = crate::home::restore_frame::layout_at(
+                    render_in(language, || {
+                        crate::home::restore_frame::stepper::<Message>(&steps, active)
+                    }),
+                    2000.0,
+                    900.0,
+                )
+                .await;
+                let raw_width = Layout::new(&raw_node).bounds().width;
+
+                let intrinsic_label_widths: Vec<f32> = expected_labels
+                    .iter()
+                    .map(|expected| {
+                        unconstrained
+                            .iter()
+                            .find(|(text, _)| text == expected)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "missing unconstrained label {:?} in {:?}",
+                                    expected, unconstrained
+                                )
+                            })
+                            .1
+                            .width
+                    })
+                    .collect();
+
+                for window in [1024.0_f32, 1100.0, 1440.0, 1920.0] {
+                    let scenario = format!("{:?} hw={} window={}", language, hw, window);
+                    let rendered =
+                        text_bounds(render_in(language, || vault.view()), window, 900.0).await;
+
+                    // Locate the stepper labels in order after the "Create Vault"
+                    // heading (the heading itself contains "Vault", so skip past it).
+                    let title = render_in(language, || localized_copy(CREATE_VAULT_TITLE));
+                    let after_title = rendered
+                        .iter()
+                        .position(|(text, _)| text == title)
+                        .expect("Create Vault heading")
+                        + 1;
+                    let mut cursor = after_title;
+                    let mut label_boxes = Vec::with_capacity(expected_labels.len());
+                    for (idx, expected) in expected_labels.iter().enumerate() {
+                        let rel = rendered[cursor..]
+                            .iter()
+                            .position(|(text, _)| text == expected)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{}: missing label {:?} in {:?}",
+                                    scenario, expected, rendered
+                                )
+                            });
+                        let bounds = rendered[cursor + rel].1;
+                        cursor += rel + 1;
+                        assert!(
+                            (bounds.width - intrinsic_label_widths[idx]).abs() < 1.0,
+                            "{}: label {:?} clipped: rendered {:?}, intrinsic width {:.1}",
+                            scenario,
+                            expected,
+                            bounds,
+                            intrinsic_label_widths[idx]
+                        );
+                        assert!(
+                            bounds.x - 37.0 >= HORIZONTAL_PADDING - 0.5
+                                && bounds.x + bounds.width <= window - HORIZONTAL_PADDING + 0.5,
+                            "{}: label {:?} at {:?} leaves padded bounds",
+                            scenario,
+                            expected,
+                            bounds
+                        );
+                        label_boxes.push(bounds);
+                    }
+
+                    // Locate the first step's circle ("1") to measure the strip's
+                    // true left edge (the circle sits 24 + 13 = 37 px left of the
+                    // first label).
+                    let first_label = label_boxes.first().unwrap();
+                    let last_label = label_boxes.last().unwrap();
+                    if raw_width <= window - 2.0 * HORIZONTAL_PADDING {
+                        for bounds in &label_boxes {
+                            assert!(
+                                (bounds.y - first_label.y).abs() < 1.0,
+                                "{}: stepper wrapped unexpectedly when raw width {:.1} fits {:.1}: {:?}",
+                                scenario,
+                                raw_width,
+                                window - 2.0 * HORIZONTAL_PADDING,
+                                label_boxes
+                            );
+                        }
+                        let left_edge = first_label.x - 37.0;
+                        let right_edge = last_label.x + last_label.width;
+                        let left_margin = left_edge;
+                        let right_margin = window - right_edge;
+                        assert!(
+                            (left_margin - right_margin).abs() < 2.0,
+                            "{}: stepper not centred (left={:.1}, right={:.1}, raw_w={:.1})",
+                            scenario,
+                            left_margin,
+                            right_margin,
+                            raw_width
+                        );
+                    }
+                }
             }
         }
     }
@@ -5416,6 +6524,7 @@ mod restore_frame_tests {
         let phone = installer(UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 7,
             full_cube: true,
+            user_id: None,
         });
         for (name, installer) in [("kit", &kit), ("phone", &phone)] {
             save(
@@ -5494,6 +6603,7 @@ mod restore_frame_tests {
             UserFlow::RecoverOwnCubeWithPhone {
                 cube_id: 7,
                 full_cube: true,
+                user_id: None,
             },
         ] {
             let mut restore = installer(flow);
@@ -5525,6 +6635,7 @@ mod restore_frame_tests {
         let phone = installer(UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 7,
             full_cube: true,
+            user_id: None,
         });
         let shown = rendered_labels(phone.view()).await;
         for label in [
@@ -5543,6 +6654,7 @@ mod restore_frame_tests {
         let vault = installer(UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 7,
             full_cube: false,
+            user_id: None,
         });
         let shown = rendered_labels(vault.view()).await;
         assert!(!has(&shown, "Import or restore"), "{:?}", shown);
@@ -5567,6 +6679,32 @@ mod kit_file_restore_flow_tests {
 
     fn installer(root: &CoincubeDirectory, kit: KitFileSource) -> Installer {
         installer_on(root, fixtures::CHAIN, kit)
+    }
+
+    /// The kit file's steps are narrower than the sheet's region. They sit in
+    /// its centre, where the Launcher draws the same path's first step.
+    #[tokio::test]
+    async fn a_step_narrower_than_the_region_is_centred_in_it() {
+        fn narrow<'a>(
+            layout: iced::advanced::Layout<'a>,
+            parent: iced::Rectangle,
+        ) -> Option<(iced::Rectangle, iced::Rectangle)> {
+            let bounds = layout.bounds();
+            if (bounds.width - 640.0).abs() < 0.5 {
+                return Some((bounds, parent));
+            }
+            layout.children().find_map(|child| narrow(child, bounds))
+        }
+        let root = root("centred");
+        let installer = installer(&root, fixtures::kit_source(fixtures::here(), true));
+        let node = crate::home::restore_frame::layout_at(installer.view(), 1440.0, 900.0).await;
+        let layout = iced::advanced::Layout::new(&node);
+        let (step, region) = narrow(layout, layout.bounds()).expect("the 640px step column");
+        assert!(region.width > step.width + 1.0, "{:?}", region);
+        let left = step.x - region.x;
+        let right = region.x + region.width - step.x - step.width;
+        assert!((left - right).abs() < 1.0, "{:?} in {:?}", step, region);
+        std::fs::remove_dir_all(root.path()).ok();
     }
 
     fn installer_on(root: &CoincubeDirectory, chain: ChainId, kit: KitFileSource) -> Installer {

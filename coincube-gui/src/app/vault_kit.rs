@@ -121,6 +121,11 @@ fn to_app(msg: VaultKitMessage) -> Message {
 }
 
 /// What the step reads from the open Cube on each message.
+/// What the kit password is scored against (CDSK-79 D7).
+fn kit_identity(ctx: &VaultKitContext<'_>) -> Vec<String> {
+    crate::services::recovery::identity_inputs(ctx.cache.connect_email.as_deref(), &ctx.cube.name)
+}
+
 pub struct VaultKitContext<'a> {
     pub cache: &'a Cache,
     /// The Cube as the App holds it.
@@ -461,7 +466,12 @@ impl VaultKit {
 
     fn submit_kit_password(&mut self, ctx: &VaultKitContext<'_>) -> Task<Message> {
         if self.flow.sealed.is_some()
-            || !kit_step::password_ready(&self.password, &self.confirm, self.acknowledged)
+            || !kit_step::password_ready(
+                &self.password,
+                &self.confirm,
+                self.acknowledged,
+                &kit_identity(ctx),
+            )
         {
             return Task::none();
         }
@@ -546,7 +556,12 @@ impl VaultKit {
         ctx: &VaultKitContext<'_>,
     ) -> Task<Message> {
         if self.flow.sealed.is_some()
-            || !kit_step::password_ready(&self.password, &self.confirm, self.acknowledged)
+            || !kit_step::password_ready(
+                &self.password,
+                &self.confirm,
+                self.acknowledged,
+                &kit_identity(ctx),
+            )
         {
             self.scrub();
             self.step = VaultKitStep::Kit(KitStep::Password);
@@ -652,6 +667,7 @@ impl VaultKit {
     pub fn view<'a>(
         &'a self,
         cube_name: &'a str,
+        email: Option<String>,
         chain: ChainId,
         tier: AccountTier,
         connect_able: bool,
@@ -665,6 +681,7 @@ impl VaultKit {
             connect_able,
             passkey: self.passkey,
             cube_name,
+            email,
             chain,
             tier,
             saving: false,

@@ -1,8 +1,7 @@
 use super::{NavContext, SubItem};
 use crate::app::menu::{Menu, VaultSubMenu};
 use coincube_ui::icon::{
-    claim_icon, coins_outline_icon, home_icon, receipt_icon, receive_icon, recovery_icon,
-    send_icon, settings_icon,
+    claim_icon, coins_outline_icon, home_icon, receipt_icon, receive_icon, recovery_icon, send_icon,
 };
 use coincube_ui::locale::copy as localized_copy;
 
@@ -42,28 +41,16 @@ pub fn items(ctx: &NavContext) -> Vec<SubItem> {
             Menu::Vault(VaultSubMenu::PSBTs(None)),
             |m| matches!(m, Menu::Vault(VaultSubMenu::PSBTs(_))),
         ),
-        SubItem::new(
-            "Settings",
-            settings_icon,
-            Menu::Vault(VaultSubMenu::Settings(Some(
-                crate::app::menu::SettingsOption::Wallet,
-            ))),
-            |m| matches!(m, Menu::Vault(VaultSubMenu::Settings(_))),
-        ),
     ];
     // Imported descriptors retain the original wallet's spending policy and
     // signers. The Vault inheritance recovery route cannot operate on them.
     if !ctx.has_imported_bitcoin {
-        let settings_at = items.len().saturating_sub(1);
-        items.insert(
-            settings_at,
-            SubItem::new(
-                "Recovery",
-                recovery_icon,
-                Menu::Vault(VaultSubMenu::Recovery),
-                |m| matches!(m, Menu::Vault(VaultSubMenu::Recovery)),
-            ),
-        );
+        items.push(SubItem::new(
+            "Recovery",
+            recovery_icon,
+            Menu::Vault(VaultSubMenu::Recovery),
+            |m| matches!(m, Menu::Vault(VaultSubMenu::Recovery)),
+        ));
     }
     // Split coins checklist (Lane B1.5): only while Bitcoin Blake2b is on for
     // this Vault, like Coin control's Chains column. An imported Vault splits
@@ -71,16 +58,12 @@ pub fn items(ctx: &NavContext) -> Vec<SubItem> {
     let blake2b_on = ctx.network.is_blake2b()
         || (ctx.network == crate::chain::ChainId::Bitcoin && ctx.btcb2_server_enabled);
     if blake2b_on && (ctx.has_vault || ctx.has_imported_bitcoin) {
-        let settings_at = items.len().saturating_sub(1);
-        items.insert(
-            settings_at,
-            SubItem::new(
-                "Split coins",
-                claim_icon,
-                Menu::Vault(VaultSubMenu::SplitCoins),
-                |m| matches!(m, Menu::Vault(VaultSubMenu::SplitCoins)),
-            ),
-        );
+        items.push(SubItem::new(
+            "Split coins",
+            claim_icon,
+            Menu::Vault(VaultSubMenu::SplitCoins),
+            |m| matches!(m, Menu::Vault(VaultSubMenu::SplitCoins)),
+        ));
     }
     items
 }
@@ -179,32 +162,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vault_settings_enters_wallet_first_and_keeps_pair_available() {
-        let status = crate::app::ConnectionStatus::default();
-        let context = ctx(&status, crate::chain::ChainId::Bitcoin, false, false);
-        let nav = items(&context);
-        assert!(matches!(
-            &nav.last().unwrap().route,
-            Menu::Vault(VaultSubMenu::Settings(Some(
-                crate::app::menu::SettingsOption::Wallet
-            )))
-        ));
-        let sections = crate::app::view::nav::tertiary::items_for(
-            &Menu::Vault(VaultSubMenu::Settings(None)),
-            &context,
-        )
-        .unwrap();
-        assert_eq!(
-            labels(&sections),
-            ["Wallet & signers", "Node", "Mobile", "Data & exports"]
-        );
-        assert!(sections[2].disabled_reason.is_none());
-        assert!((sections[0].matches)(&Menu::Vault(VaultSubMenu::Settings(
-            None
-        ))));
-    }
-
     /// An imported Vault has every Vault route but Recovery: Split coins
     /// included, on Bitcoin with Bitcoin Blake2b on and on Bitcoin Blake2b.
     #[test]
@@ -221,15 +178,8 @@ mod tests {
             "Transactions",
             "PSBTs",
             "Split coins",
-            "Settings",
         ];
         assert_eq!(labels(&items(&context)), with_split);
-        assert!(matches!(
-            &items(&context).last().unwrap().route,
-            Menu::Vault(VaultSubMenu::Settings(Some(
-                crate::app::menu::SettingsOption::Wallet
-            )))
-        ));
         assert_eq!(
             tools(&context)
                 .into_iter()
@@ -237,16 +187,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Coin control", "PSBT proposals", "Split coins"]
         );
-        let settings = crate::app::view::nav::tertiary::items_for(
-            &Menu::Vault(VaultSubMenu::Settings(None)),
-            &context,
-        )
-        .unwrap();
-        assert_eq!(
-            labels(&settings),
-            ["Wallet & signers", "Node", "Mobile", "Data & exports"]
-        );
-        assert!(settings[2].disabled_reason.is_some());
         context.network = crate::chain::ChainId::BitcoinBlake2b;
         assert_eq!(labels(&items(&context)), with_split);
 
@@ -257,10 +197,10 @@ mod tests {
         assert!(!labels(&items(&off)).contains(&"Split coins"));
     }
 
-    /// With the account grant Split coins appears, immediately before
-    /// Settings — and without it the rail is byte-for-byte what it was.
+    /// With the account grant Split coins appears — and without it the rail
+    /// stays without any BTCB2 surface.
     #[test]
-    fn split_coins_appears_only_with_the_account_grant_and_keeps_settings_last() {
+    fn split_coins_appears_only_with_the_account_grant() {
         let status = crate::app::ConnectionStatus::default();
         let granted = items(&ctx(&status, crate::chain::ChainId::Bitcoin, true, false));
         assert_eq!(
@@ -274,7 +214,6 @@ mod tests {
                 "PSBTs",
                 "Recovery",
                 "Split coins",
-                "Settings",
             ]
         );
 
@@ -290,7 +229,6 @@ mod tests {
                 "Transactions",
                 "PSBTs",
                 "Recovery",
-                "Settings",
             ]
         );
 
@@ -321,7 +259,6 @@ mod tests {
                 "PSBTs",
                 "Recovery",
                 "Split coins",
-                "Settings",
             ]
         );
     }

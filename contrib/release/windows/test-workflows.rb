@@ -55,7 +55,7 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   check.call(!guards.empty? && guards.uniq == ['coincubetech/coincube-desktop'], prefix + "repository guards #{guards.uniq.inspect}")
 
   expected_guard = if workflow == 'releases'
-    "github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+    "github.repository == 'coincubetech/coincube-desktop' && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'"
   else
     "github.repository == 'coincubetech/coincube-desktop' && github.ref == 'refs/heads/master' && needs.check.outputs.should_run == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
   end
@@ -186,6 +186,15 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   end
 
   package = 'windows_package'
+  # cargo-wix is built from crates.io with its lockfile, with the key emptied:
+  # the pinned install-action has no cargo-wix entry and its binstall fallback
+  # needs `unzip`, which the windows-latest image stopped shipping.
+  wix = step.call(package, 'Install cargo-wix')
+  check.call(wix['run'].to_s.strip == 'cargo install --locked cargo-wix --version 0.3.9' && wix.fetch('env', {})['BREEZ_API_KEY'] == '',
+    prefix + 'cargo-wix built from crates.io, locked, without the key')
+  check.call(jobs.fetch(package).fetch('steps').none? { |s| s.fetch('with', {})['tool'].to_s.include?('cargo-wix') },
+    prefix + 'cargo-wix not installed through install-action')
+  order.call(package, ['Install cargo-wix', 'Package Windows MSI'], 'cargo-wix installed before packaging')
   order.call(package, ['Download signed Windows executables', 'Verify executable signatures before packaging', 'Package Windows MSI',
     'Upload unsigned Windows MSI'], 'package verifies signed payload before packaging')
   pre_package = step.call(package, 'Verify executable signatures before packaging')['run']
@@ -208,7 +217,65 @@ LOGOUT = "az logout\naz account clear\nexit 0\n"
   expected_name = workflow == 'releases' ? 'release-${{ env.WINDOWS_TARGET }}' : 'coincube-desktop-nightly-${{ env.BUILD_TAG }}-${{ env.WINDOWS_TARGET }}'
   check.call(staged['name'] == expected_name, prefix + 'staged artifact name')
 
+  # The Breez API key ships as a file beside coincube.exe, never inside an
+  # executable: built with the key emptied, written after the signed-payload
+  # check, checked again in the extracted MSI.
+  build_env = step.call('windows_build', 'Build Windows binaries').fetch('env', {})
+  check.call(build_env.key?('BREEZ_API_KEY') && build_env['BREEZ_API_KEY'] == '', prefix + 'Windows binaries must build without BREEZ_API_KEY')
+  order.call(package, ['Verify executable signatures before packaging', 'Write Breez API key file', 'Package Windows MSI'],
+    'key file written after the payload check and before packaging')
+  key_write = step.call(package, 'Write Breez API key file')['run']
+  check.call(key_write.include?(%q(printf '%s\n' "$BREEZ_API_KEY" > target/minimal/breez-api-key)) && !key_write.include?('${{') &&
+    key_write.include?('check_release_key_file.py --dir target/minimal breez-api-key'), prefix + 'key file written (from the shell variable) and checked')
+
+  # The secret is on the jobs that check or write the key file, and on no
+  # other: never at workflow level, never in a signing job.
+  key_jobs = workflow == 'releases' ? %w[preflight_breez_key release windows_package windows_verify] : %w[build windows_package windows_verify]
+  check.call(!data.fetch('env', {}).key?('BREEZ_API_KEY'), prefix + 'BREEZ_API_KEY must not be set at workflow level')
+  jobs.each do |name, job|
+    has_key = job.fetch('env', {})['BREEZ_API_KEY'] == '${{ secrets.BREEZ_API_KEY }}'
+    check.call(has_key == key_jobs.include?(name), prefix + "BREEZ_API_KEY scope on #{name}")
+  end
+  # ...and nowhere else, under any name or in any step's env.
+  raw = File.read(File.join(root, '.github/workflows', "#{workflow}.yml"))
+  check.call(raw.scan('secrets.BREEZ_API_KEY').length == key_jobs.length, prefix + 'secrets.BREEZ_API_KEY used only by the key jobs')
+  check.call(extracted.include?('check_release_key_file.py --dir $gui.DirectoryName breez-api-key'), prefix + 'key file checked in the extracted MSI')
+
   if workflow == 'releases'
+    # A manual run gets no Breez key: every job but the refusal runs on a
+    # push only, and the refusal runs on anything else.
+    refuse = jobs.fetch('refuse_manual_run')
+    check.call(refuse['if'] == "github.event_name != 'push'" && refuse.fetch('steps').last['run'].include?('exit 1'),
+      'releases: manual runs must be refused')
+
+    # A tag push with an empty or placeholder BREEZ_API_KEY must fail before
+    # building or reaching the Windows signing approval gate.
+    preflight = jobs.fetch('preflight_breez_key')
+    check.call(preflight['if'] == expected_guard, 'releases: preflight_breez_key must guard on a version tag push')
+    check.call(preflight.fetch('permissions') == { 'contents' => 'read' }, 'releases: preflight_breez_key must be read-only')
+    preflight_steps = preflight.fetch('steps')
+    check.call(preflight_steps.first.fetch('uses', '').start_with?('actions/checkout@') && preflight_steps.first['uses'].match?(PINNED),
+      'releases: preflight_breez_key must use pinned checkout')
+    preflight_run = preflight_steps.last.fetch('run')
+    check.call(preflight_run.include?('check_release_key_file.py --check-env') && !preflight_run.include?('${{'),
+      'releases: preflight_breez_key must validate BREEZ_API_KEY via check_release_key_file.py --check-env')
+    check.call(jobs.fetch('release')['needs'] == 'preflight_breez_key', 'releases: release must wait for preflight_breez_key')
+    check.call(jobs.fetch('windows_build')['needs'] == 'preflight_breez_key', 'releases: windows_build must wait for preflight_breez_key')
+    push_only = ->(guard) {
+      guard.end_with?(" && github.event_name == 'push'") && !guard.include?('||') && !guard.include?('workflow_dispatch')
+    }
+    jobs.each do |name, job|
+      next if name == 'refuse_manual_run'
+      guard = job['if'].to_s
+      if job.key?('needs')
+        # Skipped with what it needs, unless its own `if` overrides that.
+        check.call(guard.empty? || (push_only.call(guard) && guard !~ /always\(|failure\(|cancelled\(/),
+          "releases: #{name} must run on a tag push only")
+      else
+        check.call(push_only.call(guard), "releases: #{name} must run on a tag push only")
+      end
+    end
+
     checksums = jobs.fetch('checksums')
     check.call(checksums.fetch('needs') == %w[release windows_sign_msi windows_verify], 'checksums must wait for verified Windows MSI')
     names = checksums.fetch('steps').map { |s| s['name'] }
@@ -244,5 +311,55 @@ check.call(source.end_with?('\\coincube.exe'), 'main.wxs: StartMenuShortcut Icon
 arp_icon = REXML::XPath.first(wix, '/wix:Wix/wix:Product/wix:Property[@Id="ARPPRODUCTICON"]', ns)
 check.call(arp_icon && arp_icon.attributes['Value'] == 'AppIcon', 'main.wxs: ARPPRODUCTICON must remain AppIcon')
 check.call(icons.any? { |entry| entry.attributes['Id'] == 'AppIcon' }, 'main.wxs: missing AppIcon')
+
+# The key file installs into the same directory as coincube.exe, under the
+# exact name the gui looks for, and the Feature installs it.
+gui_exe = REXML::XPath.first(wix, '//wix:File[@Name="coincube.exe"]', ns)
+key_file = REXML::XPath.first(wix, '//wix:File[@Name="breez-api-key"]', ns)
+check.call(key_file, 'main.wxs: missing breez-api-key File')
+check.call(key_file.parent.parent == gui_exe.parent.parent, 'main.wxs: breez-api-key must install beside coincube.exe')
+check.call(key_file.attributes['Source'] == '$(var.CargoTargetBinDir)\\breez-api-key', 'main.wxs: breez-api-key Source')
+key_component = key_file.parent.attributes['Id']
+check.call(REXML::XPath.first(wix, "//wix:Feature/wix:ComponentRef[@Id='#{key_component}']", ns), 'main.wxs: Feature must install breez-api-key')
+
+# Linux and macOS, in releases and nightly alike: built without the key,
+# which goes into the tarball, or into Contents/Resources before signing and
+# is checked before notarization.
+{ 'releases' => 'release', 'nightly' => 'build' }.each do |workflow, job_name|
+  prefix = "#{workflow}: "
+  steps = YAML.load_file(File.join(root, '.github/workflows', "#{workflow}.yml")).fetch('jobs').fetch(job_name).fetch('steps')
+  mac = ->(name) { steps.find { |s| s['name'] == name } or abort("#{workflow}: #{job_name} lacks #{name}") }
+  mac_names = steps.map { |s| s['name'] }
+  # Whole lines, so a commented-out or `|| true` check does not pass.
+  has_line = ->(run, line) { run.to_s.lines.map(&:strip).include?(line) }
+  linux_build = mac.call('Build Linux binaries')
+  check.call(linux_build.fetch('env', {})['BREEZ_API_KEY'] == '', prefix + 'Linux binaries must build without BREEZ_API_KEY')
+  if workflow == 'nightly'
+    # The release leg writes and checks the key in contrib/release/linux/package.sh.
+    package_step = mac.call('Package Linux archive')
+    linux_package = package_step['run']
+    write = %q(printf '%s\n' "$BREEZ_API_KEY" > "$stage/breez-api-key")
+    check_line = 'python3 contrib/check_release_key_file.py "$stage.tar.gz" "$stage"'
+    lines = linux_package.lines.map(&:strip)
+    at = [write, 'tar czf "$stage.tar.gz" "$stage"', check_line].map { |line| lines.index(line) }
+    check.call(package_step['if'] == "matrix.platform == 'linux'" && at.none?(&:nil?) && at == at.sort &&
+      !linux_package.include?('${{ secrets'), prefix + 'Linux key file written into the tarball and checked')
+    upload = mac.call('Upload Linux artifact')
+    check.call(upload['if'] == "matrix.platform == 'linux'" && upload.fetch('with')['path'] == '${{ env.STAGE }}.tar.gz',
+      prefix + 'the checked tarball is the one uploaded')
+    signed_tests = mac.call('Run signed device_secret tests')
+    check.call(signed_tests.fetch('env', {})['BREEZ_API_KEY'] == '', prefix + 'signed device_secret tests must build without BREEZ_API_KEY')
+  end
+  mac_build = mac.call('Build Coincube (macOS ${{ matrix.arch }})')
+  check.call(mac_build.fetch('env', {}).key?('BREEZ_API_KEY') && mac_build['env']['BREEZ_API_KEY'] == '', prefix + 'macOS binaries must build without BREEZ_API_KEY')
+  assemble = mac.call('Assemble .app bundle')['run']
+  check.call(has_line.call(assemble, %q(printf '%s\n' "$BREEZ_API_KEY" > COINCUBE.app/Contents/Resources/breez-api-key)) && !assemble.include?('${{ env.BREEZ') && !assemble.include?('${{ secrets'),
+    prefix + 'macOS key file in Contents/Resources, from the shell variable')
+  key_step = mac.call('Verify Breez key file is bundled (macOS)')
+  check.call(key_step['if'] == "matrix.platform == 'macos'", prefix + 'macOS key check runs on the macOS legs')
+  check.call(has_line.call(key_step['run'], 'python3 contrib/check_release_key_file.py --dir COINCUBE.app Contents/Resources/breez-api-key'), prefix + 'macOS key file check')
+  positions = ['Assemble .app bundle', 'Sign macOS app', 'Verify Breez key file is bundled (macOS)', 'Notarize and staple app'].map { |n| mac_names.index(n) }
+  check.call(positions.none?(&:nil?) && positions == positions.sort, prefix + 'macOS key file placed before signing, checked before notarization')
+end
 
 puts "PASS: #{checks} Windows workflow checks"

@@ -6,7 +6,7 @@ use iced::{Alignment, Length};
 
 use coincube_ui::component::cube_mark::{self, CubeMarkStyle};
 use coincube_ui::component::design::{
-    segment, segmented, select, setting_row, toggle, SegmentSize, Tone,
+    segment, segmented, select, setting_row, toggle, ActionButton, ActionKind, SegmentSize, Tone,
 };
 use coincube_ui::component::text::*;
 use coincube_ui::theme;
@@ -23,11 +23,14 @@ use crate::app::settings::{
 };
 use crate::app::state::settings::general::SettingsSection;
 use crate::app::state::settings::recovery_alerts::RecoveryAlerts;
-use crate::app::state::settings::recovery_kit::RecoveryKit;
+use crate::app::state::settings::recovery_kit::{
+    connect_refusal_line, ConnectCopyControl, RecoveryKit,
+};
 use crate::app::view::dashboard;
 use crate::app::view::message::*;
 use crate::app::view::settings::page;
 use crate::app::view::shared::kit_badge as kit_badge_view;
+use crate::chain::ChainId;
 use crate::services::coincube::{RecoveryKitStatus, VaultMemberRole};
 use crate::services::fiat::{Currency, ALL_PRICE_SOURCES};
 use crate::services::inheritance::EscrowTier;
@@ -313,6 +316,7 @@ fn style_tile<'a>(
 ) -> Element<'a, Message> {
     let selected = cache.cube_mark_style == style;
     let content = Column::new()
+        .width(Length::Fill)
         .spacing(6)
         .align_x(Alignment::Center)
         .push(cube_mark::cube_mark(
@@ -588,9 +592,22 @@ fn recovery_overview<'a>(
 }
 
 pub const KIT_PRIMARY_ID: &str = "tenshu.settings.backup.kit";
+pub const KIT_FILE_ID: &str = "tenshu.settings.backup.kit-file";
 pub const KIT_REMOVE_ID: &str = "tenshu.settings.backup.kit-remove";
+pub const KIT_CONNECT_ID: &str = "tenshu.settings.backup.kit-connect";
 pub const RECOVERY_TOOLS_ID: &str = "tenshu.settings.backup.recovery-tools";
 pub const ALERTS_MANAGE_ID: &str = "tenshu.settings.backup.alerts";
+
+/// Secondary action that starts the local `.cubekit` file wizard directly
+/// when Connect status is unavailable, stale, or signed out (CDSK-13).
+fn local_kit_file_button(imported_state_unknown: bool) -> Element<'static, Message> {
+    page::button(
+        KIT_FILE_ID,
+        CopyText::KitSaveFile.get(),
+        (!imported_state_unknown)
+            .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::StartFile).into()),
+    )
+}
 
 /// What this device has recorded about the Cube's kits, from the cache's
 /// mirror of `settings.json`. The same record as
@@ -620,7 +637,7 @@ pub(crate) fn device_kit_record(cache: &cache::Cache) -> DeviceKitRecord<'_> {
 /// The Recovery Kit row (`#recovery-kit`): the badge and its (i) beside the
 /// label, one line under it, what protects the kit below, and the action for
 /// its state. Also returns whether that action is drawn as the accent button.
-fn recovery_kit_row<'a>(
+pub(crate) fn recovery_kit_row<'a>(
     cache: &'a cache::Cache,
     rk: &'a RecoveryKit,
 ) -> (Element<'a, Message>, bool) {
@@ -648,6 +665,7 @@ fn recovery_kit_row<'a>(
         &device_kit_record(cache),
         rk.status_loading,
     );
+    let imported_state_unknown = cache.has_imported_bitcoin && live.is_none();
     let row = kit_row_head(&facts);
     if !cache.connect_authenticated && !cache.restorable_connect_session {
         let row = row
@@ -659,7 +677,8 @@ fn recovery_kit_row<'a>(
                 KIT_PRIMARY_ID,
                 localized_copy("Sign in"),
                 Some(Message::OpenConnectSignIn),
-            ));
+            ))
+            .control(local_kit_file_button(imported_state_unknown));
         return (row.into(), false);
     }
     if let Some((label, action)) = unregistered_cube_action(cache) {
@@ -668,7 +687,8 @@ fn recovery_kit_row<'a>(
                 page::Status::Unknown,
                 localized_copy("Reconnect required"),
             ))
-            .control(page::button(KIT_PRIMARY_ID, label, Some(action)));
+            .control(page::button(KIT_PRIMARY_ID, label, Some(action)))
+            .control(local_kit_file_button(imported_state_unknown));
         return (row.into(), false);
     }
     recovery_kit_card(
@@ -677,13 +697,34 @@ fn recovery_kit_row<'a>(
         rk.status_loading,
         rk.status_stale,
         drift,
-        cache.has_imported_bitcoin && live.is_none(),
+        imported_state_unknown,
         kit_badge(facts),
+        rk.connect_copy_control(&crate::app::settings::network_to_api_string(cache.chain())),
+        cache.chain(),
         row,
     )
 }
 
-/// The badge facts for Settings › Backup.
+/// The Connect copy's refused line (`.st.refusal`): the Off glyph and muted
+/// text that wraps inside the label column, the glyph on its first line.
+fn refusal_line<'a>(line: String) -> Element<'a, Message> {
+    let (_, tone) = page::status_glyph(page::Status::Off);
+    let style = move |t: &theme::Theme| theme::design::text::tone(t, tone);
+    Row::new()
+        .spacing(6)
+        .align_y(Alignment::Start)
+        .push(coincube_ui::icon::dash_circle_icon().size(16).style(style))
+        .push(
+            iced::widget::text(line)
+                .size(13)
+                .font(coincube_ui::font::MEDIUM)
+                .width(Length::Fill)
+                .style(style),
+        )
+        .into()
+}
+
+/// The badge facts for Settings › Cube › Backup & protection.
 ///
 /// `connect` is Connect's answer, `None` until it has given one (signed out,
 /// still loading, or the request failed). With it, a kit is a copy that
@@ -1559,6 +1600,8 @@ fn recovery_kit_card<'a>(
     drift: DescriptorDrift,
     imported_state_unknown: bool,
     badge: KitBadge,
+    connect: ConnectCopyControl,
+    chain: ChainId,
     mut row: page::PageRow<'a, Message>,
 ) -> (Element<'a, Message>, bool) {
     // One source of truth for what's backed up, by which method (master
@@ -1606,14 +1649,22 @@ fn recovery_kit_card<'a>(
         );
     }
 
+    // Refused: one muted Off line in the label column, in place of the
+    // Connect copy button.
+    if let ConnectCopyControl::Refused { limit } = connect {
+        row = row.line(refusal_line(connect_refusal_line(limit, chain)));
+    }
+
     let mut accent = false;
     if status.is_none() || stale {
-        row = row.control(page::button(
-            KIT_PRIMARY_ID,
-            localized_copy("Refresh status"),
-            (!loading)
-                .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::LoadStatus).into()),
-        ));
+        row = row
+            .control(page::button(
+                KIT_PRIMARY_ID,
+                localized_copy("Refresh status"),
+                (!loading)
+                    .then_some(SettingsMessage::RecoveryKit(RecoveryKitMessage::LoadStatus).into()),
+            ))
+            .control(local_kit_file_button(imported_state_unknown));
     } else {
         let action = badge.settings_action();
         let mode = kit_action_mode(action, &overview, primary_mode);
@@ -1633,6 +1684,33 @@ fn recovery_kit_card<'a>(
                 page::button(KIT_PRIMARY_ID, localized_copy(label), press)
             }
         });
+        // The Connect copy sits after the kit file action and before
+        // Remove…. It is never the accent button.
+        match connect {
+            ConnectCopyControl::Offer => {
+                let press = (!imported_state_unknown && !loading).then_some(
+                    SettingsMessage::RecoveryKit(RecoveryKitMessage::StartConnectCopy(mode)).into(),
+                );
+                row = row.control(page::button(
+                    KIT_CONNECT_ID,
+                    CopyText::KitConnectCopyAction.get(),
+                    press,
+                ));
+            }
+            ConnectCopyControl::Checking => {
+                row = row.control(
+                    ActionButton::new(
+                        KIT_CONNECT_ID,
+                        CopyText::KitConnectChecking.get(),
+                        ActionKind::Secondary,
+                        Message::FocusAction,
+                    )
+                    .compact()
+                    .icon(coincube_ui::icon::dot_icon()),
+                );
+            }
+            ConnectCopyControl::Hidden | ConnectCopyControl::Refused { .. } => {}
+        }
     }
     if has_kit && !stale && !loading {
         row = row.control(page::button(
@@ -2251,7 +2329,7 @@ mod tests {
                 "dark",
                 coincube_ui::theme::Theme::dark(),
             );
-            inspection.assert_spanish("Cube › Settings › Backup & protection");
+            inspection.assert_spanish("Settings › Cube › Backup & protection");
             assert!(inspection.contains("Avanzado"));
             if open {
                 for copy in [
@@ -4265,6 +4343,8 @@ mod tests {
                     case.drift,
                     case.imported_unknown,
                     badge,
+                    ConnectCopyControl::Hidden,
+                    ChainId::Bitcoin,
                     kit_row_head(&facts),
                 );
                 let inspection = capture::inspect(case.name, card, (1024, 768), appearance, theme);
@@ -4453,6 +4533,62 @@ mod tests {
     }
 
     #[test]
+    fn recovery_kit_row_shows_mobile_for_phone_only_status() {
+        // CDSK-58: after "Use my phone" and the status reload, Connect reports
+        // only the owner-self (phone) copy. The row must read it as a kit
+        // protected by Mobile, with nothing offering to create or set one up.
+        let ts = Some("2026-12-10T05:00:00Z");
+        let mut cache = signed_in_cache();
+        let cases = [
+            (
+                false,
+                status(false, false, None, Some(owner(&["seed"], ts))),
+            ),
+            (
+                true,
+                status(false, false, None, Some(owner(&["seed", "descriptor"], ts))),
+            ),
+        ];
+        for (has_vault, phone_only) in cases {
+            cache.has_vault = has_vault;
+            let overview = backup_overview(Some(&phone_only));
+            assert!(overview.password.is_none() && overview.keychain.is_some());
+            let card = recovery_kit_card_state(&overview, has_vault, false, true);
+            assert_eq!(card.title, "Recovery Kit backed up", "vault: {}", has_vault);
+            assert_eq!(card.primary_mode, RecoveryKitMode::Rotate);
+
+            let page = backup_page(
+                &cache,
+                &kit_with(Some(phone_only)),
+                &format!("kit-phone-only-vault-{}", has_vault),
+            );
+            assert!(
+                page.contains("Protected by: Mobile"),
+                "vault: {}",
+                has_vault
+            );
+            for absent in [
+                "Protected by: Password",
+                "No kit",
+                "Create Recovery Kit…",
+                "Set up Recovery Kit…",
+                "Finish backing up",
+            ] {
+                assert!(!page.contains(absent), "vault: {}: {:?}", has_vault, absent);
+            }
+        }
+
+        // "Both": the password kit and the phone copy.
+        cache.has_vault = true;
+        let both = status(true, true, ts, Some(owner(&["seed", "descriptor"], ts)));
+        let page = backup_page(&cache, &kit_with(Some(both)), "kit-phone-and-password");
+        assert!(page.contains("Protected by: Password · Mobile"));
+        for absent in ["No kit", "Create Recovery Kit…", "Set up Recovery Kit…"] {
+            assert!(!page.contains(absent), "both: {:?}", absent);
+        }
+    }
+
+    #[test]
     fn settings_shows_not_checked_for_a_kit_it_cannot_judge() {
         // A kit made on another device, a Vault, and no word from Connect.
         let mut cache = signed_out_cache();
@@ -4491,6 +4627,47 @@ mod tests {
         );
         assert!(page.contains("No kit") && page.contains(NO_KIT_PHRASE_LINE));
         assert!(!page.contains("Not checked"));
+    }
+
+    #[test]
+    fn local_kit_file_action_shown_without_connect_status() {
+        let label = CopyText::KitSaveFile.get();
+        let file_id = iced::advanced::widget::Id::new(KIT_FILE_ID);
+
+        // Signed out.
+        let signed_out = signed_out_cache();
+        let page = signed_out_backup_page(&signed_out, "kit-file-signed-out");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Signed in, unregistered.
+        let mut unregistered = signed_in_cache();
+        unregistered.current_cube_server_id = None;
+        unregistered.connect_registered = false;
+        let page = backup_page(&unregistered, &RecoveryKit::new(), "kit-file-unregistered");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Signed in, status unavailable (None).
+        let signed_in = signed_in_cache();
+        let page = backup_page(&signed_in, &RecoveryKit::new(), "kit-file-no-status");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Signed in, status stale.
+        let mut stale_kit = kit_with(Some(status(true, true, None, None)));
+        stale_kit.status_stale = true;
+        let page = backup_page(&signed_in, &stale_kit, "kit-file-stale");
+        assert!(page.contains(label));
+        assert!(page.has_focus(file_id.clone()));
+
+        // Disabled when imported wallet state is unknown.
+        let mut imported_unknown = signed_out_cache();
+        imported_unknown.has_imported_bitcoin = true;
+        imported_unknown.current_descriptor_fingerprint = None;
+        let page = signed_out_backup_page(&imported_unknown, "kit-file-imported-unknown");
+        assert!(page.contains(label));
+        assert!(!page.has_focus(file_id));
     }
 
     #[test]
@@ -4654,7 +4831,7 @@ mod tests {
             let page = render_in(Language::Spanish, || {
                 signed_out_backup_page(&cache, "kit-es")
             });
-            page.assert_spanish("Cube › Settings › Backup & protection › Recovery Kit");
+            page.assert_spanish("Settings › Cube › Backup & protection › Recovery Kit");
             for copy in ["Kit de recuperación", badge, line] {
                 assert!(page.contains(copy), "missing {:?}", copy);
             }
@@ -4703,6 +4880,8 @@ mod tests {
                         drift,
                         false,
                         kit_badge(facts),
+                        ConnectCopyControl::Hidden,
+                        ChainId::Bitcoin,
                         kit_row_head(&facts),
                     )
                     .0,

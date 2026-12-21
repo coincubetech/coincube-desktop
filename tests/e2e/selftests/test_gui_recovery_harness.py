@@ -500,8 +500,9 @@ def test_aggregate_rejects_a_different_pixel_before_either_dispatch(monkeypatch,
     expected = {gui.CHAINS[0]: "a" * 64, gui.CHAINS[1]: "b" * 64}
     monkeypatch.setattr(handoff, "recovered_case",
                         lambda _lease, _config, chain: ({"target_usb_device": expected[chain]},))
+    lease = ({}, {}, dict.fromkeys(gui.CHAINS))
     with pytest.raises(Blocked) as error:
-        handoff.run(({}, {}, dict.fromkeys(gui.CHAINS)), desktop, mobile, 2, admitted_device="a" * 64)
+        handoff.run(lease, desktop, mobile, 2, admitted_device="a" * 64)
     assert error.value.code == "RECOVERED_PIXEL_ADMISSION_CHANGED"
     assert not mobile.exists()
 

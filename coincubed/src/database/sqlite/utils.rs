@@ -15,7 +15,7 @@ use std::{
 };
 
 use coincube_core::chain::ChainId;
-use miniscript::bitcoin::{self, bip32, hashes::Hash, secp256k1};
+use miniscript::bitcoin::{self, bip32, consensus::encode, hashes::Hash, secp256k1};
 use rusqlite::OptionalExtension;
 
 pub const LOOK_AHEAD_LIMIT: u32 = 200;
@@ -736,8 +736,9 @@ struct BackfillCoin {
     vout: u32,
     derivation_index: bip32::ChildNumber,
     is_change: bool,
+    block_height: Option<i32>,
     block_time: Option<u32>,
-    spend: Option<(bitcoin::Txid, Option<u32>)>,
+    spend: Option<(bitcoin::Txid, Option<i32>, Option<u32>)>,
 }
 
 fn txid_from_column(bytes: Vec<u8>) -> rusqlite::Result<bitcoin::Txid> {
@@ -806,29 +807,124 @@ fn migrate_v10_to_v11(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbErr
 
     let coins = db_tx_query(
         &tx,
-        "SELECT txid, vout, derivation_index, is_change, blocktime, spend_txid, spend_block_time \
+        "SELECT txid, vout, derivation_index, is_change, blockheight, blocktime, \
+         spend_txid, spend_block_height, spend_block_time \
          FROM coins ORDER BY id",
         rusqlite::params![],
         |row| {
             let index: u32 = row.get(2)?;
-            let spend_txid: Option<Vec<u8>> = row.get(5)?;
+            let spend_txid: Option<Vec<u8>> = row.get(6)?;
             Ok(BackfillCoin {
                 txid: txid_from_column(row.get(0)?)?,
                 vout: row.get(1)?,
                 derivation_index: bip32::ChildNumber::from(index),
                 is_change: row.get(3)?,
-                block_time: row.get(4)?,
+                block_height: row.get(4)?,
+                block_time: row.get(5)?,
                 spend: spend_txid
-                    .map(|txid| Ok::<_, rusqlite::Error>((txid_from_column(txid)?, row.get(6)?)))
+                    .map(|txid| {
+                        Ok::<_, rusqlite::Error>((
+                            txid_from_column(txid)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ))
+                    })
                     .transpose()?,
             })
         },
     )?;
 
+    // Also recover any evicted mempool spend still saved in `transactions` (whose
+    // `coins.spend_txid` was cleared by `unspend_coins`) or `spend_transactions.broadcast_txid`.
+    let owned_outpoints: HashSet<bitcoin::OutPoint> = coins
+        .iter()
+        .map(|coin| bitcoin::OutPoint::new(coin.txid, coin.vout))
+        .collect();
+    let mut saved_spends: HashMap<bitcoin::OutPoint, Vec<bitcoin::Txid>> = HashMap::new();
     let mut unresolved: u32 = 0;
-    let mut exposures: Vec<(ScriptExposure, u32)> = Vec::new();
+
+    let saved_tx_rows: Vec<(Vec<u8>, Vec<u8>)> = db_tx_query(
+        &tx,
+        "SELECT txid, tx FROM transactions",
+        rusqlite::params![],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    for (_raw_txid, raw_tx) in saved_tx_rows {
+        let parsed: bitcoin::Transaction = match encode::deserialize(&raw_tx) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                log::error!(
+                    "Exposure ledger backfill: unreadable saved transaction: {}",
+                    e
+                );
+                unresolved += 1;
+                continue;
+            }
+        };
+        let spend_txid = parsed.compute_txid();
+        for txin in &parsed.input {
+            if owned_outpoints.contains(&txin.previous_output) {
+                let entry = saved_spends.entry(txin.previous_output).or_default();
+                if !entry.contains(&spend_txid) {
+                    entry.push(spend_txid);
+                }
+            }
+        }
+    }
+
+    // Check `spend_transactions` for any recorded `broadcast_txid` (present only on
+    // imported wallets migrated to v10; ignore if the column does not exist).
+    let has_broadcast_txid: bool = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('spend_transactions') WHERE name = 'broadcast_txid'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    if has_broadcast_txid {
+        let broadcast_rows: Vec<(Vec<u8>, Vec<u8>)> = db_tx_query(
+            &tx,
+            "SELECT broadcast_txid, psbt FROM spend_transactions WHERE broadcast_txid IS NOT NULL",
+            rusqlite::params![],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        for (raw_txid, raw_psbt) in broadcast_rows {
+            let btxid = match txid_from_column(raw_txid) {
+                Ok(t) => t,
+                Err(e) => {
+                    log::error!("Exposure ledger backfill: unreadable broadcast_txid: {}", e);
+                    unresolved += 1;
+                    continue;
+                }
+            };
+            let psbt: bitcoin::psbt::Psbt = match bitcoin::psbt::Psbt::deserialize(&raw_psbt) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::error!("Exposure ledger backfill: unreadable spend PSBT: {}", e);
+                    unresolved += 1;
+                    continue;
+                }
+            };
+            for txin in &psbt.unsigned_tx.input {
+                if owned_outpoints.contains(&txin.previous_output) {
+                    let entry = saved_spends.entry(txin.previous_output).or_default();
+                    if !entry.contains(&btxid) {
+                        entry.push(btxid);
+                    }
+                }
+            }
+        }
+    }
+
+    // (exposure, exposed_at, sort_height, sort_time)
+    let mut exposures: Vec<(ScriptExposure, u32, Option<i32>, Option<u32>)> = Vec::new();
     let mut derived_coins: Vec<(&BackfillCoin, DerivedScript)> = Vec::new();
     for coin in &coins {
+        let outpoint = bitcoin::OutPoint::new(coin.txid, coin.vout);
+        let fallback_spends = saved_spends.get(&outpoint);
+        let has_any_spend = coin.spend.is_some() || fallback_spends.is_some();
+
         let derived = descs.as_ref().and_then(|descs| {
             derive_coin_script(descs, coin.derivation_index, coin.is_change, &secp)
                 .map_err(|e| log::error!("Exposure ledger backfill: {}", e))
@@ -846,20 +942,22 @@ fn migrate_v10_to_v11(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbErr
             }
             None => match stored_output_script(&tx, coin)? {
                 Some(script) => {
-                    if coin.spend.is_some() {
+                    if has_any_spend {
                         unresolved += 1;
                     }
                     (script, Vec::new())
                 }
                 None => {
-                    if coin.spend.is_some() || descs.is_none() {
+                    if has_any_spend || descs.is_none() {
                         unresolved += 1;
                     }
                     continue;
                 }
             },
         };
-        if let Some((spend_txid, spend_time)) = coin.spend {
+        let mut recorded_spend_for_coin = false;
+        if let Some((spend_txid, spend_height, spend_time)) = coin.spend {
+            recorded_spend_for_coin = true;
             exposures.push((
                 ScriptExposure {
                     script_pubkey: script_pubkey.clone(),
@@ -867,11 +965,35 @@ fn migrate_v10_to_v11(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbErr
                     is_change: coin.is_change,
                     first_exposed_txid: spend_txid,
                     source: ExposureSource::BackfillSpent,
-                    pubkeys,
+                    pubkeys: pubkeys.clone(),
                 },
                 spend_time.unwrap_or(now),
+                spend_height,
+                spend_time,
             ));
-        } else if script_pubkey.is_p2tr() {
+        }
+        if let Some(extra_txids) = fallback_spends {
+            for spend_txid in extra_txids {
+                if coin.spend.is_some_and(|(cur, _, _)| cur == *spend_txid) {
+                    continue;
+                }
+                recorded_spend_for_coin = true;
+                exposures.push((
+                    ScriptExposure {
+                        script_pubkey: script_pubkey.clone(),
+                        derivation_index: coin.derivation_index,
+                        is_change: coin.is_change,
+                        first_exposed_txid: *spend_txid,
+                        source: ExposureSource::BackfillSpent,
+                        pubkeys: pubkeys.clone(),
+                    },
+                    now,
+                    None,
+                    None,
+                ));
+            }
+        }
+        if !recorded_spend_for_coin && script_pubkey.is_p2tr() {
             exposures.push((
                 ScriptExposure {
                     script_pubkey: script_pubkey.clone(),
@@ -882,6 +1004,8 @@ fn migrate_v10_to_v11(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbErr
                     pubkeys: Vec::new(),
                 },
                 coin.block_time.unwrap_or(now),
+                coin.block_height,
+                coin.block_time,
             ));
         }
         if let Some(derived) = derived {
@@ -889,19 +1013,35 @@ fn migrate_v10_to_v11(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbErr
         }
     }
 
-    // Scripts sharing a disclosed key with a spent one.
-    let disclosed: HashMap<[u8; 32], bitcoin::Txid> = exposures
-        .iter()
-        .flat_map(|(exposure, _)| {
-            exposure
-                .pubkeys
-                .iter()
-                .map(move |pk| (*pk, exposure.first_exposed_txid))
-        })
-        .collect();
+    // Order backfill candidates by earliest known disclosure (height, time, txid, script)
+    // so first-record-wins triggers keep the earliest known spend instead of deposit order
+    // (Inline #11).
+    exposures.sort_by(|(a, _, a_h, a_t), (b, _, b_h, b_t)| {
+        (
+            a_h.unwrap_or(i32::MAX),
+            a_t.unwrap_or(u32::MAX),
+            a.first_exposed_txid,
+            &a.script_pubkey,
+        )
+            .cmp(&(
+                b_h.unwrap_or(i32::MAX),
+                b_t.unwrap_or(u32::MAX),
+                b.first_exposed_txid,
+                &b.script_pubkey,
+            ))
+    });
+
+    // Scripts sharing a disclosed key with a spent one. Use first-wins insertion in
+    // the exact same earliest-first order as the SQLite key ledger (Inline #12).
+    let mut disclosed: HashMap<[u8; 32], bitcoin::Txid> = HashMap::new();
+    for (exposure, _, _, _) in &exposures {
+        for pk in &exposure.pubkeys {
+            disclosed.entry(*pk).or_insert(exposure.first_exposed_txid);
+        }
+    }
     let mut recorded: HashSet<bitcoin::ScriptBuf> = exposures
         .iter()
-        .map(|(exposure, _)| exposure.script_pubkey.clone())
+        .map(|(exposure, _, _, _)| exposure.script_pubkey.clone())
         .collect();
     let mut shared = Vec::new();
     for (coin, derived) in derived_coins {
@@ -928,7 +1068,10 @@ fn migrate_v10_to_v11(conn: &mut rusqlite::Connection) -> Result<(), SqliteDbErr
     if unresolved > 0 {
         tx.execute("UPDATE exposure_scan SET backfill_complete = 0", [])?;
     }
-    for (exposure, exposed_at) in exposures.iter().chain(shared.iter()) {
+    for (exposure, exposed_at, _, _) in exposures.iter() {
+        insert_exposure(&tx, exposure, *exposed_at)?;
+    }
+    for (exposure, exposed_at) in shared.iter() {
         insert_exposure(&tx, exposure, *exposed_at)?;
     }
     tx.execute("UPDATE version SET version = 11", [])?;

@@ -1,0 +1,41 @@
+name: Load build settings
+description: >-
+  Validate contrib/release/build.env and export its settings to later steps of
+  the job. That file is the single source of truth for the build settings CI
+  compiles into COINCUBE Desktop (API URL and passkey flags); they used to be
+  repository Actions variables, which nobody outside the repository can see.
+inputs:
+  root:
+    description: >-
+      Checkout whose contrib/release/build.env is loaded. If it has none (a
+      commit older than the file), the copy beside this action is loaded
+      instead, with a warning.
+    required: false
+    default: .
+runs:
+  using: composite
+  steps:
+    - name: Export contrib/release/build.env
+      shell: bash
+      env:
+        ROOT: ${{ inputs.root }}
+      run: |
+        # windows-latest's Git Bash may resolve `python3` to a Store alias
+        # stub that cannot run, so take the first interpreter that does.
+        py=
+        for candidate in python3 python; do
+          if command -v "$candidate" >/dev/null && "$candidate" -c 'import sys' 2>/dev/null; then
+            py=$candidate
+            break
+          fi
+        done
+        [ -n "$py" ] || { echo "::error::no working python on PATH"; exit 1; }
+        # This action's own checkout: the tree itself, or a workflow-revision
+        # checkout such as main.yml's .ci-build-env.
+        own="$GITHUB_ACTION_PATH/../../.."
+        file="$ROOT/contrib/release/build.env"
+        if [ ! -f "$file" ]; then
+          echo "::warning::$ROOT has no contrib/release/build.env (the commit predates it); loading this workflow revision's copy"
+          file="$own/contrib/release/build.env"
+        fi
+        "$py" "$own/contrib/release/load_build_env.py" --file "$file" --github-env

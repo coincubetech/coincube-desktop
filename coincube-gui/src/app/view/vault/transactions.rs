@@ -21,7 +21,6 @@ use coincube_ui::{
     widget::{action::Action, Button, Column, Container, Element, Row},
 };
 
-use crate::chain::ChainIdExt;
 use crate::{
     app::{
         cache::Cache,
@@ -229,7 +228,7 @@ fn tx_list_view(
         amount,
         sign,
         bitcoin_unit,
-        bitcoin_unit.label_for(chain.ticker()),
+        bitcoin_unit.label_for(crate::chain::active_ticker(chain)),
         fiat_converter,
         mask_amounts,
     );
@@ -692,7 +691,7 @@ fn history_amount_summary<'a>(
                     display_amount,
                     H1_SIZE,
                     bitcoin_unit,
-                    bitcoin_unit.label_for(cache.chain().ticker()),
+                    bitcoin_unit.label_for(crate::chain::active_ticker(cache.chain())),
                 )
             }))
             .push(
@@ -725,7 +724,7 @@ fn history_amount_summary<'a>(
                             &fee_amount,
                             H3_SIZE,
                             bitcoin_unit,
-                            bitcoin_unit.label_for(cache.chain().ticker()),
+                            bitcoin_unit.label_for(crate::chain::active_ticker(cache.chain())),
                         )
                     })
                     .push(text(" ").size(H3_SIZE))
@@ -751,7 +750,7 @@ fn history_io<'a>(
     labels_editing: &'a HashMap<String, form::Value<String>>,
     bitcoin_unit: BitcoinDisplayUnit,
 ) -> Column<'a, Message> {
-    let unit_text = bitcoin_unit.label_for(cache.chain().ticker());
+    let unit_text = bitcoin_unit.label_for(crate::chain::active_ticker(cache.chain()));
     Column::new()
         .spacing(20)
         // We do not need to display inputs for external incoming transactions
@@ -1271,6 +1270,120 @@ mod rbf_view_tests {
             // The amount and the miner fee both carry the ticker.
             assert!(exact(&detail, ticker) >= 2, "{chain:?}: {:?}", detail.text);
             assert_eq!(exact(&detail, other), 0, "{chain:?}: {:?}", detail.text);
+        }
+    }
+
+    /// History names the worldview's coin and ticker on the row and the
+    /// detail: Luke calls a Blake2b Vault's coin Bitcoin (XBT), Suitcoiner
+    /// calls it LukeCoin (BTCB2), and Luke calls SHA-256 coins Spamcoin.
+    #[test]
+    fn history_follows_the_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Suitcoiner};
+        use crate::chain::ChainId::{Bitcoin, BitcoinBlake2b};
+        let sent = synthetic_history(false, false, true);
+        let received = synthetic_history(true, false, true);
+        for (chain, mode, tx, title, ticker, absent) in [
+            (
+                BitcoinBlake2b,
+                Luke,
+                &sent,
+                "Sent Bitcoin",
+                "XBT",
+                ["BTCB2", "Sent Bitcoin Blake2b"],
+            ),
+            (
+                BitcoinBlake2b,
+                Suitcoiner,
+                &sent,
+                "Sent LukeCoin",
+                "BTCB2",
+                ["XBT", "Sent Bitcoin Blake2b"],
+            ),
+            (
+                BitcoinBlake2b,
+                Suitcoiner,
+                &received,
+                "Received LukeCoin",
+                "BTCB2",
+                ["XBT", "Received Bitcoin Blake2b"],
+            ),
+            (
+                Bitcoin,
+                Luke,
+                &received,
+                "Received Spamcoin",
+                "BTC",
+                ["XBT", "Received Bitcoin"],
+            ),
+        ] {
+            let cache = Cache {
+                has_vault: true,
+                fiat_chain: chain,
+                balance_privacy: Some(crate::app::state::preferences::BalancePrivacyChrome {
+                    privacy: crate::app::state::preferences::BalancePrivacy::Shown,
+                    busy: false,
+                    interactive: false,
+                }),
+                ..Cache::default()
+            };
+            let menu = Menu::Vault(VaultSubMenu::Transactions(None));
+            let editing = HashMap::new();
+            let (row, detail) = coincube_ui::worldview_copy::render_in(mode, || {
+                (
+                    capture::inspect_full_window(
+                        "vault-row-worldview",
+                        tx_list_view(
+                            7,
+                            tx,
+                            cache.chain(),
+                            false,
+                            BitcoinDisplayUnit::BTC,
+                            None,
+                            true,
+                            false,
+                        ),
+                        (1440, 1000),
+                        "dark",
+                        theme::Theme::dark(),
+                    ),
+                    capture::inspect_full_window(
+                        "vault-detail-worldview",
+                        transaction_detail_view(
+                            &menu,
+                            &cache,
+                            tx,
+                            &editing,
+                            BitcoinDisplayUnit::BTC,
+                            true,
+                        ),
+                        (1440, 1000),
+                        "dark",
+                        theme::Theme::dark(),
+                    ),
+                )
+            });
+            let exact =
+                |i: &capture::Inspection, w: &str| i.text.iter().filter(|(v, _)| v == w).count();
+            for shown in [&row, &detail] {
+                assert!(
+                    exact(shown, title) > 0,
+                    "{chain:?} {mode:?}: {:?}",
+                    shown.text
+                );
+                assert!(
+                    exact(shown, ticker) > 0,
+                    "{chain:?} {mode:?}: {:?}",
+                    shown.text
+                );
+                for word in absent {
+                    assert_eq!(
+                        exact(shown, word),
+                        0,
+                        "{chain:?} {mode:?} {word}: {:?}",
+                        shown.text
+                    );
+                }
+            }
         }
     }
 

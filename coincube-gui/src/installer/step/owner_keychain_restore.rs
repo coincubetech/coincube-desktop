@@ -20,8 +20,10 @@
 use crate::installer::context::RestoreSource;
 use coincube_ui::widget::Element;
 use iced::Task;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
+use crate::services::connect::crypto::{recovery_transport_code, VerificationCode};
 use crate::{
     hw::HardwareWallets,
     installer::{
@@ -39,7 +41,9 @@ use crate::{
             client::resolve_connect_grpc_url,
             grpc::{create_channel, interceptor::AuthInterceptor, session::GrpcSessionClient},
         },
-        inheritance::{heir::decrypt_envelopes_raw, ArtifactKind},
+        inheritance::{
+            heir::decrypt_envelopes_raw_with, transport_keypair, ArtifactKind, TransportKeypair,
+        },
         recovery::{
             fetch_owner_recovery_envelope, parse_wallet_descriptor_blob,
             OwnerKeychainRecoveryError, RecoveredWalletBlob, SeedBlob, BLOB_VERSION,
@@ -105,15 +109,24 @@ pub struct OwnerKeychainRestoreStep {
     cube_id: u64,
     /// Authenticated Connect REST client, pulled from `Context` on first load.
     client: Option<CoincubeClient>,
+    /// This recovery's transport keypair, made when the step is, so its
+    /// verification code can be shown while the phone is asked to approve
+    /// (CDSK-79 D2). In memory only.
+    transport: Arc<TransportKeypair>,
+    /// [`recovery_transport_code`] of `transport`'s public key.
+    code: VerificationCode,
     phase: Phase,
 }
 
 impl OwnerKeychainRestoreStep {
     pub fn new(scope: RestoreScope, cube_id: u64) -> Self {
+        let transport = transport_keypair();
         Self {
             scope,
             cube_id,
             client: None,
+            code: recovery_transport_code(&transport.public_key()),
+            transport: Arc::new(transport),
             phase: Phase::Decrypting,
         }
     }
@@ -122,7 +135,11 @@ impl OwnerKeychainRestoreStep {
     /// envelope via the owner's Keychain, return the opened blobs. All errors are
     /// mapped to display-safe strings (gate failures via
     /// [`OwnerKeychainRecoveryError`], which neutralises the duress 423).
-    fn decrypt_task(client: CoincubeClient, cube_id: u64) -> Task<Message> {
+    fn decrypt_task(
+        client: CoincubeClient,
+        cube_id: u64,
+        transport: Arc<TransportKeypair>,
+    ) -> Task<Message> {
         Task::perform(
             async move {
                 let wires = fetch_owner_recovery_envelope(&client, cube_id)
@@ -142,7 +159,7 @@ impl OwnerKeychainRestoreStep {
                     .await
                     .map_err(|e| format!("Couldn't reach Connect: {}", e))?;
                 let mut grpc = GrpcSessionClient::new(channel, AuthInterceptor::new(&token));
-                let raw = decrypt_envelopes_raw(&mut grpc, cube_id, &wires)
+                let raw = decrypt_envelopes_raw_with(&mut grpc, cube_id, &wires, &transport)
                     .await
                     .map_err(|e| e.to_string())?;
                 parse_owner_artifacts(raw)
@@ -176,7 +193,9 @@ impl Step for OwnerKeychainRestoreStep {
             return Task::none();
         }
         match &self.client {
-            Some(client) => Self::decrypt_task(client.clone(), self.cube_id),
+            Some(client) => {
+                Self::decrypt_task(client.clone(), self.cube_id, self.transport.clone())
+            }
             None => Task::done(Message::OwnerKeychainRestore(
                 OwnerKeychainRestoreMsg::DecryptResult(Err(
                     "Sign in to your account to recover this Cube.".to_string(),
@@ -292,7 +311,7 @@ impl Step for OwnerKeychainRestoreStep {
         true
     }
 
-    fn revert(&self, ctx: &mut Context) {
+    fn revert(&mut self, ctx: &mut Context) {
         if matches!(self.scope, RestoreScope::Full) {
             ctx.recovered_signer = None;
             // Drop the original Cube identity stamped in `apply` (Full scope
@@ -318,10 +337,11 @@ impl Step for OwnerKeychainRestoreStep {
                 true,
                 false,
                 None,
-                Some(
-                    "Recovering this Cube — approve the decryption on your phone when prompted…"
-                        .to_string(),
-                ),
+                Some(format!(
+                    "Recovering this Cube — approve the decryption on your phone when prompted. \
+                     Approve only if your phone shows this verification code: {}",
+                    self.code
+                )),
             ),
             Phase::Error { message } => view::install_titled(
                 "Approve on your phone",

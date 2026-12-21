@@ -688,6 +688,53 @@ impl Panels {
             }
         }
     }
+
+    fn settings_panel_for_menu(&self, menu: &Menu) -> Option<&dyn State> {
+        if let Some(panel) = self
+            .imported_bitcoin
+            .as_ref()
+            .filter(|panel| panel.handles_route(menu))
+        {
+            return Some(panel.as_ref());
+        }
+        match menu {
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_)) => {
+                Some(&self.global_settings as &dyn State)
+            }
+            Menu::Spark(crate::app::menu::SparkSubMenu::Settings(_)) => {
+                Some(&self.spark_settings as &dyn State)
+            }
+            Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_)) => {
+                self.vault_settings.as_ref().map(|v| v as &dyn State)
+            }
+            _ => None,
+        }
+    }
+
+    fn settings_panel_for_menu_mut(&mut self, menu: &Menu) -> Option<&mut dyn State> {
+        if self
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(menu))
+        {
+            return self
+                .imported_bitcoin
+                .as_mut()
+                .map(|panel| panel.as_mut() as &mut dyn State);
+        }
+        match menu {
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_)) => {
+                Some(&mut self.global_settings as &mut dyn State)
+            }
+            Menu::Spark(crate::app::menu::SparkSubMenu::Settings(_)) => {
+                Some(&mut self.spark_settings as &mut dyn State)
+            }
+            Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_)) => {
+                self.vault_settings.as_mut().map(|v| v as &mut dyn State)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Interval between bitcoind sync progress polls (in seconds).
@@ -742,6 +789,9 @@ pub struct App {
     /// unoptimised builds give every temporary its own stack slot, so the
     /// function's frame alone approached the 2 MiB test-thread stack.
     panels: Box<Panels>,
+    /// The Cube/Spark/Vault settings section currently shown in the unified
+    /// Settings sheet, while `panels.current` remains on the background page.
+    settings_sheet_menu: Option<Menu>,
     /// Toasts, oldest first: id, expiry deadline, tone, content. The
     /// deadline is set only while the toast is on screen (see
     /// `arm_toast_timers`). The tone is kept rather than a `log::Level`, so a
@@ -4055,12 +4105,48 @@ impl App {
     /// Identifies a harmless shell dismissal for the GUI's sole Escape
     /// dispatcher. This does not handle the key or mutate the App.
     pub fn shell_escape_intent(&self) -> Option<view::Message> {
-        view::nav::shell::escape_intent(view::nav::shell::ShellState {
+        if let Some(intent) = view::nav::shell::escape_intent(view::nav::shell::ShellState {
             switcher_open: self.cache.cube_switcher_open,
             connect_open: self.cache.connect_panel_open,
             lock_confirmation: self.cache.cube_lock_confirmation,
             backup_attention: None,
-        })
+        }) {
+            return Some(intent);
+        }
+        self.current_page_settings_escape_intent()
+    }
+
+    /// Cancels an open inline confirmation when one of the legacy full-page
+    /// settings routes is mounted directly in `App::view` (with the Settings
+    /// sheet closed).
+    fn current_page_settings_escape_intent(&self) -> Option<view::Message> {
+        let imported_handles = self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(&self.panels.current));
+        match &self.panels.current {
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(menu::SettingsOption::Node)))
+                if !imported_handles =>
+            {
+                self.panels
+                    .vault_settings
+                    .as_ref()
+                    .and_then(|v| v.node_escape_confirm_intent())
+            }
+            Menu::Spark(menu::SparkSubMenu::Settings(
+                Some(menu::SparkSettingsOption::General) | None,
+            )) => self.panels.spark_settings.is_confirming_off().then_some(
+                view::Message::SparkSettings(view::SparkSettingsMessage::AutoConvertOffCancelled),
+            ),
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::AiAccess)) => {
+                (self.cache.ai_access_enabled() && self.local_mcp.pending_revoke().is_some())
+                    .then_some(view::Message::LocalMcp(
+                        local_mcp::Message::CancelRevokePair,
+                    ))
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4589,6 +4675,7 @@ impl App {
         let mut app = Self {
             transfer_destination: None,
             panels: Box::new(panels),
+            settings_sheet_menu: None,
             cache: cache_with_vault,
             daemon: Some(daemon),
             wallet: Some(wallet),
@@ -4902,6 +4989,7 @@ impl App {
             Self {
                 transfer_destination: None,
                 panels: Box::new(panels),
+                settings_sheet_menu: None,
                 cache,
                 daemon: None,
                 wallet: None,
@@ -6581,6 +6669,14 @@ impl App {
             {
                 // Leaving a panel for the imported wallet's route interrupts
                 // it like any other route change (Transfer locks another Cube).
+                if matches!(
+                    self.panels.current,
+                    Menu::Cube(menu::CubeSubMenu::Settings(
+                        menu::CubeSettingsOption::AiAccess
+                    ))
+                ) {
+                    self.local_mcp.cancel_pending_revoke();
+                }
                 if let Some(panel) = self.panels.current_mut() {
                     panel.interrupt();
                 }
@@ -6617,6 +6713,15 @@ impl App {
         if self.cache.chain().is_blake2b() && matches!(menu, Menu::Spark(_) | Menu::Marketplace(_))
         {
             return Task::none();
+        }
+        if matches!(
+            self.panels.current,
+            Menu::Cube(menu::CubeSubMenu::Settings(
+                menu::CubeSettingsOption::AiAccess
+            ))
+        ) && self.panels.current != menu
+        {
+            self.local_mcp.cancel_pending_revoke();
         }
         if let Some(panel) = self.panels.current_mut() {
             panel.interrupt();
@@ -6756,6 +6861,31 @@ impl App {
             .unwrap_or(&self.panels.global_home)
             .subscription();
         subscriptions.push(current_subscription);
+        if let Some(sheet_menu) = &self.settings_sheet_menu {
+            let handled_by_imported = self
+                .panels
+                .imported_bitcoin
+                .as_ref()
+                .is_some_and(|panel| panel.handles_route(sheet_menu));
+            let same_panel_as_current = matches!(
+                (&self.panels.current, sheet_menu),
+                (
+                    Menu::Cube(menu::CubeSubMenu::Settings(_)),
+                    Menu::Cube(menu::CubeSubMenu::Settings(_)),
+                ) | (
+                    Menu::Spark(menu::SparkSubMenu::Settings(_)),
+                    Menu::Spark(menu::SparkSubMenu::Settings(_)),
+                ) | (
+                    Menu::Vault(menu::VaultSubMenu::Settings(_)),
+                    Menu::Vault(menu::VaultSubMenu::Settings(_)),
+                )
+            );
+            if !handled_by_imported && !same_panel_as_current {
+                if let Some(panel) = self.panels.settings_panel_for_menu(sheet_menu) {
+                    subscriptions.push(panel.subscription());
+                }
+            }
+        }
         subscriptions.extend(self.panels.global_home.spark_load_poll());
 
         if let Some(imported) = self.panels.imported_bitcoin.as_ref() {
@@ -6843,6 +6973,7 @@ impl App {
 
     fn stop_with(&mut self, in_background: bool) {
         info!("Close requested");
+        self.cancel_own_screen_flow();
         if let Some(mut destination) = self.transfer_destination.take() {
             destination.revoke();
         }
@@ -7060,11 +7191,27 @@ impl App {
 
         let tick = std::time::Instant::now();
         let mut tasks = if let Some(daemon) = &self.daemon {
-            if let Some(panel) = self.panels.current_mut() {
+            let mut panel_tasks = if let Some(panel) = self.panels.current_mut() {
                 vec![panel.update(Some(daemon.clone()), &self.cache, Message::Tick)]
             } else {
                 vec![]
+            };
+            if matches!(
+                self.settings_sheet_menu,
+                Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+            ) && !matches!(
+                self.panels.current,
+                Menu::Vault(menu::VaultSubMenu::Settings(_))
+            ) {
+                if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                    panel_tasks.push(vault_settings.update(
+                        Some(daemon.clone()),
+                        &self.cache,
+                        Message::Tick,
+                    ));
+                }
             }
+            panel_tasks
         } else {
             vec![]
         };
@@ -7102,6 +7249,12 @@ impl App {
         if let Some(panel) = self.panels.split_hub.as_mut() {
             panel.drop_stale_error(&self.cache);
         }
+        // The Recovery Kit row's Connect copy reads the plan as it is now,
+        // also when the plan loads after the kit's status did (CDSK-13).
+        self.panels.global_settings.recovery_kit.plan_kit_limit =
+            self.panels.connect.account.connect_kit_limit();
+        self.panels.global_settings.recovery_kit.plan_fetch_failed =
+            self.panels.connect.account.plan_fetch_failed();
         task
     }
 
@@ -7694,14 +7847,18 @@ impl App {
         // panel's, so the Node section was never installed. Install it as
         // the route passes back, once: a normal poll must not reset an
         // edit in progress.
-        if !was_ready
-            && matches!(
-                self.panels.current,
-                Menu::Vault(menu::VaultSubMenu::Settings(Some(
-                    menu::SettingsOption::Node
-                )))
-            )
-        {
+        let on_node_route = matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Node
+            )))
+        ) || matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Node
+            ))))
+        );
+        if !was_ready && on_node_route {
             if let Some(settings) = self.panels.vault_settings.as_mut() {
                 tasks.push(settings.update(
                     Some(daemon.clone()),
@@ -8023,21 +8180,37 @@ impl App {
         );
         // Forward to the current panel; batch the nudge and the
         // has_vault re-report in when present.
+        let mut all_tasks = Vec::new();
         if let (Some(daemon), Some(panel)) = (self.daemon.clone(), self.panels.current_mut()) {
-            let panel_task = panel.update(
+            all_tasks.push(panel.update(
                 Some(daemon),
                 &self.cache,
-                Message::WalletUpdated(Ok(wallet)),
-            );
-            return match nudge_task {
-                Some(nudge) => Task::batch([panel_task, nudge, report_task, vault_fp_task]),
-                None => Task::batch([panel_task, report_task, vault_fp_task]),
-            };
+                Message::WalletUpdated(Ok(wallet.clone())),
+            ));
         }
-        match nudge_task {
-            Some(nudge) => Task::batch([nudge, report_task, vault_fp_task]),
-            None => Task::batch([report_task, vault_fp_task]),
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+        ) && !matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(_))
+        ) {
+            if let (Some(daemon), Some(vault_settings)) =
+                (self.daemon.clone(), self.panels.vault_settings.as_mut())
+            {
+                all_tasks.push(vault_settings.update(
+                    Some(daemon),
+                    &self.cache,
+                    Message::WalletUpdated(Ok(wallet)),
+                ));
+            }
         }
+        if let Some(nudge) = nudge_task {
+            all_tasks.push(nudge);
+        }
+        all_tasks.push(report_task);
+        all_tasks.push(vault_fp_task);
+        Task::batch(all_tasks)
     }
 
     fn route_wallet_updated(&mut self, wallet: Arc<Wallet>) -> Task<Message> {
@@ -8070,15 +8243,31 @@ impl App {
         // Forward the message to the current panel, with or without
         // a daemon: a Register dialog waiting on this result must
         // finish even while the daemon is restarting.
+        let mut tasks = Vec::new();
         if let Some(panel) = self.panels.current_mut() {
-            let panel_task = panel.update(
+            tasks.push(panel.update(
                 self.daemon.clone(),
                 &self.cache,
-                Message::WalletUpdated(Ok(wallet)),
-            );
-            return Task::batch([panel_task, vault_fp_task]);
+                Message::WalletUpdated(Ok(wallet.clone())),
+            ));
         }
-        vault_fp_task
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+        ) && !matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(_))
+        ) {
+            if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                tasks.push(vault_settings.update(
+                    self.daemon.clone(),
+                    &self.cache,
+                    Message::WalletUpdated(Ok(wallet)),
+                ));
+            }
+        }
+        tasks.push(vault_fp_task);
+        Task::batch(tasks)
     }
 
     fn capture_connect_auth_snapshots(&mut self, msg: &Message) {
@@ -8302,6 +8491,10 @@ impl App {
         // other Cube they are already at rest.
         self.cache.signer_pipeline_start = cache::SignerPipelineStart::Idle;
         self.served_session = ServedSession::NotSaved;
+        self.panels
+            .global_settings
+            .recovery_kit
+            .clear_connect_slot_state();
     }
 
     fn sync_connect_stream_after_auth(&mut self, was_authenticated: bool) {
@@ -8349,6 +8542,10 @@ impl App {
         let needs_new_arc = self.connect_email.as_deref() != Some(login.user.email.as_str())
             || self.connect_auth.is_none();
         if needs_new_arc {
+            self.panels
+                .global_settings
+                .recovery_kit
+                .clear_connect_slot_state();
             self.connect_stream_config = None;
             self.cache.connect_grpc_url = None;
             self.cache.connect_base_url = None;
@@ -8418,36 +8615,48 @@ impl App {
         }
     }
 
-    fn route_connect_panel_message(&mut self, msg: Message) -> Task<Message> {
-        let mut committed_login = None;
-        if let Message::View(view::Message::ConnectAccount(
+    fn current_connect_login_commit(
+        &self,
+        msg: &Message,
+    ) -> Result<Option<(crate::services::coincube::LoginResponse, bool)>, u64> {
+        let Message::View(view::Message::ConnectAccount(
             view::ConnectAccountMessage::AuthCommitAccepted {
                 login,
                 epoch,
                 refreshed,
             },
-        )) = &msg
-        {
-            let network_dir = self
-                .cache
-                .datadir_path
-                .network_directory(self.cache.chain());
-            let still_current =
-                crate::services::connect::client::cache::ConnectCache::from_file(&network_dir)
-                    .ok()
-                    .and_then(|cache| cache.active_account().cloned())
-                    .is_some_and(|account| {
+        )) = msg
+        else {
+            return Ok(None);
+        };
+        let network_dir = self
+            .cache
+            .datadir_path
+            .network_directory(self.cache.chain());
+        let still_current =
+            crate::services::connect::client::cache::ConnectCache::from_file(&network_dir)
+                .is_ok_and(|cache| {
+                    cache.active_account().is_some_and(|account| {
                         account.email == login.user.email
                             && account.tokens.access_token == login.token
                             && account.tokens.refresh_token == login.refresh_token
-                    });
-            if !still_current {
+                    })
+                });
+        if !still_current {
+            return Err(*epoch);
+        }
+        Ok(Some((login.clone(), *refreshed)))
+    }
+
+    fn route_connect_panel_message(&mut self, msg: Message) -> Task<Message> {
+        let committed_login = match self.current_connect_login_commit(&msg) {
+            Ok(login) => login,
+            Err(epoch) => {
                 return Task::done(Message::View(view::Message::ConnectAccount(
-                    view::ConnectAccountMessage::AuthCommitRejected { epoch: *epoch },
+                    view::ConnectAccountMessage::AuthCommitRejected { epoch },
                 )));
             }
-            committed_login = Some((login.clone(), *refreshed));
-        }
+        };
         // A local fork Cube's account panel is an ordinary one, except
         // while it still holds the session the Cube was opened with
         // (`fork_connect_client`). Resetting that here, before the
@@ -8459,7 +8668,7 @@ impl App {
         // so `clear_session` treats the saved sign-in as this Cube's and
         // deletes it. Left in opening-session mode it would keep the keyring
         // entry, and the next `Init` or launch would sign the user back in.
-        let signing_out = matches!(
+        let explicit_logout = matches!(
             &msg,
             Message::View(view::Message::ConnectAccount(
                 view::ConnectAccountMessage::LogOut
@@ -8472,19 +8681,12 @@ impl App {
         // `update_dispatch` then blocks.
         if self.cache.chain().is_blake2b()
             && !self.cache.connect_served
-            && (self.fork_connect_client.is_none() || signing_out)
+            && (self.fork_connect_client.is_none() || explicit_logout)
         {
             self.panels.connect.account.use_local_backend();
         }
         let was_authenticated = self.cache.connect_authenticated;
         let previous_server_cube_id = self.panels.connect.cube.server_cube_id;
-        let explicit_logout = matches!(
-            &msg,
-            Message::View(view::Message::ConnectAccount(
-                view::ConnectAccountMessage::LogOut
-                    | view::ConnectAccountMessage::SessionRevokedLogOut
-            ))
-        );
         // The two completions that establish a session in this tab —
         // a login or refresh result, and the user it loads — carry the
         // authentication epoch of the operation that produced them.
@@ -8881,6 +9083,9 @@ impl App {
         let is_global_settings_current = matches!(
             &self.panels.current,
             Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_))
+        ) || matches!(
+            &self.settings_sheet_menu,
+            Some(Menu::Cube(crate::app::menu::CubeSubMenu::Settings(_)))
         );
         let mut commands = vec![self.panels.global_settings.update(
             self.daemon.clone(),
@@ -8900,6 +9105,9 @@ impl App {
             let is_vault_settings_current = matches!(
                 current,
                 Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_))
+            ) || matches!(
+                &self.settings_sheet_menu,
+                Some(Menu::Vault(crate::app::menu::VaultSubMenu::Settings(_)))
             );
             let is_spend_current =
                 matches!(current, Menu::Vault(crate::app::menu::VaultSubMenu::Send));
@@ -9939,7 +10147,18 @@ impl App {
                     view::NodeSettingsMessage::SwitchToConnectFastPath(view::ConnectJwt::new(jwt)),
                 ),
             ));
-            if let (Some(daemon), Some(panel)) = (self.daemon.clone(), self.panels.current_mut()) {
+            if matches!(
+                self.settings_sheet_menu,
+                Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+            ) {
+                if let (Some(daemon), Some(panel)) =
+                    (self.daemon.clone(), self.panels.vault_settings.as_mut())
+                {
+                    return panel.update(Some(daemon), &self.cache, routed);
+                }
+            } else if let (Some(daemon), Some(panel)) =
+                (self.daemon.clone(), self.panels.current_mut())
+            {
                 return panel.update(Some(daemon), &self.cache, routed);
             }
         } else {
@@ -10345,6 +10564,16 @@ impl App {
             | Message::DeviceRegistered { .. })
                 if self.panels.imported_holds_route() =>
             {
+                if matches!(msg, Message::DeviceRegistered { .. })
+                    && matches!(
+                        self.settings_sheet_menu,
+                        Some(Menu::Vault(menu::VaultSubMenu::Settings(_)))
+                    )
+                {
+                    if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                        return vault_settings.update(self.daemon.clone(), &self.cache, msg);
+                    }
+                }
                 let daemon = self.daemon.clone();
                 let delivers = daemon.is_some() || matches!(msg, Message::DeviceRegistered { .. });
                 if let (true, Some(panel)) = (delivers, self.panels.route_panel_mut()) {
@@ -10377,6 +10606,40 @@ impl App {
             }
 
             msg => {
+                if let Some(sheet_menu) = self.settings_sheet_menu.clone() {
+                    let for_settings_sheet = match &sheet_menu {
+                        Menu::Cube(menu::CubeSubMenu::Settings(_)) => matches!(
+                            &msg,
+                            Message::View(view::Message::Settings(_))
+                                | Message::SettingsSaveFailed(_)
+                                | Message::Fiat(_)
+                        ),
+                        Menu::Spark(menu::SparkSubMenu::Settings(_)) => {
+                            matches!(&msg, Message::View(view::Message::SparkSettings(_)))
+                        }
+                        Menu::Vault(menu::VaultSubMenu::Settings(_)) => matches!(
+                            &msg,
+                            Message::View(
+                                view::Message::Settings(_)
+                                    | view::Message::ImportExport(_)
+                                    | view::Message::Close
+                                    | view::Message::SelectHardwareWallet(_)
+                                    | view::Message::Reload
+                            ) | Message::HardwareWallets(_)
+                                | Message::DeviceRegistered { .. }
+                                | Message::WalletUpdated(_)
+                                | Message::DaemonConfigLoaded(_)
+                                | Message::StartRescan(_)
+                                | Message::Info(_)
+                        ),
+                        _ => false,
+                    };
+                    if for_settings_sheet {
+                        if let Some(panel) = self.panels.settings_panel_for_menu_mut(&sheet_menu) {
+                            return panel.update(self.daemon.clone(), &self.cache, msg);
+                        }
+                    }
+                }
                 if let (Some(daemon), Some(panel)) =
                     (self.daemon.clone(), self.panels.current_mut())
                 {
@@ -10702,6 +10965,9 @@ impl App {
                 // to switch tabs (and possibly poke around this one)
                 // while it's in flight — the flag is consumed on the
                 // auth-success edge a few branches below, or on logout.
+                if self.active_own_screen_flow().is_some() {
+                    self.cancel_own_screen_flow();
+                }
                 let close_task = self
                     .panels
                     .current_mut()
@@ -10713,7 +10979,10 @@ impl App {
                 let nickname_task = self.save_pending_spark_nickname(&menu);
                 return Task::batch([close_task, nickname_task, self.set_current_panel(menu)]);
             }
-            Message::View(view::Message::Close) if self.activity_detail_back_applies() => {
+            Message::View(view::Message::Close)
+                if self.activity_detail_back_applies()
+                    && self.active_own_screen_flow().is_none() =>
+            {
                 return self.route_activity_detail_back();
             }
             // Activity's own results and intents reach it from any route: the
@@ -11262,12 +11531,16 @@ impl App {
     /// it, so the field's "saved when you leave" holds without delaying the
     /// lock.
     pub fn spark_nickname_flush(&self) -> Option<SparkNicknameWrite> {
-        let on_balances = matches!(
-            self.panels.current,
-            Menu::Spark(menu::SparkSubMenu::Settings(
-                None | Some(menu::SparkSettingsOption::General)
-            ))
-        );
+        let is_balances = |route: &Menu| {
+            matches!(
+                route,
+                Menu::Spark(menu::SparkSubMenu::Settings(
+                    None | Some(menu::SparkSettingsOption::General)
+                ))
+            )
+        };
+        let on_balances = is_balances(&self.panels.current)
+            || self.settings_sheet_menu.as_ref().is_some_and(is_balances);
         let typed = on_balances
             .then(|| {
                 self.panels
@@ -11293,9 +11566,13 @@ impl App {
     /// feature UI; the user signs in, then the page re-renders with the
     /// real form.
     fn connect_settings_content(&self) -> Option<Element<'_, view::Message>> {
+        self.connect_settings_content_for(&self.panels.current)
+    }
+
+    fn connect_settings_content_for(&self, menu: &Menu) -> Option<Element<'_, view::Message>> {
         use crate::app::view::connect::sign_in_prompt;
         let authenticated = self.panels.connect.account.is_authenticated();
-        match &self.panels.current {
+        match menu {
             Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::AiAccess))
                 if self.cache.ai_access_enabled() =>
             {
@@ -11480,8 +11757,55 @@ impl App {
         if let Some(panel) = journey {
             // Import or restore holds the window from the imported wallet's
             // Source step until the user leaves Done.
-            panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some())
-        } else if self.cache.ai_access_enabled()
+            return panel.journey_view(&self.cache, self.cube_settings.passkey_metadata.is_some());
+        }
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Cube(menu::CubeSubMenu::Settings(
+                menu::CubeSettingsOption::Recovery
+            )))
+        ) {
+            if let Some(flow_view) = self.panels.global_settings.own_screen_view(&self.cache) {
+                return view::replacement_page(
+                    &self.panels.current,
+                    &self.cache,
+                    coincube_ui::widget::Column::new()
+                        .spacing(20)
+                        .push(flow_view),
+                );
+            }
+        }
+        let base = self.active_panel_base_view();
+        let base_is_vault_settings = matches!(
+            self.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Settings(opt))
+                if opt != Some(menu::SettingsOption::Connections)
+        ) && !self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(&self.panels.current));
+        if matches!(
+            self.settings_sheet_menu,
+            Some(Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport
+            ))))
+        ) && !base_is_vault_settings
+        {
+            if let Some(vault_settings) = self
+                .panels
+                .vault_settings
+                .as_ref()
+                .filter(|v| v.active_own_screen_flow().is_some())
+            {
+                return vault_settings.wrap_own_screen_overlay(base);
+            }
+        }
+        base
+    }
+
+    fn active_panel_base_view(&self) -> Element<'_, view::Message> {
+        if self.cache.ai_access_enabled()
             && matches!(
                 self.panels.current,
                 Menu::Cube(menu::CubeSubMenu::Settings(
@@ -11628,27 +11952,497 @@ impl App {
         }
     }
 
+    pub(crate) fn settings_capabilities(&self) -> crate::gui::settings_sheet::CubeCapabilities {
+        let has_vault = self.cache.has_vault || self.cache.has_imported_bitcoin;
+        crate::gui::settings_sheet::CubeCapabilities {
+            spark_available: features::spark(self.cache.chain()).is_available(),
+            has_vault,
+            has_mobile_key: has_vault
+                && !self.cache.has_imported_bitcoin
+                && !self.cache.vault_lacks_keychain_key,
+            ai_access_enabled: self.cache.ai_access_enabled(),
+            members_enabled: crate::feature_flags::CUBE_MEMBERS_UI_ENABLED,
+        }
+    }
+
+    pub(crate) fn settings_sheet_target_for_menu(
+        menu: &Menu,
+    ) -> Option<(
+        crate::gui::settings_sheet::Area,
+        crate::gui::settings_sheet::Section,
+    )> {
+        use crate::gui::settings_sheet::{Area, Section};
+        match menu {
+            Menu::Cube(menu::CubeSubMenu::Settings(option)) => match option {
+                menu::CubeSettingsOption::General => Some((Area::Cube, Section::DisplayAppearance)),
+                menu::CubeSettingsOption::Recovery => Some((Area::Cube, Section::BackupProtection)),
+                menu::CubeSettingsOption::PaymentChecks => {
+                    Some((Area::Cube, Section::PaymentChecks))
+                }
+                menu::CubeSettingsOption::AiAccess => Some((Area::Cube, Section::AiAccess)),
+                menu::CubeSettingsOption::DataExports => Some((Area::Cube, Section::DataExports)),
+                menu::CubeSettingsOption::Members => Some((Area::Cube, Section::Members)),
+                menu::CubeSettingsOption::Connections => Some((Area::Connect, Section::Account)),
+                menu::CubeSettingsOption::About => Some((Area::ThisDevice, Section::About)),
+                menu::CubeSettingsOption::Stats => None,
+            },
+            Menu::Spark(menu::SparkSubMenu::Settings(option)) => Some((
+                Area::Spark,
+                match option {
+                    None | Some(menu::SparkSettingsOption::General) => Section::BalancesConversion,
+                    Some(menu::SparkSettingsOption::LightningAddress) => Section::LightningAddress,
+                    Some(menu::SparkSettingsOption::Connections) => Section::SparkConnections,
+                },
+            )),
+            Menu::Vault(menu::VaultSubMenu::Settings(option)) => Some((
+                Area::Vault,
+                match option {
+                    None | Some(menu::SettingsOption::Wallet) => Section::WalletSigners,
+                    Some(menu::SettingsOption::Node) => Section::Node,
+                    Some(menu::SettingsOption::LocalSigning) => Section::Mobile,
+                    Some(menu::SettingsOption::Connections) => Section::VaultConnections,
+                    Some(menu::SettingsOption::ImportExport) => Section::VaultDataExports,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    fn settings_sheet_menu_ref(
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Option<&'static Menu> {
+        use crate::gui::settings_sheet::{Area, Section};
+        const CUBE_DISPLAY: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::General,
+        ));
+        const CUBE_BACKUP: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::Recovery,
+        ));
+        const CUBE_CHECKS: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::PaymentChecks,
+        ));
+        const CUBE_AI: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::AiAccess,
+        ));
+        const CUBE_DATA: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::DataExports,
+        ));
+        const CUBE_MEMBERS: Menu = Menu::Cube(menu::CubeSubMenu::Settings(
+            menu::CubeSettingsOption::Members,
+        ));
+        const SPARK_BALANCES: Menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
+            menu::SparkSettingsOption::General,
+        )));
+        const SPARK_LIGHTNING: Menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
+            menu::SparkSettingsOption::LightningAddress,
+        )));
+        const SPARK_CONNECTIONS: Menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
+            menu::SparkSettingsOption::Connections,
+        )));
+        const VAULT_WALLET: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::Wallet,
+        )));
+        const VAULT_NODE: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::Node,
+        )));
+        const VAULT_MOBILE: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::LocalSigning,
+        )));
+        const VAULT_CONNECTIONS: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::Connections,
+        )));
+        const VAULT_DATA: Menu = Menu::Vault(menu::VaultSubMenu::Settings(Some(
+            menu::SettingsOption::ImportExport,
+        )));
+        match (area, section) {
+            (Area::Cube, Section::DisplayAppearance) => Some(&CUBE_DISPLAY),
+            (Area::Cube, Section::BackupProtection) => Some(&CUBE_BACKUP),
+            (Area::Cube, Section::PaymentChecks) => Some(&CUBE_CHECKS),
+            (Area::Cube, Section::AiAccess) => Some(&CUBE_AI),
+            (Area::Cube, Section::DataExports) => Some(&CUBE_DATA),
+            (Area::Cube, Section::Members) => Some(&CUBE_MEMBERS),
+            (Area::Spark, Section::BalancesConversion) => Some(&SPARK_BALANCES),
+            (Area::Spark, Section::LightningAddress) => Some(&SPARK_LIGHTNING),
+            (Area::Spark, Section::SparkConnections) => Some(&SPARK_CONNECTIONS),
+            (Area::Vault, Section::WalletSigners) => Some(&VAULT_WALLET),
+            (Area::Vault, Section::Node) => Some(&VAULT_NODE),
+            (Area::Vault, Section::Mobile) => Some(&VAULT_MOBILE),
+            (Area::Vault, Section::VaultConnections) => Some(&VAULT_CONNECTIONS),
+            (Area::Vault, Section::VaultDataExports) => Some(&VAULT_DATA),
+            _ => None,
+        }
+    }
+
+    fn flush_settings_sheet_pending(&self, next: Option<&Menu>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let on_spark_balances = |route: &Menu| {
+            matches!(
+                route,
+                Menu::Spark(menu::SparkSubMenu::Settings(
+                    None | Some(menu::SparkSettingsOption::General)
+                ))
+            )
+        };
+        let on_cube_display = |route: &Menu| {
+            matches!(
+                route,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::General
+                ))
+            )
+        };
+        if let Some(prev) = &self.settings_sheet_menu {
+            if on_spark_balances(prev) && !next.is_some_and(on_spark_balances) {
+                if let Some(input) = self
+                    .panels
+                    .spark_settings
+                    .pending_nickname(self.latest_spark_nickname().as_deref())
+                {
+                    tasks.push(Task::done(Message::View(view::Message::SparkSettings(
+                        view::SparkSettingsMessage::NicknameSubmitted(input),
+                    ))));
+                }
+            }
+            if on_cube_display(prev) && !next.is_some_and(on_cube_display) {
+                // `SettingsState::update` already calls `save_pending_name` when
+                // switching between sections it owns (Recovery, PaymentChecks,
+                // DataExports); only flush here when leaving to another area,
+                // closing the sheet, or switching to AI access / Members.
+                let handled_by_settings_state = matches!(
+                    next,
+                    Some(Menu::Cube(menu::CubeSubMenu::Settings(
+                        menu::CubeSettingsOption::Recovery
+                            | menu::CubeSettingsOption::PaymentChecks
+                            | menu::CubeSettingsOption::DataExports
+                    )))
+                );
+                if !handled_by_settings_state {
+                    tasks.push(self.panels.global_settings.save_pending_name(&self.cache));
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    pub(crate) fn enter_settings_sheet_section(
+        &mut self,
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Task<Message> {
+        let Some(menu) = Self::settings_sheet_menu_ref(area, section) else {
+            return self.leave_settings_sheet();
+        };
+        let flush = self.flush_settings_sheet_pending(Some(menu));
+        if let Some(prev) = self.settings_sheet_menu.clone().filter(|prev| prev != menu) {
+            if matches!(
+                prev,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::AiAccess
+                ))
+            ) {
+                self.local_mcp.cancel_pending_revoke();
+            }
+            if let Some(panel) = self.panels.settings_panel_for_menu_mut(&prev) {
+                panel.interrupt();
+            }
+        }
+        self.settings_sheet_menu = Some(menu.clone());
+        let enter = match menu {
+            Menu::Cube(menu::CubeSubMenu::Settings(option)) => {
+                if *option == menu::CubeSettingsOption::AiAccess && !self.cache.ai_access_enabled()
+                {
+                    Task::none()
+                } else {
+                    let section_msg = match option {
+                        menu::CubeSettingsOption::General => {
+                            Some(view::SettingsMessage::GeneralSection)
+                        }
+                        menu::CubeSettingsOption::Recovery => {
+                            Some(view::SettingsMessage::RecoverySection)
+                        }
+                        menu::CubeSettingsOption::PaymentChecks => {
+                            Some(view::SettingsMessage::PaymentChecksSection)
+                        }
+                        menu::CubeSettingsOption::DataExports => {
+                            Some(view::SettingsMessage::DataExportsSection)
+                        }
+                        menu::CubeSettingsOption::AiAccess | menu::CubeSettingsOption::Members => {
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(section_msg) = section_msg {
+                        self.panels.global_settings.update(
+                            self.daemon.clone(),
+                            &self.cache,
+                            Message::View(view::Message::Settings(section_msg)),
+                        )
+                    } else if *option == menu::CubeSettingsOption::Members
+                        && self.panels.connect.account.is_authenticated()
+                    {
+                        Task::done(Message::View(view::Message::ConnectCube(
+                            view::ConnectCubeMessage::Members(
+                                view::ConnectCubeMembersMessage::Enter,
+                            ),
+                        )))
+                    } else {
+                        Task::none()
+                    }
+                }
+            }
+            Menu::Spark(menu::SparkSubMenu::Settings(_)) => {
+                if !features::spark(self.cache.chain()).is_available() {
+                    Task::none()
+                } else {
+                    self.panels
+                        .spark_settings
+                        .reload(self.daemon.clone(), self.wallet.clone())
+                }
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(setting))) => {
+                if self.cache.has_imported_bitcoin {
+                    if *setting == menu::SettingsOption::LocalSigning {
+                        Task::none()
+                    } else if let Some(imported) = self
+                        .panels
+                        .imported_bitcoin
+                        .as_mut()
+                        .filter(|panel| panel.handles_route(menu))
+                    {
+                        imported.enter_route(menu)
+                    } else if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                        match (setting, self.daemon.clone()) {
+                            (menu::SettingsOption::Connections, _) => Task::none(),
+                            (_, Some(daemon)) => vault_settings.update(
+                                Some(daemon),
+                                &self.cache,
+                                Message::View(view::Message::Settings(match setting {
+                                    menu::SettingsOption::Node => {
+                                        view::SettingsMessage::EditBitcoindSettings
+                                    }
+                                    menu::SettingsOption::Wallet => {
+                                        view::SettingsMessage::EditWalletSettings
+                                    }
+                                    menu::SettingsOption::ImportExport => {
+                                        view::SettingsMessage::ImportExportSection
+                                    }
+                                    menu::SettingsOption::LocalSigning
+                                    | menu::SettingsOption::Connections => {
+                                        view::SettingsMessage::LocalSigningSection
+                                    }
+                                })),
+                            ),
+                            (_, None) => Task::none(),
+                        }
+                    } else {
+                        Task::none()
+                    }
+                } else if let Some(vault_settings) = self.panels.vault_settings.as_mut() {
+                    match (setting, self.daemon.clone()) {
+                        (menu::SettingsOption::Connections, _) => Task::none(),
+                        (_, Some(daemon)) => vault_settings.update(
+                            Some(daemon),
+                            &self.cache,
+                            Message::View(view::Message::Settings(match setting {
+                                menu::SettingsOption::Node => {
+                                    view::SettingsMessage::EditBitcoindSettings
+                                }
+                                menu::SettingsOption::Wallet => {
+                                    view::SettingsMessage::EditWalletSettings
+                                }
+                                menu::SettingsOption::ImportExport => {
+                                    view::SettingsMessage::ImportExportSection
+                                }
+                                menu::SettingsOption::LocalSigning
+                                | menu::SettingsOption::Connections => {
+                                    view::SettingsMessage::LocalSigningSection
+                                }
+                            })),
+                        ),
+                        (_, None) => Task::none(),
+                    }
+                } else {
+                    Task::none()
+                }
+            }
+            _ => Task::none(),
+        };
+        Task::batch([flush, enter])
+    }
+
+    pub(crate) fn leave_settings_sheet(&mut self) -> Task<Message> {
+        let flush = self.flush_settings_sheet_pending(None);
+        if let Some(prev) = self.settings_sheet_menu.take() {
+            if matches!(
+                prev,
+                Menu::Cube(menu::CubeSubMenu::Settings(
+                    menu::CubeSettingsOption::AiAccess
+                ))
+            ) {
+                self.local_mcp.cancel_pending_revoke();
+            }
+            if let Some(panel) = self.panels.settings_panel_for_menu_mut(&prev) {
+                panel.interrupt();
+            }
+        }
+        flush
+    }
+
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.active_own_screen_flow()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.active_own_screen_flow()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        match self.settings_sheet_menu.as_ref()? {
+            Menu::Cube(menu::CubeSubMenu::Settings(menu::CubeSettingsOption::Recovery)) => {
+                self.panels.global_settings.own_screen_escape_intent()
+            }
+            Menu::Vault(menu::VaultSubMenu::Settings(Some(
+                menu::SettingsOption::Wallet | menu::SettingsOption::ImportExport,
+            ))) => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.own_screen_escape_intent()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel_own_screen_flow(&mut self) {
+        self.panels.global_settings.cancel_own_screen_flow();
+        if let Some(vault_settings) = &mut self.panels.vault_settings {
+            vault_settings.interrupt();
+        }
+        self.settings_sheet_menu = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_sheet_menu_for_tests(&self) -> Option<&Menu> {
+        self.settings_sheet_menu.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vault_settings_mut_for_tests(
+        &mut self,
+    ) -> Option<&mut state::vault::settings::SettingsState> {
+        self.panels.vault_settings.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn global_settings_mut_for_tests(&mut self) -> &mut state::settings::SettingsState {
+        &mut self.panels.global_settings
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_mcp_mut_for_tests(&mut self) -> &mut local_mcp::Settings {
+        &mut self.local_mcp
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spark_settings_for_tests(&self) -> &state::SparkSettings {
+        &self.panels.spark_settings
+    }
+
+    pub(crate) fn settings_sheet_escape_intent(
+        &self,
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Option<view::Message> {
+        use crate::gui::settings_sheet::{Area, Section};
+        let expected = Self::settings_sheet_menu_ref(area, section)?;
+        if self.settings_sheet_menu.as_ref() != Some(expected) {
+            return None;
+        }
+        let imported_handles = self
+            .panels
+            .imported_bitcoin
+            .as_ref()
+            .is_some_and(|panel| panel.handles_route(expected));
+        match (area, section) {
+            (Area::Vault, Section::Node) if !imported_handles => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.node_escape_confirm_intent()),
+            (Area::Vault, Section::Mobile) if !imported_handles => self
+                .panels
+                .vault_settings
+                .as_ref()
+                .and_then(|v| v.mobile_escape_confirm_intent()),
+            (Area::Spark, Section::BalancesConversion) => {
+                self.panels.spark_settings.is_confirming_off().then_some(
+                    view::Message::SparkSettings(
+                        view::SparkSettingsMessage::AutoConvertOffCancelled,
+                    ),
+                )
+            }
+            (Area::Cube, Section::AiAccess) => (self.cache.ai_access_enabled()
+                && self.local_mcp.pending_revoke().is_some())
+            .then_some(view::Message::LocalMcp(
+                local_mcp::Message::CancelRevokePair,
+            )),
+            (Area::Cube, Section::PaymentChecks) => self
+                .panels
+                .global_settings
+                .general()
+                .is_some_and(|g| g.is_confirming_checks_off())
+                .then_some(view::Message::Settings(
+                    view::SettingsMessage::CancelRecipientChecksOff,
+                )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn settings_sheet_view(
+        &self,
+        area: crate::gui::settings_sheet::Area,
+        section: crate::gui::settings_sheet::Section,
+    ) -> Option<Element<'_, view::Message>> {
+        use crate::gui::settings_sheet::Area;
+        let menu = Self::settings_sheet_menu_ref(area, section)?;
+        if area == Area::Vault && !self.cache.has_vault && !self.cache.has_imported_bitcoin {
+            return None;
+        }
+        if area == Area::Spark && !features::spark(self.cache.chain()).is_available() {
+            return None;
+        }
+        view::render_in_settings_sheet(|| {
+            if let Some(imported) = self
+                .panels
+                .imported_bitcoin
+                .as_ref()
+                .filter(|panel| panel.handles_route(menu))
+            {
+                return Some(imported.view(menu, &self.cache));
+            }
+            if let Some(content) = self.connect_settings_content_for(menu) {
+                return Some(content);
+            }
+            self.panels
+                .settings_panel_for_menu(menu)
+                .map(|panel| panel.view(menu, &self.cache))
+        })
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         // A test network is named by the tag in the top bar, or in the
         // brand bar of a full-window journey (S1), not by a strip here.
         let view = self.active_panel_view();
-        let view = if matches!(
-            self.panels.current,
-            Menu::Cube(menu::CubeSubMenu::Settings(
-                menu::CubeSettingsOption::AiAccess
-            ))
-        ) {
-            // `optional` keeps the page at the same tree position whether or
-            // not the revoke dialog is open, so opening and closing it doesn't
-            // reset the page's scroll offset or other widget state.
-            coincube_ui::widget::modal::Modal::optional(view, self.local_mcp.revoke_dialog())
-                .on_blur(Some(view::Message::LocalMcp(
-                    local_mcp::Message::CancelRevokePair,
-                )))
-                .into()
-        } else {
-            view
-        };
         // A payment that arrives is a dialog over this Cube's pane, whatever
         // screen is open; the page beneath keeps its state and takes no input
         // until the dialog closes. `optional` keeps the page at the same tree
@@ -12518,7 +13312,6 @@ pub(crate) mod tests {
             Menu::Spark(SparkSubMenu::Send),
             Menu::Spark(SparkSubMenu::Receive),
             Menu::Spark(SparkSubMenu::Transactions(None)),
-            Menu::Spark(SparkSubMenu::Settings(None)),
             Menu::Vault(VaultSubMenu::Overview),
             Menu::Vault(VaultSubMenu::Send),
             Menu::Vault(VaultSubMenu::Receive),
@@ -12526,7 +13319,6 @@ pub(crate) mod tests {
             Menu::Vault(VaultSubMenu::Transactions(None)),
             Menu::Vault(VaultSubMenu::PSBTs(None)),
             Menu::Vault(VaultSubMenu::Recovery),
-            Menu::Vault(VaultSubMenu::Settings(None)),
             Menu::Marketplace(MarketplaceSubMenu::BuySell),
         ]
     }
@@ -14487,6 +15279,21 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (mut app, _) = super::shell_tests::bitcoin_app(root.path());
         seed_connect_session_state(&mut app);
+        let stale_gen = app
+            .panels
+            .global_settings
+            .recovery_kit
+            .seed_connect_slot_for_tests(
+                Some(3),
+                vec![state::settings::recovery_kit::ConnectCubeKit {
+                    id: 1,
+                    network: "mainnet".into(),
+                    has_recovery_kit: true,
+                }],
+                true,
+                true,
+                true,
+            );
         app.cache.connect_panel_open = true;
 
         // Still signed in: nothing is dropped.
@@ -14494,12 +15301,29 @@ pub(crate) mod tests {
         app.sync_connect_stream_after_auth(true);
         assert!(app.connect_stream_config.is_some());
         assert!(app.cache.connect_grpc_url.is_some());
+        assert!(!app
+            .panels
+            .global_settings
+            .recovery_kit
+            .connect_slot_cache_empty_for_tests());
 
         app.cache.connect_authenticated = false;
         app.sync_connect_stream_after_auth(true);
         assert_connect_session_state_cleared(&app);
         assert!(!app.cache.connect_panel_open);
         assert!(app.connect_auth.is_some());
+        assert!(app
+            .panels
+            .global_settings
+            .recovery_kit
+            .connect_slot_cache_empty_for_tests());
+        assert_ne!(
+            app.panels
+                .global_settings
+                .recovery_kit
+                .connect_cubes_generation_for_tests(),
+            stale_gen
+        );
     }
 
     #[test]
@@ -18358,6 +19182,22 @@ pub(crate) mod shell_tests {
         )
     }
 
+    /// A Bitcoin Cube with no Vault yet (`has_vault == false`).
+    pub(crate) fn vaultless_bitcoin_app(root: &std::path::Path) -> App {
+        let cube_settings =
+            settings::CubeSettings::new("Vaultless".into(), crate::chain::ChainId::Bitcoin);
+        let (app, _task) = App::without_wallet(
+            None,
+            None,
+            Config::new(false),
+            CoincubeDirectory::new(root.to_path_buf()),
+            bitcoin::Network::Bitcoin,
+            cube_settings,
+            None,
+        );
+        app
+    }
+
     /// [`bitcoin_app`] opening `cube_settings`, as the loader passes a saved
     /// Cube's settings to `App::new`.
     pub(crate) fn bitcoin_app_with_settings(
@@ -21068,49 +21908,46 @@ mod settings_navigation_integration_tests {
             "dark",
             ui_theme::Theme::dark(),
         );
-        assert!(mounted.contains("Wallet & signers"));
         assert!(mounted.contains("Identity and policy"));
         assert!(mounted.contains("Signers"));
         assert!(!mounted.contains("Open Wallet & signers to review"));
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A full-page replacement on a Settings route (the received-payment
-    /// celebration, the unavailable placeholder) shows neither the Settings
-    /// head nor its tabs.
+    /// A full-page replacement on a route with route chrome (the received-payment
+    /// celebration, the unavailable placeholder) shows neither the route head
+    /// nor its tabs.
     #[test]
-    fn replacement_pages_on_settings_routes_take_no_route_chrome() {
+    fn replacement_pages_take_no_route_chrome() {
         let cache = Cache {
             has_vault: true,
             cube_name: "Everyday".into(),
             ..Cache::default()
         };
-        let menu = Menu::Spark(menu::SparkSubMenu::Settings(Some(
-            menu::SparkSettingsOption::Connections,
-        )));
+        let menu = Menu::Vault(menu::VaultSubMenu::Coins(None));
         let routed = capture::inspect(
-            "settings-route-page",
+            "tools-route-page",
             view::dashboard(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(routed.contains("Page body"));
-        assert!(routed.contains("Spark · Everyday"));
-        assert!(routed.contains("Balances & conversion"));
-        assert!(routed.contains("Lightning address"));
+        assert!(routed.contains("Tools"));
+        assert!(routed.contains("Coin control"));
+        assert!(routed.contains("PSBT proposals"));
 
         let replaced = capture::inspect(
-            "settings-route-replacement",
+            "tools-route-replacement",
             view::replacement_page(&menu, &cache, iced::widget::text("Page body")),
             (1024, 768),
             "dark",
             ui_theme::Theme::dark(),
         );
         assert!(replaced.contains("Page body"));
-        assert!(!replaced.contains("Spark · Everyday"));
-        assert!(!replaced.contains("Balances & conversion"));
-        assert!(!replaced.contains("Lightning address"));
+        assert!(!replaced.contains("Tools"));
+        assert!(!replaced.contains("Coin control"));
+        assert!(!replaced.contains("PSBT proposals"));
     }
 
     /// Every message a task produces, in order.
@@ -22774,6 +23611,91 @@ mod wallet_recent_activity_tests {
         app.panels.current = Menu::Vault(menu::VaultSubMenu::Transactions(None));
         drop(app.update(Message::View(view::Message::Close)));
         assert_eq!(app.panels.current, activity, "Vault page detail Back");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Backgrounding an in-flight Recovery Kit via sidebar navigation clears
+    /// `settings_sheet_menu` while preserving the in-flight server state.
+    /// Activity detail Back (`view::Message::Close`) must work immediately
+    /// because the kit is no longer occupying the screen, whereas an actively
+    /// shown own-screen flow still keeps `Close` from navigating behind it.
+    #[test]
+    fn activity_detail_back_works_after_backgrounding_in_flight_recovery_kit() {
+        let _guard = crate::app::session::test_guard();
+        let root = std::env::temp_dir().join(format!("activity-kit-bg-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = super::shell_tests::bitcoin_app(&root);
+        let activity = Menu::Cube(menu::CubeSubMenu::Activity);
+
+        // Start in-flight Recovery Kit on Backup & protection.
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Cube,
+            crate::gui::settings_sheet::Section::BackupProtection,
+        ));
+        app.panels.global_settings.recovery_kit.flow =
+            state::settings::recovery_kit::RecoveryKitState::Removing;
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::RecoveryKit),
+            "Recovery Kit owns the screen while settings_sheet_menu points to Backup & protection"
+        );
+
+        // Sidebar navigation backgrounds the in-flight kit and clears settings_sheet_menu.
+        drop(app.update(Message::View(view::Message::Menu(activity.clone()))));
+        assert!(matches!(
+            app.panels.global_settings.recovery_kit.flow,
+            state::settings::recovery_kit::RecoveryKitState::Removing
+        ));
+        assert!(app.settings_sheet_menu.is_none());
+        assert_eq!(
+            app.active_own_screen_flow(),
+            None,
+            "a backgrounded in-flight Recovery Kit does not occupy the screen"
+        );
+
+        // Opening an Activity detail and pressing Back must return to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        assert!(app.activity_detail_back_applies());
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current, activity,
+            "Activity detail Back must not be blocked by a backgrounded Recovery Kit"
+        );
+        assert!(!app.panels.transactions.as_ref().unwrap().has_selection());
+
+        // Conversely, while a Vault own-screen flow IS occupying the screen over an
+        // Activity detail (even with Recovery Kit still Removing in the background),
+        // Close must NOT steal Back to Activity.
+        drop(app.update(Message::ActivityOpenDetail(
+            state::activity::ActivityTarget::Vault(vault_payment()),
+        )));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None))
+        );
+        drop(app.enter_settings_sheet_section(
+            crate::gui::settings_sheet::Area::Vault,
+            crate::gui::settings_sheet::Section::VaultDataExports,
+        ));
+        drop(app.update(Message::View(view::Message::Settings(
+            view::SettingsMessage::ReviewPlaintextDescriptorExport,
+        ))));
+        assert_eq!(
+            app.active_own_screen_flow(),
+            Some(crate::gui::settings_sheet::OwnScreenFlow::VaultImportExport),
+            "active Vault own-screen flow must not be shadowed by a backgrounded Recovery Kit"
+        );
+        drop(app.update(Message::View(view::Message::Close)));
+        assert_eq!(
+            app.panels.current,
+            Menu::Vault(menu::VaultSubMenu::Transactions(None)),
+            "Close while a Vault own-screen flow is visible must not navigate Activity detail behind it"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

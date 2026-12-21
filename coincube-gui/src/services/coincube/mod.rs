@@ -299,7 +299,7 @@ impl From<&CoincubeError> for crate::user_error::UserError {
                             server_message
                                 .clone()
                                 .unwrap_or_else(|| "Your plan doesn't include this".to_string()),
-                            "Upgrade your plan in Settings → Plan to use it.".to_string(),
+                            "Upgrade your plan in Settings → Plan & billing to use it.".to_string(),
                         ),
                         // Any other 403: a permission or policy refusal, never
                         // a session problem. The server's own message (a
@@ -599,12 +599,15 @@ impl StatsPeriod {
     }
 
     pub fn label(self) -> &'static str {
+        use coincube_ui::locale::Text;
+
         match self {
-            Self::Day => "Day",
-            Self::Week => "Week",
-            Self::Month => "Month",
-            Self::Year => "Year",
+            Self::Day => Text::StatsDay,
+            Self::Week => Text::StatsWeek,
+            Self::Month => Text::StatsMonth,
+            Self::Year => Text::StatsYear,
         }
+        .get()
     }
 }
 
@@ -917,8 +920,12 @@ pub struct PlanEntitlements {
     /// `get_cube_limits`; this is the plan-catalog value.)
     #[serde(default)]
     pub cube_limit: u32,
+    /// Hosted Recovery Kits allowed per network. `None` means the server
+    /// omitted the field (older backend); `Some(0)` means explicitly not
+    /// included so Billing preserves an explicit zero instead of falling
+    /// back to a tier default.
     #[serde(default)]
-    pub recovery_kit_limit: u32,
+    pub recovery_kit_limit: Option<u32>,
     /// Whether the tier includes duress — gates the duress enrollment UI.
     #[serde(default)]
     pub duress: bool,
@@ -4609,6 +4616,24 @@ mod plan_entitlements_tests {
         // Older API that omits the field → the selector fails closed (locked).
         let entitlements = PlanEntitlements::default();
         assert!(!entitlements.inheritance_escrow);
+    }
+
+    #[test]
+    fn recovery_kit_limit_distinguishes_omitted_from_explicit_zero() {
+        let omitted: PlanEntitlements = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(omitted.recovery_kit_limit, None);
+
+        let null_val: PlanEntitlements =
+            serde_json::from_value(serde_json::json!({ "recoveryKitLimit": null })).unwrap();
+        assert_eq!(null_val.recovery_kit_limit, None);
+
+        let zero: PlanEntitlements =
+            serde_json::from_value(serde_json::json!({ "recoveryKitLimit": 0 })).unwrap();
+        assert_eq!(zero.recovery_kit_limit, Some(0));
+
+        let pro: PlanEntitlements =
+            serde_json::from_value(serde_json::json!({ "recoveryKitLimit": 3 })).unwrap();
+        assert_eq!(pro.recovery_kit_limit, Some(3));
     }
 }
 

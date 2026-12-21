@@ -109,6 +109,18 @@ impl SparkBackend {
             .await
     }
 
+    pub async fn send_matched_invoice(
+        &self,
+        handle: String,
+        key: Option<String>,
+        invoice: String,
+        native_spark_asset: Option<coincube_spark_protocol::WalletAsset>,
+    ) -> Result<SendPaymentOk, SparkClientError> {
+        self.client
+            .send_matched_invoice(handle, key, invoice, native_spark_asset)
+            .await
+    }
+
     /// Classify a destination and list the cross-chain routes reaching it.
     /// `address: None` in the response means "not a cross-chain address".
     pub async fn get_cross_chain_routes(

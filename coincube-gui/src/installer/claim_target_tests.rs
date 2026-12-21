@@ -362,10 +362,12 @@ async fn the_fork_chain_refuses_every_flow_but_creation_claim_and_cube_restore()
         UserFlow::RecoverInheritedVault {
             cube_id: 1,
             full_cube: true,
+            user_id: None,
         },
         UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 1,
             full_cube: false,
+            user_id: None,
         },
     ] {
         let refused = Installer::try_new_for_chain(
@@ -386,6 +388,7 @@ async fn the_fork_chain_refuses_every_flow_but_creation_claim_and_cube_restore()
         UserFlow::RecoverOwnCubeWithPhone {
             cube_id: 1,
             full_cube: true,
+            user_id: None,
         },
     ] {
         let root = temp_root("restore");

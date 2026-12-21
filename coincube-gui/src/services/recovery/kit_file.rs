@@ -636,13 +636,78 @@ fn open_error(e: RestoreError, part: KitPart) -> KitFileError {
     }
 }
 
+/// Offline fixtures shared by the file and phrase-plus-descriptor restore proofs.
+#[cfg(test)]
+pub(crate) mod vault_round_trip_fixtures {
+    use std::str::FromStr;
+
+    use coincube_core::{
+        bip39::Mnemonic,
+        descriptors::{CoincubeDescriptor, CoincubePolicy, PathInfo},
+        miniscript::{
+            bitcoin::{bip32::DerivationPath, secp256k1::Secp256k1, Network},
+            descriptor::DescriptorPublicKey,
+        },
+        signer::MasterSigner,
+    };
+
+    // Public BIP39 zero-entropy test vector. Never use these keys for funds.
+    pub(crate) const PHRASE: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    pub(crate) const TIMELOCK: u16 = 144;
+
+    fn key(entropy: u8, account: u32) -> DescriptorPublicKey {
+        let secp = Secp256k1::new();
+        let mnemonic = Mnemonic::from_entropy(&[entropy; 16]).unwrap();
+        let signer = MasterSigner::from_mnemonic(Network::Signet, mnemonic).unwrap();
+        let path = DerivationPath::from_str(&format!("m/48'/1'/{}'/2'", account)).unwrap();
+        DescriptorPublicKey::from_str(&format!(
+            "[{}/{}]{}/<0;1>/*",
+            signer.fingerprint(&secp),
+            path,
+            signer.xpub_at(&path, &secp),
+        ))
+        .unwrap()
+    }
+
+    pub(crate) fn single_key_vault() -> CoincubeDescriptor {
+        // One signer, with distinct account keys for primary and recovery paths.
+        CoincubeDescriptor::new(
+            CoincubePolicy::new_legacy(
+                PathInfo::Single(key(0, 0)),
+                [(TIMELOCK, PathInfo::Single(key(0, 1)))].into(),
+            )
+            .unwrap(),
+        )
+    }
+
+    pub(crate) fn two_of_three_timelocked_vault() -> CoincubeDescriptor {
+        CoincubeDescriptor::new(
+            CoincubePolicy::new_legacy(
+                PathInfo::Multi(2, vec![key(0, 0), key(1, 0), key(2, 0)]),
+                [(TIMELOCK, PathInfo::Single(key(2, 1)))].into(),
+            )
+            .unwrap(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::vault_round_trip_fixtures::{
+        single_key_vault, two_of_three_timelocked_vault, PHRASE, TIMELOCK,
+    };
     use super::*;
+    use std::str::FromStr;
+
     use crate::services::recovery::decrypt_descriptor_blob;
     use crate::services::recovery::plaintext::{
         DescriptorBlob, DescriptorBlobCube, DescriptorBlobSigner, DescriptorBlobVault,
         SeedBlobCube, SeedBlobMnemonic,
+    };
+    use coincube_core::{
+        descriptors::{CoincubeDescriptor, PathInfo},
+        miniscript::bitcoin::{secp256k1::Secp256k1, Network},
     };
 
     // Cheap Argon2id cost so the suite stays fast. `pack` itself seals with
@@ -656,8 +721,6 @@ mod tests {
     /// What an envelope sealed for `CONNECT_ID` is bound to.
     const BOUND_TO: &str = "4217";
     const CUBE_UUID: &str = "0e2b7d0a-3f5c-4a67-9d1e-2b6c8f4a1d33";
-    const PHRASE: &str =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     fn password() -> Zeroizing<String> {
         Zeroizing::new("MapleOrbit27Canyon".to_string())
@@ -797,6 +860,84 @@ mod tests {
             }
             RecoveredWalletBlob::Imported(_) => panic!("packed a Vault, read an imported wallet"),
         }
+    }
+
+    fn vault_kit_round_trip(descriptor: &CoincubeDescriptor) -> CoincubeDescriptor {
+        let mut seed = seed();
+        seed.cube.network = "signet".to_string();
+        let wallet = RecoveredWalletBlob::Vault(DescriptorBlob {
+            version: BLOB_VERSION,
+            cube: DescriptorBlobCube {
+                uuid: CUBE_UUID.to_string(),
+                network: "signet".to_string(),
+            },
+            vault: DescriptorBlobVault {
+                name: "Synthetic Vault".to_string(),
+                descriptor: descriptor.to_string(),
+                change_descriptor: None,
+                signers: Vec::new(),
+                birthday: None,
+            },
+        });
+        let file = pack_with_params(
+            &seed,
+            Some(&wallet),
+            &password(),
+            KitCubeId::Local(CUBE_UUID),
+            made_at(),
+            TEST_PARAMS,
+        )
+        .unwrap()
+        .to_file_bytes()
+        .unwrap();
+
+        let restored = unpack(&file, &password()).unwrap();
+        assert_eq!(restored.completeness(), KitCompleteness::Full);
+        assert_eq!(restored.seed.mnemonic.phrase, PHRASE);
+        let blob = match restored.wallet.unwrap() {
+            RecoveredWalletBlob::Vault(blob) => blob,
+            RecoveredWalletBlob::Imported(_) => panic!("expected a Vault"),
+        };
+        assert_eq!(blob.vault.descriptor, descriptor.to_string());
+        let recovered = CoincubeDescriptor::from_str(&blob.vault.descriptor).unwrap();
+        assert_eq!(&recovered, descriptor);
+        let secp = Secp256k1::verification_only();
+        assert_eq!(
+            recovered
+                .receive_descriptor()
+                .derive(0.into(), &secp)
+                .address(Network::Signet),
+            descriptor
+                .receive_descriptor()
+                .derive(0.into(), &secp)
+                .address(Network::Signet),
+        );
+        recovered
+    }
+
+    #[test]
+    fn single_key_vault_kit_round_trips() {
+        let original = single_key_vault();
+        let recovered = vault_kit_round_trip(&original);
+        assert!(matches!(
+            recovered.policy().primary_path(),
+            PathInfo::Single(_)
+        ));
+    }
+
+    #[test]
+    fn two_of_three_timelocked_vault_kit_round_trips() {
+        let original = two_of_three_timelocked_vault();
+        let recovered = vault_kit_round_trip(&original);
+        assert!(matches!(
+            recovered.policy().primary_path(),
+            PathInfo::Multi(2, keys) if keys.len() == 3
+        ));
+        assert_eq!(recovered.first_timelock_value(), TIMELOCK);
+        assert_eq!(
+            recovered.policy().recovery_paths(),
+            original.policy().recovery_paths()
+        );
     }
 
     #[test]
