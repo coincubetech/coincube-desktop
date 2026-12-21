@@ -7,16 +7,25 @@
 //!
 //! It prints the Markdown tables the report records. Per operation it
 //! measures wall-clock latency, peak heap growth (a counting global
-//! allocator local to this test binary) and peak stack depth (a painted
-//! region below the caller's frame on a dedicated thread).
+//! allocator local to this test binary) and peak stack depth (the operation
+//! runs on a thread whose stack is a buffer this harness owns and paints).
 //!
-//! Only SLH-DSA-SHA2-256s can be measured today: it is the one candidate with
-//! an implementation in the locked dependency graph (the test-only reference
-//! code in `tests/pq_kat/slh.rs`). The KEM candidates are listed with their
-//! specified sizes and marked unmeasured until a pinned implementation can be
-//! added behind this same feature.
+//! Every implementation measured is the test-only reference code under
+//! `tests/pq_kat/`: SLH-DSA-SHA2-256s (`slh.rs`), Classic McEliece
+//! `mceliece8192128`, `mceliece6960119f` and `mceliece348864f`
+//! (`mceliece.rs`), and the FrodoKEM-1344 fallback (`frodo.rs`). The feature
+//! adds no dependency, so these are pinned by the commit itself.
 #![cfg(feature = "pq-kat")]
 
+#[path = "pq_kat/frodo.rs"]
+#[allow(dead_code)]
+mod frodo;
+#[path = "pq_kat/keccak.rs"]
+#[allow(dead_code)]
+mod keccak;
+#[path = "pq_kat/mceliece.rs"]
+#[allow(dead_code)]
+mod mceliece;
 #[path = "pq_kat/slh.rs"]
 mod slh;
 
@@ -24,6 +33,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha512};
 
 /// Counts live heap bytes and their high-water mark for this test binary.
 struct CountingAllocator;
@@ -54,45 +65,159 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-const STACK_SIZE: usize = 32 << 20;
-/// Stack bytes painted below the measuring frame.
-const PAINT: usize = 8 << 20;
-/// Unpainted gap that keeps the measuring frame itself out of the region.
-const GAP: usize = 4096;
-const FILL: u8 = 0xa5;
+/// Runs a closure on a thread whose stack is a heap buffer owned by the
+/// caller. The buffer is filled with a marker before the thread starts and
+/// read after the thread has been joined, so the stack depth is measured
+/// without ever touching memory outside a live allocation and without
+/// probing past a guard page.
+#[cfg(unix)]
+mod painted_stack {
+    use std::alloc::{alloc, dealloc, Layout};
+    use std::ffi::c_void;
+    use std::os::raw::c_int;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    const STACK_SIZE: usize = 8 << 20;
+    /// Covers every page size in use (4, 16 and 64 KiB); `pthread_attr_setstack`
+    /// wants a page-aligned stack on some platforms.
+    const STACK_ALIGN: usize = 64 << 10;
+    /// Bytes at the low end that must stay untouched: there is no guard page
+    /// under a caller-supplied stack, so near-exhaustion is a hard failure.
+    const RESERVE: usize = 64 << 10;
+    const FILL: u8 = 0xa5;
+
+    /// Opaque storage at least as large and as aligned as any supported
+    /// platform's `pthread_attr_t` (64 bytes on 64-bit macOS and Linux).
+    #[repr(C, align(16))]
+    struct Attr([u8; 256]);
+
+    /// `pthread_t`: a pointer on macOS, an unsigned long on Linux.
+    type Thread = usize;
+
+    extern "C" {
+        fn pthread_attr_init(attr: *mut Attr) -> c_int;
+        fn pthread_attr_setstack(attr: *mut Attr, stack: *mut c_void, size: usize) -> c_int;
+        fn pthread_attr_destroy(attr: *mut Attr) -> c_int;
+        fn pthread_create(
+            thread: *mut Thread,
+            attr: *const Attr,
+            start: extern "C" fn(*mut c_void) -> *mut c_void,
+            arg: *mut c_void,
+        ) -> c_int;
+        fn pthread_join(thread: Thread, value: *mut *mut c_void) -> c_int;
+    }
+
+    struct Job<F, R> {
+        op: Option<F>,
+        result: Option<std::thread::Result<R>>,
+    }
+
+    extern "C" fn trampoline<F: FnOnce() -> R, R>(arg: *mut c_void) -> *mut c_void {
+        // SAFETY: `arg` is the `Job<F, R>` that `run` keeps alive, and does
+        // not touch, until `pthread_join` has returned.
+        let job = unsafe { &mut *arg.cast::<Job<F, R>>() };
+        if let Some(op) = job.op.take() {
+            // A panic must not unwind into the C frames below this one.
+            job.result = Some(catch_unwind(AssertUnwindSafe(op)));
+        }
+        std::ptr::null_mut()
+    }
+
+    /// Runs `op` to completion on a painted stack and returns its result with
+    /// the deepest stack use in bytes, counted from the top of that stack
+    /// (so it includes the thread's own start-up frames).
+    pub fn run<F: FnOnce() -> R + Send, R: Send>(op: F) -> (R, Option<usize>) {
+        let layout = Layout::from_size_align(STACK_SIZE, STACK_ALIGN).expect("valid stack layout");
+        // SAFETY: `layout` has a nonzero size.
+        let base = unsafe { alloc(layout) };
+        assert!(!base.is_null(), "stack allocation failed");
+        // SAFETY: `base` points to `STACK_SIZE` writable bytes just allocated.
+        unsafe { std::ptr::write_bytes(base, FILL, STACK_SIZE) };
+
+        let mut job = Job {
+            op: Some(op),
+            result: None,
+        };
+        let mut attr = Attr([0; 256]);
+        let mut thread: Thread = 0;
+        // SAFETY: `attr` is large and aligned enough for `pthread_attr_t`;
+        // the stack range is one live allocation that nothing else uses
+        // until the thread has been joined; `job` outlives the thread because
+        // this function joins before returning (it aborts if it cannot), which
+        // is also why `op` may borrow from the caller without being `'static`.
+        unsafe {
+            assert_eq!(pthread_attr_init(&mut attr), 0, "pthread_attr_init");
+            assert_eq!(
+                pthread_attr_setstack(&mut attr, base.cast(), STACK_SIZE),
+                0,
+                "pthread_attr_setstack"
+            );
+            let created = pthread_create(
+                &mut thread,
+                &attr,
+                trampoline::<F, R>,
+                (&mut job as *mut Job<F, R>).cast(),
+            );
+            pthread_attr_destroy(&mut attr);
+            assert_eq!(created, 0, "pthread_create");
+            if pthread_join(thread, std::ptr::null_mut()) != 0 {
+                std::process::abort();
+            }
+        }
+        // SAFETY: the thread has exited, so the allocation is exclusively
+        // ours again, and every byte of it was initialized by the fill.
+        let untouched = unsafe { std::slice::from_raw_parts(base, STACK_SIZE) }
+            .iter()
+            .take_while(|byte| **byte == FILL)
+            .count();
+        // SAFETY: `base` came from `alloc` with this same layout, and no
+        // reference into it is live.
+        unsafe { dealloc(base, layout) };
+        assert!(untouched >= RESERVE, "the benchmark stack was exhausted");
+        match job.result.expect("the benchmark thread ran") {
+            Ok(result) => (result, Some(STACK_SIZE - untouched)),
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+}
+
+/// Platforms without POSIX threads run the operation on an ordinary thread
+/// and report no stack figure.
+#[cfg(not(unix))]
+mod painted_stack {
+    pub fn run<F: FnOnce() -> R + Send, R: Send>(op: F) -> (R, Option<usize>) {
+        let result = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, op)
+                .expect("spawn the measuring thread")
+                .join()
+        });
+        match result {
+            Ok(result) => (result, None),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
 
 struct Sample {
     elapsed: Duration,
     heap: usize,
-    stack: usize,
+    stack: Option<usize>,
 }
 
 /// Runs `op` once and reports its latency, peak heap growth and peak stack
-/// depth. Must run on a thread whose stack is at least `STACK_SIZE`.
-#[inline(never)]
-fn measure<R>(op: impl FnOnce() -> R) -> (R, Sample) {
-    let anchor = 0u8;
-    let top = black_box(&anchor as *const u8 as usize) - GAP;
-    let bottom = top - PAINT;
-    for address in bottom..top {
-        // SAFETY: `[bottom, top)` lies inside this thread's own stack
-        // mapping (the thread was spawned with `STACK_SIZE`, far larger than
-        // `PAINT + GAP`) and strictly below every live frame, so no Rust
-        // object occupies it. Volatile writes keep the fill from being elided.
-        unsafe { std::ptr::write_volatile(address as *mut u8, FILL) };
-    }
-    let baseline = LIVE.load(Ordering::Relaxed);
-    PEAK.store(baseline, Ordering::Relaxed);
-    let start = Instant::now();
-    let out = black_box(op());
-    let elapsed = start.elapsed();
-    let heap = PEAK.load(Ordering::Relaxed) - baseline;
-    let lowest_touched = (bottom..top).find(|address| {
-        // SAFETY: same region as above; it was fully initialized by the fill.
-        unsafe { std::ptr::read_volatile(*address as *const u8) != FILL }
+/// depth. Thread creation and stack painting are outside the timed region.
+fn measure<R: Send>(op: impl FnOnce() -> R + Send) -> (R, Sample) {
+    let ((out, elapsed, heap), stack) = painted_stack::run(move || {
+        let baseline = LIVE.load(Ordering::Relaxed);
+        PEAK.store(baseline, Ordering::Relaxed);
+        let start = Instant::now();
+        let out = black_box(op());
+        let elapsed = start.elapsed();
+        let heap = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+        (out, elapsed, heap)
     });
-    // Depth is counted from the measuring frame, so it includes the gap.
-    let stack = lowest_touched.map_or(GAP, |address| top - address + GAP);
     (
         out,
         Sample {
@@ -108,7 +233,7 @@ struct Summary {
     min: Duration,
     max: Duration,
     heap: usize,
-    stack: usize,
+    stack: Option<usize>,
 }
 
 fn summarize(mut samples: Vec<Sample>) -> Summary {
@@ -118,9 +243,12 @@ fn summarize(mut samples: Vec<Sample>) -> Summary {
         min: samples[0].elapsed,
         max: samples[samples.len() - 1].elapsed,
         heap: samples.iter().map(|s| s.heap).max().unwrap_or(0),
-        stack: samples.iter().map(|s| s.stack).max().unwrap_or(0),
+        stack: samples.iter().filter_map(|s| s.stack).max(),
     }
 }
+
+const TABLE_HEAD: &str =
+    "| Operation | Runs | Median ms | Min ms | Max ms | Peak heap B | Peak stack B |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |";
 
 fn row(operation: &str, runs: usize, summary: &Summary) {
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
@@ -132,7 +260,9 @@ fn row(operation: &str, runs: usize, summary: &Summary) {
         ms(summary.min),
         ms(summary.max),
         summary.heap,
-        summary.stack
+        summary
+            .stack
+            .map_or_else(|| "n/a".to_string(), |stack| stack.to_string())
     );
 }
 
@@ -177,58 +307,151 @@ fn bench_slh() {
             .collect(),
     );
 
-    println!("### SLH-DSA-SHA2-256s (test-only reference implementation)\n");
+    println!("### SLH-DSA-SHA2-256s\n");
     println!(
         "Public key {} B, secret key {} B, signature {} B.\n",
         slh::PUBLIC_KEY_LEN,
         slh::SECRET_KEY_LEN,
         signature.len()
     );
-    println!("| Operation | Runs | Median ms | Min ms | Max ms | Peak heap B | Peak stack B |");
-    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("{TABLE_HEAD}");
     row("keygen", KEYGEN_RUNS, &keygen);
     row("sign (deterministic, 512 B message)", SIGN_RUNS, &sign);
     row("verify", VERIFY_RUNS, &verify);
     println!();
 }
 
-/// KEM parameter sets the report must cover. Sizes are the constants of each
-/// parameter set's specification; nothing here is measured.
-const KEM_CANDIDATES: [(&str, &str, usize, usize, usize); 4] = [
-    (
-        "mceliece6960119f",
-        "primary candidate",
-        1_047_319,
-        13_948,
-        194,
-    ),
-    ("mceliece348864f", "primary candidate", 261_120, 6_492, 96),
-    (
-        "mceliece8192128",
-        "current spec profile 0001",
-        1_357_824,
-        14_120,
-        208,
-    ),
-    (
-        "FrodoKEM-1344",
-        "fallback candidate",
-        21_520,
-        43_088,
-        21_632,
-    ),
-];
+/// A reproducible byte stream standing in for the operating system's RNG.
+fn stream(label: &str, run: usize) -> keccak::Shake {
+    let mut shake = keccak::Shake::shake256();
+    shake
+        .absorb(label.as_bytes())
+        .absorb(&(run as u64).to_be_bytes());
+    shake
+}
 
-fn list_unmeasured_kems() {
-    println!("### KEM candidates (sizes from the specifications; NOT MEASURED)\n");
-    println!("| Parameter set | Role | Public key B | Secret key B | Ciphertext B | Latency, heap, stack |");
-    println!("| --- | --- | ---: | ---: | ---: | --- |");
-    for (name, role, public, secret, ciphertext) in KEM_CANDIDATES {
-        println!(
-            "| {} | {} | {} | {} | {} | not measured: no implementation in the locked dependency graph |",
-            name, role, public, secret, ciphertext
-        );
-    }
+fn bench_mceliece(params: &mceliece::Params, role: &str, keygen_runs: usize) {
+    const KEM_RUNS: usize = 20;
+    let mut keys = None;
+    let mut attempts = Vec::new();
+    let keygen = summarize(
+        (0..keygen_runs)
+            .map(|run| {
+                let mut delta = [0u8; 32];
+                stream(params.name, run).squeeze(&mut delta);
+                let (pair, sample) = measure(|| params.seeded_keygen(&delta));
+                attempts.push(pair.attempts);
+                keys = Some(pair);
+                sample
+            })
+            .collect(),
+    );
+    let keys = keys.expect("at least one key generation ran");
+
+    let mut sealed = None;
+    let encaps = summarize(
+        (0..KEM_RUNS)
+            .map(|run| {
+                let mut random = stream("encaps", run);
+                let (out, sample) =
+                    measure(|| params.encaps(&keys.public_key, &mut |buf| random.squeeze(buf)));
+                sealed = Some(out);
+                sample
+            })
+            .collect(),
+    );
+    let sealed = sealed.expect("at least one encapsulation ran");
+    let decaps = summarize(
+        (0..KEM_RUNS)
+            .map(|_| {
+                let (secret, sample) =
+                    measure(|| params.decaps(&keys.secret_key, &sealed.ciphertext));
+                assert_eq!(secret, sealed.shared_secret, "benchmark round trip");
+                sample
+            })
+            .collect(),
+    );
+    // What a binding verifier does with a received public key (section 3.1).
+    let hash = summarize(
+        (0..KEM_RUNS)
+            .map(|_| measure(|| Sha512::digest(&keys.public_key)).1)
+            .collect(),
+    );
+
+    println!("### {} ({})\n", params.name, role);
+    println!(
+        "Public key {} B, secret key {} B, ciphertext {} B, shared secret {} B.",
+        keys.public_key.len(),
+        keys.secret_key.len(),
+        sealed.ciphertext.len(),
+        sealed.shared_secret.len()
+    );
+    println!(
+        "Seeds tried per key generation over {} runs: min {}, max {}, mean {:.2} (each run in order: {:?}).\n",
+        keygen_runs,
+        attempts.iter().min().expect("runs"),
+        attempts.iter().max().expect("runs"),
+        attempts.iter().sum::<u32>() as f64 / keygen_runs as f64,
+        attempts
+    );
+    println!("{TABLE_HEAD}");
+    row("seeded keygen (all retries)", keygen_runs, &keygen);
+    row("encaps", KEM_RUNS, &encaps);
+    row("decaps", KEM_RUNS, &decaps);
+    row("SHA-512 of the public key", KEM_RUNS, &hash);
+    println!();
+}
+
+fn bench_frodo(params: &frodo::Params) {
+    const RUNS: usize = 20;
+    let mut keys = None;
+    let keygen = summarize(
+        (0..RUNS)
+            .map(|run| {
+                let mut seed = vec![0u8; params.keygen_seed_len()];
+                stream(params.name, run).squeeze(&mut seed);
+                let (pair, sample) = measure(|| params.keygen(&seed));
+                keys = Some(pair);
+                sample
+            })
+            .collect(),
+    );
+    let (public_key, secret_key) = keys.expect("at least one key generation ran");
+    let mut sealed = None;
+    let encaps = summarize(
+        (0..RUNS)
+            .map(|run| {
+                let mut mu = vec![0u8; params.encaps_seed_len()];
+                stream("mu", run).squeeze(&mut mu);
+                let (out, sample) = measure(|| params.encaps(&public_key, &mu));
+                sealed = Some(out);
+                sample
+            })
+            .collect(),
+    );
+    let (ciphertext, shared_secret) = sealed.expect("at least one encapsulation ran");
+    let decaps = summarize(
+        (0..RUNS)
+            .map(|_| {
+                let (secret, sample) = measure(|| params.decaps(&secret_key, &ciphertext));
+                assert_eq!(secret, shared_secret, "benchmark round trip");
+                sample
+            })
+            .collect(),
+    );
+
+    println!("### {} (fallback candidate)\n", params.name);
+    println!(
+        "Public key {} B, secret key {} B, ciphertext {} B, shared secret {} B.\n",
+        public_key.len(),
+        secret_key.len(),
+        ciphertext.len(),
+        shared_secret.len()
+    );
+    println!("{TABLE_HEAD}");
+    row("keygen", RUNS, &keygen);
+    row("encaps", RUNS, &encaps);
+    row("decaps", RUNS, &decaps);
     println!();
 }
 
@@ -247,11 +470,40 @@ fn pq_bench_report() {
             "optimized"
         }
     );
-    std::thread::Builder::new()
-        .stack_size(STACK_SIZE)
-        .spawn(bench_slh)
-        .expect("spawn the measuring thread")
-        .join()
-        .expect("benchmark thread panicked");
-    list_unmeasured_kems();
+    bench_slh();
+    bench_mceliece(&mceliece::MCELIECE_6960119F, "candidate", 10);
+    bench_mceliece(&mceliece::MCELIECE_348864F, "candidate", 10);
+    bench_mceliece(
+        &mceliece::MCELIECE_8192128,
+        "spec KEM profile 0001, non-f",
+        16,
+    );
+    bench_frodo(&frodo::FRODO_1344_SHAKE);
+    bench_frodo(&frodo::FRODO_1344_AES);
+}
+
+/// The stack probe sees a frame of known size and separates it from a
+/// shallow call, and the heap counter sees an allocation of known size.
+#[test]
+fn pq_bench_probes_measure_known_usage() {
+    #[inline(never)]
+    fn deep() -> u8 {
+        let mut frame = [0u8; 256 << 10];
+        for (i, byte) in frame.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        black_box(&mut frame);
+        frame[frame.len() - 1]
+    }
+    let (_, shallow) = measure(|| black_box(1u8));
+    let (_, with_frame) = measure(deep);
+    let (_, with_heap) = measure(|| black_box(vec![1u8; 1 << 20]).len());
+    assert!(shallow.heap < 64 << 10, "shallow heap {}", shallow.heap);
+    assert!(with_heap.heap >= 1 << 20, "heap {}", with_heap.heap);
+    if let (Some(shallow), Some(deep)) = (shallow.stack, with_frame.stack) {
+        assert!(shallow < 64 << 10, "shallow stack {}", shallow);
+        // The frame alone is 256 KiB; the two calls share start-up frames.
+        assert!(deep >= 256 << 10, "deep stack {}", deep);
+        assert!(deep >= shallow + (192 << 10), "deep stack {}", deep);
+    }
 }

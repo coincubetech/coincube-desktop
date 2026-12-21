@@ -3,9 +3,10 @@
 //! that document.
 //!
 //! Nothing here is linked into the library: it exists to produce and check
-//! `docs/testdata/pq_envelope_v2_kat.json`. Classic McEliece is not
-//! implemented; custody functions take the KEM ciphertext and shared secret
-//! as inputs so the vectors can supply declared stand-ins.
+//! `docs/testdata/pq_envelope_v2_kat.json`. Classic McEliece comes from the
+//! test-only code in `mceliece.rs`: sealing takes the encapsulation as an
+//! input so a vector can fix its randomness, and opening decapsulates with
+//! the recipient's secret key.
 
 use std::convert::{TryFrom, TryInto};
 
@@ -16,6 +17,7 @@ use hkdf::Hkdf;
 use miniscript::bitcoin::secp256k1::{self, ecdsa, Message, PublicKey, Scalar, SecretKey};
 use sha2::{Digest, Sha256, Sha512};
 
+use super::mceliece::MCELIECE_8192128;
 use super::slh;
 
 pub const SCHEME_BINDING: u32 = 0x0002_0001;
@@ -52,6 +54,20 @@ pub enum Reject {
     EnrollmentRequired,
     CapabilityInvalid,
     CapabilityMismatch,
+    /// A v2 write while a flag or the rollout gate is off (section 7.2).
+    Disabled,
+    /// An older revision than the highest one already accepted (section 8).
+    Rollback,
+    /// A revision or manifest that does not extend the accepted chain.
+    ChainInvalid,
+    /// A recovery request that is expired, reused or already consumed.
+    RequestInvalid,
+    /// A rotation that does not move one subject to a later epoch.
+    RotationInvalid,
+    /// Regenerated key material that differs from the pinned binding.
+    KeyMismatch,
+    /// A v1 or plaintext write to an association with a v2 format floor.
+    DowngradeRefused,
 }
 
 impl Reject {
@@ -65,6 +81,13 @@ impl Reject {
             Reject::EnrollmentRequired => "QH_ENROLLMENT_REQUIRED",
             Reject::CapabilityInvalid => "QH_CAPABILITY_INVALID",
             Reject::CapabilityMismatch => "QH_CAPABILITY_MISMATCH",
+            Reject::Disabled => "QH_DISABLED",
+            Reject::Rollback => "ROLLBACK",
+            Reject::ChainInvalid => "CHAIN_INVALID",
+            Reject::RequestInvalid => "RECOVERY_REQUEST_INVALID",
+            Reject::RotationInvalid => "ROTATION_INVALID",
+            Reject::KeyMismatch => "KEY_MISMATCH",
+            Reject::DowngradeRefused => "DOWNGRADE_REFUSED",
         }
     }
 }
@@ -109,7 +132,7 @@ pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> Hash {
 }
 
 /// ID strings: ASCII `0x21..=0x7e`, 1..=128 bytes.
-fn is_id(bytes: &[u8]) -> bool {
+pub fn is_id(bytes: &[u8]) -> bool {
     (1..=128).contains(&bytes.len()) && bytes.iter().all(|b| (0x21..=0x7e).contains(b))
 }
 
@@ -122,12 +145,12 @@ fn network_code_assigned(code: u16) -> bool {
     matches!(code, 0x0001..=0x0005 | 0x0101 | 0x0102)
 }
 
-struct Reader<'a> {
-    buf: &'a [u8],
+pub struct Reader<'a> {
+    pub buf: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Reject> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], Reject> {
         if n > self.buf.len() {
             return Err(Reject::Malformed);
         }
@@ -136,7 +159,7 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn array<const LEN: usize>(&mut self) -> Result<[u8; LEN], Reject> {
+    pub fn array<const LEN: usize>(&mut self) -> Result<[u8; LEN], Reject> {
         Ok(self.take(LEN)?.try_into().expect("take returned LEN bytes"))
     }
 
@@ -148,21 +171,21 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes(self.array()?))
     }
 
-    fn u32(&mut self) -> Result<u32, Reject> {
+    pub fn u32(&mut self) -> Result<u32, Reject> {
         Ok(u32::from_be_bytes(self.array()?))
     }
 
-    fn u64(&mut self) -> Result<u64, Reject> {
+    pub fn u64(&mut self) -> Result<u64, Reject> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
     /// An `LP` field whose length must fit what is left of the blob.
-    fn lp(&mut self) -> Result<&'a [u8], Reject> {
+    pub fn lp(&mut self) -> Result<&'a [u8], Reject> {
         let len = usize::try_from(self.u32()?).map_err(|_| Reject::Malformed)?;
         self.take(len)
     }
 
-    fn network(&mut self) -> Result<Vec<u8>, Reject> {
+    pub fn network(&mut self) -> Result<Vec<u8>, Reject> {
         let bytes = self.take(NETWORK_LEN)?;
         if !network_code_assigned(u16::from_be_bytes([bytes[0], bytes[1]])) {
             return Err(Reject::Malformed);
@@ -170,7 +193,7 @@ impl<'a> Reader<'a> {
         Ok(bytes.to_vec())
     }
 
-    fn finish(self) -> Result<(), Reject> {
+    pub fn finish(self) -> Result<(), Reject> {
         if self.buf.is_empty() {
             Ok(())
         } else {
@@ -179,7 +202,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn slh_verify(pk: &[u8; slh::PUBLIC_KEY_LEN], parts: &[&[u8]], sig: &[u8]) -> bool {
+pub fn slh_verify(pk: &[u8; slh::PUBLIC_KEY_LEN], parts: &[&[u8]], sig: &[u8]) -> bool {
     slh::verify(pk, &parts.concat(), sig)
 }
 
@@ -221,7 +244,7 @@ impl Binding {
         .concat()
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self, Reject> {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Reject> {
         let mut r = Reader { buf: bytes };
         if r.take(4)? != b"CPQB" {
             return Err(Reject::Malformed);
@@ -487,6 +510,10 @@ pub struct NegotiationContext {
     /// Highest capability sequence already accepted from each binding.
     pub initiator_last_sequence: u64,
     pub responder_last_sequence: u64,
+    /// Validates a stored receipt for a historical read or restore: expiry
+    /// and sequence are not live claims then, and the result never permits a
+    /// new write (section 3.2).
+    pub historical: bool,
 }
 
 fn split_signed(cs: &[u8]) -> Result<(&[u8], &[u8]), Reject> {
@@ -556,7 +583,8 @@ pub fn verify_negotiation(
             && c.expires_at - ctx.now <= MAX_CAPABILITY_AGE
             && c.capability_sequence > last
     };
-    let fresh = live(&i, ctx.initiator_last_sequence) && live(&r, ctx.responder_last_sequence);
+    let fresh = ctx.historical
+        || (live(&i, ctx.initiator_last_sequence) && live(&r, ctx.responder_last_sequence));
     let capability_label = label("coincube-pq-capability-v2");
     let signed = pinned
         && fresh
@@ -665,7 +693,7 @@ impl Header {
         .concat()
     }
 
-    fn parse(r: &mut Reader<'_>) -> Result<Self, Reject> {
+    pub fn parse(r: &mut Reader<'_>) -> Result<Self, Reject> {
         if r.take(4)? != b"CPQ2" {
             return Err(Reject::Malformed);
         }
@@ -731,7 +759,7 @@ fn ct_len(plaintext_len: usize) -> [u8; 4] {
         .to_be_bytes()
 }
 
-fn aes_seal(key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+pub fn aes_seal(key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
     assert!(plaintext.len() <= MAX_PLAINTEXT_LEN);
     Aes256Gcm::new_from_slice(key)
         .expect("32-byte key")
@@ -745,7 +773,7 @@ fn aes_seal(key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Vec<u
         .expect("sealing a bounded plaintext cannot fail")
 }
 
-fn aes_open(key: &[u8], nonce: &[u8], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>, Reject> {
+pub fn aes_open(key: &[u8], nonce: &[u8], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>, Reject> {
     Aes256Gcm::new_from_slice(key)
         .expect("32-byte key")
         .decrypt(nonce.into(), Payload { msg: ct, aad })
@@ -841,8 +869,8 @@ pub struct CustodyKeys {
     pub slh_seeds: [u8; 96],
 }
 
-/// Section 6.1 seed-derived custody material. `delta` is the Classic McEliece
-/// seeded key-generation input; the KEM key pair itself is out of scope here.
+/// Section 6.1 seed-derived custody material. `delta` is the input of
+/// `McEliece.SeededKeyGen`, which the caller runs (`mceliece.rs`).
 pub fn derive_custody(
     seed: &[u8; 64],
     network: &[u8],
@@ -884,6 +912,14 @@ pub fn derive_custody(
         d,
         root,
     }
+}
+
+/// The compressed SEC1 public key of a valid secret scalar.
+pub fn secp_public_key(secret_key: &[u8; 32]) -> [u8; 33] {
+    SecretKey::from_slice(secret_key)
+        .expect("vector scalar is valid")
+        .public_key(&secp256k1::Secp256k1::new())
+        .serialize()
 }
 
 /// `compressed_SEC1(scalar * point)`: the raw point, not a hashed ECDH output.
@@ -965,11 +1001,8 @@ pub enum OpenSecrets {
     },
     Custody {
         secp_secret_key: [u8; 32],
-        /// Stand-in for McEliece decapsulation: the one ciphertext this
-        /// recipient can decapsulate and its shared secret. Any other
-        /// ciphertext takes the implicit-rejection path.
-        kem_ct: Vec<u8>,
-        ss_pq: [u8; 32],
+        /// The recipient's canonical `mceliece8192128` secret key.
+        kem_secret_key: Vec<u8>,
     },
 }
 
@@ -993,6 +1026,12 @@ pub struct OpenContext {
     pub request_id: Vec<u8>,
     /// Highest message sequence already accepted on this direction.
     pub last_sequence: u64,
+    /// Highest revision of this durable object already accepted, with the
+    /// SHA-512 of that complete blob; `None` before the first one.
+    pub accepted: Option<(u64, Hash)>,
+    /// An explicitly historical read: an older revision may be opened, and
+    /// the result is never authority to replace the current one.
+    pub historical: bool,
     pub secrets: OpenSecrets,
 }
 
@@ -1008,8 +1047,9 @@ fn roles_permitted(scheme_id: u32, purpose: u8, sender_role: u8, recipient_role:
 
 /// Opens a complete v2 blob. Check order: size bound and encoding, outer and
 /// inner scheme agreement, role/purpose, pinned context, sender signature,
-/// replay, then key derivation and AES-GCM. Everything from the pinned
-/// context through the tag reports the same `AuthFailed`.
+/// replay, revision chain, then key derivation and AES-GCM. Everything from
+/// the pinned context through the tag reports the same `AuthFailed`, except
+/// the replay and chain classes, which only an authentic blob can reach.
 pub fn open(blob: &[u8], ctx: &OpenContext) -> Result<Vec<u8>, Reject> {
     if blob.len() > MAX_BLOB_LEN {
         return Err(Reject::Malformed);
@@ -1065,6 +1105,22 @@ pub fn open(blob: &[u8], ctx: &OpenContext) -> Result<Vec<u8>, Reject> {
     if header.message_sequence != 0 && header.message_sequence <= ctx.last_sequence {
         return Err(Reject::Replay);
     }
+    if let Some((accepted_revision, accepted_hash)) = &ctx.accepted {
+        if header.revision < *accepted_revision {
+            if !ctx.historical {
+                return Err(Reject::Rollback);
+            }
+        } else if header.revision == *accepted_revision {
+            // Re-reading, or idempotently re-committing, the accepted blob.
+            if h(&[blob]) != *accepted_hash {
+                return Err(Reject::ChainInvalid);
+            }
+        } else if header.revision != accepted_revision + 1
+            || header.previous_envelope_hash != *accepted_hash
+        {
+            return Err(Reject::ChainInvalid);
+        }
+    }
 
     let e = &blob[..blob.len() - slh::SIGNATURE_LEN - declared - 4 - m_len];
     let nonce = &m[m_len - 12..];
@@ -1085,23 +1141,19 @@ pub fn open(blob: &[u8], ctx: &OpenContext) -> Result<Vec<u8>, Reject> {
         (
             OpenSecrets::Custody {
                 secp_secret_key,
-                kem_ct,
-                ss_pq,
+                kem_secret_key,
             },
             SCHEME_CUSTODY,
         ) => {
             let sk = SecretKey::from_slice(secp_secret_key).map_err(|_| Reject::AuthFailed)?;
             let ephemeral = PublicKey::from_slice(&m[2 + KEM_CIPHERTEXT_LEN..m_len - 12])
                 .map_err(|_| Reject::AuthFailed)?;
-            let received_ct = &m[2..2 + KEM_CIPHERTEXT_LEN];
-            let ss_pq: [u8; 32] = if received_ct == &kem_ct[..] {
-                *ss_pq
-            } else {
-                // Implicit rejection: a secret unrelated to the real one.
-                h(&[b"stand-in implicit rejection", received_ct])[..32]
-                    .try_into()
-                    .expect("32 bytes")
-            };
+            if kem_secret_key.len() != MCELIECE_8192128.secret_key_len() {
+                return Err(Reject::AuthFailed);
+            }
+            // Implicit rejection stays intact: a ciphertext that does not
+            // decode yields an unrelated secret, and the tag check fails.
+            let ss_pq = MCELIECE_8192128.decaps(kem_secret_key, &m[2..2 + KEM_CIPHERTEXT_LEN]);
             let (_, _, key) = custody_key(e, m, &ss_pq, &raw_ecdh(&ephemeral, &sk));
             (key, "coincube-pq-custody-aad-v2")
         }
