@@ -162,8 +162,8 @@ pub enum Message {
     /// open, so a legacy Taproot Vault can migrate to a new P2WSH Vault in its
     /// own Cube (CDSK-54).
     MigrateToP2wshVault,
-    /// Open installation-wide preferences above the retained Cube.
-    OpenAppPreferences,
+    /// Open the unified Settings sheet above the retained Cube.
+    OpenSettings,
     /// Lock through the tab's secure lifecycle, then show the Launcher.
     LockCubeToLauncher,
     /// An import that never finished: lock this Cube and ask to delete it
@@ -566,9 +566,9 @@ pub enum SettingsMessage {
     ToggleRecipientIdentityChecks(bool),
     /// Master seed backup flow (Cube/General Settings).
     BackupMasterSeed(BackupWalletMessage),
-    /// Open or close Advanced under the Recovery Kit (Settings › Backup).
+    /// Open or close Advanced under the Recovery Kit (Settings › Cube › Backup & protection).
     ToggleBackupAdvanced,
-    /// Settings › Backup › Advanced › Vault descriptor. Handled by the App,
+    /// Settings › Cube › Backup & protection › Advanced › Vault descriptor. Handled by the App,
     /// which holds the Vault.
     VaultDescriptor(VaultDescriptorMessage),
     /// Cube Recovery Kit — Connect-hosted encrypted backup of the seed
@@ -976,7 +976,7 @@ pub enum SparkSideshiftReceiveMessage {
     Reset,
 }
 
-/// Settings › Backup › Advanced › Vault descriptor: an intro, then the
+/// Settings › Cube › Backup & protection › Advanced › Vault descriptor: an intro, then the
 /// descriptor with Copy and Save. No variant carries the descriptor; it
 /// stays in the panel's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1141,8 +1141,13 @@ pub enum RecoveryKitMessage {
     ),
     /// User clicked the card CTA — enter the wizard in the given
     /// mode. Kicks off PIN entry for mnemonic cubes or jumps
-    /// straight to password entry for passkey cubes.
+    /// straight to password entry for passkey cubes. A Cube with a kit on
+    /// Connect updates that kit; any other Cube makes a kit file, which
+    /// needs nothing from Connect (CDSK-13).
     Start(RecoveryKitMode),
+    /// Start the local `.cubekit` file wizard directly without requiring
+    /// Connect status, session, or Cube registration (CDSK-13).
+    StartFile,
     /// User hit "Cancel" or back-arrow inside the wizard — drop
     /// transient state (PIN, password, decrypted mnemonic) and
     /// return to the card view.
@@ -1196,6 +1201,16 @@ pub enum RecoveryKitMessage {
     /// redacted from `Debug` (a stable cross-session identifier). The error
     /// string is display-safe.
     PhoneSealResult(Result<PhoneSealOutcome, String>),
+    /// The phone recovery key was fetched and opened, ready for the owner to
+    /// compare its verification code with COINCUBE Mobile (CDSK-79 D1).
+    PhonePrepared(Result<crate::services::inheritance::ResolvedOwnerSelf, String>),
+    /// "The code matches my phone" on the verification screen.
+    PhoneVerifyCodeConfirmed(bool),
+    /// "Include my Master Seed Phrase" on the verification screen (Full-Cube
+    /// keys only).
+    PhoneVerifySeedConfirmed(bool),
+    /// Seal to the checked key.
+    PhoneVerifySubmit,
     /// User toggled the "I've written this down" gate on the password
     /// screen. Submit is inert until this is true.
     AcknowledgeToggled(bool),
@@ -1222,6 +1237,28 @@ pub enum RecoveryKitMessage {
     /// handler can tell whether the password kit was already torn down before
     /// the failure and drop the now-stale local fingerprint slot accordingly.
     RemoveResult(Result<(), RemoveFailure>),
+    /// "Save to Connect…" on the Recovery Kit row (CDSK-13). Re-reads the
+    /// account's Cubes and re-checks the plan's Connect kit slot before the
+    /// wizard opens in the given mode.
+    StartConnectCopy(RecoveryKitMode),
+    /// Async result of `list_cubes()`, reduced to what the Connect kit slot
+    /// check reads. The generation drops answers a newer load replaced.
+    ConnectCubesLoaded(
+        Result<Vec<crate::app::state::settings::recovery_kit::ConnectCubeKit>, String>,
+        u64,
+    ),
+    /// Connect refused the upload with 403 `RECOVERY_KIT_LIMIT_REACHED`: no
+    /// Connect kit slot is free on this network for the plan.
+    UploadLimitReached,
+    /// The kit file's seal finished (CDSK-13): the sealed kit and the
+    /// fingerprint of the wallet descriptor it holds, if any. The generation
+    /// drops the answer of a flow that was cancelled or replaced.
+    KitFileSealed(
+        u64,
+        Result<(Box<crate::services::recovery::PackedKit>, Option<String>), String>,
+    ),
+    /// The kit file step: "Save kit file…" and the save's answer.
+    KitFile(crate::home::kit_step::KitFlowMessage),
 }
 
 /// Failure payload from the removal flow ([`remove_backups`]). The password
@@ -1279,6 +1316,9 @@ pub struct PhoneSealOutcome {
     pub has_seed: bool,
     pub has_descriptor: bool,
     pub descriptor_fingerprint: Option<String>,
+    /// The checked phone key this seal went to, for
+    /// `CubeSettings::owner_self_key_pin` (CDSK-79 D1).
+    pub owner_self_pin: Option<crate::app::settings::OwnerSelfKeyPin>,
 }
 
 impl std::fmt::Debug for PhoneSealOutcome {
@@ -1323,6 +1363,7 @@ impl std::fmt::Debug for RecoveryKitMessage {
                 .field(generation)
                 .finish(),
             Self::Start(m) => f.debug_tuple("Start").field(m).finish(),
+            Self::StartFile => write!(f, "StartFile"),
             Self::Cancel => write!(f, "Cancel"),
             Self::PinInput(_) => f.debug_tuple("PinInput").field(&"<redacted>").finish(),
             Self::VerifyPin => write!(f, "VerifyPin"),
@@ -1359,6 +1400,14 @@ impl std::fmt::Debug for RecoveryKitMessage {
                 .debug_tuple("PhoneSealResult")
                 .field(&Err::<(), _>(e))
                 .finish(),
+            Self::PhonePrepared(r) => f.debug_tuple("PhonePrepared").field(r).finish(),
+            Self::PhoneVerifyCodeConfirmed(b) => {
+                f.debug_tuple("PhoneVerifyCodeConfirmed").field(b).finish()
+            }
+            Self::PhoneVerifySeedConfirmed(b) => {
+                f.debug_tuple("PhoneVerifySeedConfirmed").field(b).finish()
+            }
+            Self::PhoneVerifySubmit => write!(f, "PhoneVerifySubmit"),
             Self::AcknowledgeToggled(b) => f.debug_tuple("AcknowledgeToggled").field(b).finish(),
             Self::SubmitPassword => write!(f, "SubmitPassword"),
             Self::UploadResult(Ok(o)) => f.debug_tuple("UploadResult(Ok)").field(o).finish(),
@@ -1370,6 +1419,20 @@ impl std::fmt::Debug for RecoveryKitMessage {
             Self::Remove => write!(f, "Remove"),
             Self::ConfirmRemove => write!(f, "ConfirmRemove"),
             Self::RemoveResult(r) => f.debug_tuple("RemoveResult").field(r).finish(),
+            Self::StartConnectCopy(m) => f.debug_tuple("StartConnectCopy").field(m).finish(),
+            Self::ConnectCubesLoaded(r, generation) => f
+                .debug_tuple("ConnectCubesLoaded")
+                .field(r)
+                .field(generation)
+                .finish(),
+            Self::UploadLimitReached => write!(f, "UploadLimitReached"),
+            // A sealed kit is ciphertext, but nothing needs it in a log.
+            Self::KitFileSealed(generation, r) => f
+                .debug_tuple("KitFileSealed")
+                .field(generation)
+                .field(&r.as_ref().map(|_| "<sealed>"))
+                .finish(),
+            Self::KitFile(m) => f.debug_tuple("KitFile").field(m).finish(),
         }
     }
 }
@@ -2885,6 +2948,7 @@ mod recovery_kit_upload_outcome_debug_tests {
             has_seed: true,
             has_descriptor: true,
             descriptor_fingerprint: Some(CANARY_FP.to_string()),
+            owner_self_pin: None,
         }));
         let rendered = format!("{:?}", msg);
         assert!(

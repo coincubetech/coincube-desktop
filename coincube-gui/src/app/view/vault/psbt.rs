@@ -946,7 +946,7 @@ fn push_ledger_payment_identities<'a>(
     theme_mode: coincube_ui::theme::palette::ThemeMode,
     i: usize,
 ) -> Column<'a, Message> {
-    if let Some((_, crate::services::branta::LookupResult::Identified(matches))) =
+    if let Some((_, crate::services::branta::LookupResult::Identified(matches, _))) =
         identities.iter().find(|(vout, _)| *vout == i)
     {
         for (identity_index, identity) in matches.iter().enumerate() {
@@ -1524,7 +1524,7 @@ fn recipient_identity_summary<'a>(
         .iter()
         .enumerate()
         .find(|(index, _)| !tx.change_indexes.contains(index))?;
-    let (_, crate::services::branta::LookupResult::Identified(matches)) =
+    let (_, crate::services::branta::LookupResult::Identified(matches, _)) =
         identities.iter().find(|(index, _)| *index == vout)?
     else {
         return None;
@@ -1735,7 +1735,7 @@ pub fn broadcast_recipient_identities<'a>(
     let content = identities
         .iter()
         .fold(Column::new().spacing(10), |column, (vout, result)| {
-            let crate::services::branta::LookupResult::Identified(matches) = result else {
+            let crate::services::branta::LookupResult::Identified(matches, _) = result else {
                 return column;
             };
             let Some(output) = outputs.get(*vout) else {
@@ -1975,7 +1975,7 @@ fn outputs_view_with_identities_masked<'a>(
                                             is_editable,
                                             mask_amounts,
                                         ));
-                                        if let Some((_, crate::services::branta::LookupResult::Identified(matches))) = identities.iter().find(|(vout, _)| *vout == i) {
+                                        if let Some((_, crate::services::branta::LookupResult::Identified(matches, _))) = identities.iter().find(|(vout, _)| *vout == i) {
                                             matches.iter().enumerate().fold(col, |col, (identity_index, identity)| {
                                                 col.push(crate::app::view::shared::recipient_identity::card(identity,
                                                     Message::OpenVaultRecipientIdentity(i, identity_index), theme_mode))
@@ -2511,9 +2511,8 @@ fn signing_key_row(
             .align_x(Alignment::End)
             .push(p1_regular(notice(reason.clone())).style(theme::text::secondary))
             .push(
-                // Bubbles straight to the tab (which opens/focuses the Home
-                // tab for sign-in) without routing through the PSBT panel, so
-                // the picker stays open behind the new tab.
+                // Opens Settings › Connect over the active Cube without leaving
+                // the signing flow or losing the picker state behind the sheet.
                 secondary_action(row_id("sign-in"), localized_copy("Sign in to Connect"))
                     .on_press(Message::OpenConnectSignIn),
             )
@@ -2798,12 +2797,24 @@ fn signing_path_card(path: SigningPath, action_scope: u64) -> Element<'static, M
 /// The unified signing picker: spending-path cards (primary + recovery), each
 /// listing its keys with per-key signability, mirroring the vault-creation
 /// "Set keys" layout.
+#[cfg(test)]
 pub fn sign_action<'a>(
     chain: crate::chain::ChainId,
     action_scope: u64,
     paths: Vec<SigningPath>,
     keychain_notices: Vec<String>,
     error: Option<String>,
+) -> Element<'a, Message> {
+    sign_action_with_cancel(chain, action_scope, paths, keychain_notices, error, false)
+}
+
+pub fn sign_action_with_cancel<'a>(
+    chain: crate::chain::ChainId,
+    action_scope: u64,
+    paths: Vec<SigningPath>,
+    keychain_notices: Vec<String>,
+    error: Option<String>,
+    cancel_mobile: bool,
 ) -> Element<'a, Message> {
     let mut col = Column::new().spacing(15).width(Length::Fill).push(
         Row::new()
@@ -2828,6 +2839,15 @@ pub fn sign_action<'a>(
     }
     for path in paths {
         col = col.push(signing_path_card(path, action_scope));
+    }
+    if cancel_mobile {
+        col = col.push(
+            secondary_action(
+                action_id(action_scope, "picker.cancel-mobile"),
+                localized_copy("Cancel Mobile requests"),
+            )
+            .on_press(Message::Spend(SpendTxMessage::CancelKeychainSign)),
+        );
     }
     card::simple(scrollable(col.padding(5)))
         // Wide enough that long device names, the per-path key rows and their
@@ -3607,7 +3627,10 @@ mod tests {
         let identity = crate::services::branta::test_identity(&ticket, "Synthetic Merchant");
         let identities = [(
             0,
-            crate::services::branta::LookupResult::Identified(vec![identity]),
+            crate::services::branta::LookupResult::Identified(
+                vec![identity],
+                crate::services::branta::MatchedDestination::Bitcoin(Default::default()),
+            ),
         )];
 
         for (appearance, theme, mode) in [

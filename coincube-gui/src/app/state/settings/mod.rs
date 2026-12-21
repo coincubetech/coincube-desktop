@@ -70,6 +70,23 @@ impl SettingsState {
         self.setting = Some(recovery.into());
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_backup_state_for_tests(
+        &mut self,
+        datadir: &crate::dir::CoincubeDirectory,
+        backup_state: general::BackupSeedState,
+    ) {
+        let mut recovery = GeneralSettingsState::new(
+            self.cube_id.clone(),
+            SettingsSection::Recovery,
+            self.current_price_setting.clone(),
+            self.current_unit_setting.clone(),
+            datadir,
+        );
+        recovery.backup_state = backup_state;
+        self.setting = Some(recovery.into());
+    }
+
     /// Load the active Cube's preferences from its authenticated chain directory.
     pub fn from_directory(cube_id: String, directory: &crate::dir::NetworkDirectory) -> Self {
         let (price, unit) = crate::app::settings::Settings::from_file(directory)
@@ -106,9 +123,145 @@ impl SettingsState {
             .and_then(|a| a.downcast_ref::<GeneralSettingsState>())
     }
 
+    pub(crate) fn active_own_screen_flow(
+        &self,
+    ) -> Option<crate::gui::settings_sheet::OwnScreenFlow> {
+        use crate::gui::settings_sheet::OwnScreenFlow;
+        if !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None) {
+            Some(OwnScreenFlow::RecoveryKit)
+        } else if self.vault_descriptor.is_active() {
+            Some(OwnScreenFlow::VaultDescriptor)
+        } else if self
+            .general()
+            .is_some_and(|g| g.backup_state != general::BackupSeedState::None)
+        {
+            Some(OwnScreenFlow::RecoveryPhrase)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn own_screen_view<'a>(
+        &'a self,
+        cache: &'a Cache,
+    ) -> Option<Element<'a, view::Message>> {
+        if let Some(kit) = view::settings::recovery_kit::dispatch(
+            &self.recovery_kit.flow,
+            &self.recovery_kit.pin,
+            self.recovery_kit.status.as_ref(),
+            &crate::services::recovery::identity_inputs(
+                cache.connect_email.as_deref(),
+                &cache.cube_name,
+            ),
+        ) {
+            return Some(kit);
+        }
+        if let Some(desc) = view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+        {
+            return Some(desc);
+        }
+        self.general().and_then(|g| {
+            view::settings::advanced::phrase_step(
+                &g.backup_state,
+                &g.backup_pin,
+                g.backup_mnemonic.as_deref().map(Vec::as_slice),
+                cache.chain(),
+            )
+        })
+    }
+
+    pub(crate) fn own_screen_escape_intent(&self) -> Option<view::Message> {
+        use recovery_kit::RecoveryKitState;
+        match &self.recovery_kit.flow {
+            RecoveryKitState::None => {}
+            RecoveryKitState::Completed { .. } => {
+                return Some(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                    view::RecoveryKitMessage::DismissCompleted,
+                )));
+            }
+            RecoveryKitState::PinEntry { .. }
+            | RecoveryKitState::PasskeyReauth { .. }
+            | RecoveryKitState::ProtectionChoice { .. }
+            | RecoveryKitState::PhonePreparing { .. }
+            | RecoveryKitState::PhoneVerify { .. }
+            | RecoveryKitState::PasswordEntry { .. }
+            | RecoveryKitState::ConfirmRemove
+            | RecoveryKitState::Error { .. } => {
+                return Some(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                    view::RecoveryKitMessage::Cancel,
+                )));
+            }
+            // The sealed kit waits to be saved; while the save dialog is
+            // open its answer decides what is recorded.
+            RecoveryKitState::KitFile { kit, .. } => {
+                return (!kit.busy()).then(|| {
+                    view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                        view::RecoveryKitMessage::Cancel,
+                    ))
+                });
+            }
+            RecoveryKitState::Uploading { .. }
+            | RecoveryKitState::SealingFile { .. }
+            | RecoveryKitState::PhoneSealing { .. }
+            | RecoveryKitState::Removing => {
+                return None;
+            }
+        }
+        if self.vault_descriptor.is_active() {
+            return Some(view::Message::Settings(
+                view::SettingsMessage::VaultDescriptor(view::VaultDescriptorMessage::Close),
+            ));
+        }
+        if let Some(g) = self.general() {
+            match g.backup_state {
+                general::BackupSeedState::None => {}
+                general::BackupSeedState::Completed => {
+                    return Some(view::Message::Settings(
+                        view::SettingsMessage::BackupMasterSeed(
+                            view::BackupWalletMessage::Complete,
+                        ),
+                    ));
+                }
+                _ => {
+                    return Some(view::Message::Settings(
+                        view::SettingsMessage::BackupMasterSeed(
+                            view::BackupWalletMessage::PreviousStep,
+                        ),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn cancel_own_screen_flow(&mut self) {
+        self.interrupt();
+        if matches!(
+            self.recovery_kit.flow,
+            recovery_kit::RecoveryKitState::PasskeyReauth { .. }
+        ) {
+            crate::services::passkey::reauth::cancel();
+        }
+        let kit_file_busy = matches!(
+            &self.recovery_kit.flow,
+            recovery_kit::RecoveryKitState::KitFile { kit, .. } if kit.busy()
+        );
+        if !kit_file_busy
+            && !matches!(
+                self.recovery_kit.flow,
+                recovery_kit::RecoveryKitState::None
+                    | recovery_kit::RecoveryKitState::Uploading { .. }
+                    | recovery_kit::RecoveryKitState::PhoneSealing { .. }
+                    | recovery_kit::RecoveryKitState::Removing
+            )
+        {
+            self.recovery_kit.reset_flow();
+        }
+    }
+
     /// Leaving Display & appearance for another section saves a Cube name
     /// that was typed but not yet submitted, as leaving the field does.
-    fn save_pending_name(&self, cache: &Cache) -> Task<Message> {
+    pub(crate) fn save_pending_name(&self, cache: &Cache) -> Task<Message> {
         match self
             .general()
             .and_then(|g| g.pending_cube_name(&cache.cube_name))
@@ -274,6 +427,19 @@ impl State for SettingsState {
         message: Message,
     ) -> Task<Message> {
         if let Message::View(view::Message::Settings(
+            view::SettingsMessage::GeneralSection
+            | view::SettingsMessage::PaymentChecksSection
+            | view::SettingsMessage::DataExportsSection
+            | view::SettingsMessage::RecoverySection
+            | view::SettingsMessage::AboutSection
+            | view::SettingsMessage::ConnectionsSection
+            | view::SettingsMessage::InstallStatsSection
+            | view::SettingsMessage::BackupMasterSeed(view::BackupWalletMessage::Start),
+        )) = &message
+        {
+            self.recovery_kit.clear_connect_recheck();
+        }
+        if let Message::View(view::Message::Settings(
             view::SettingsMessage::PaymentChecksSection
             | view::SettingsMessage::DataExportsSection
             | view::SettingsMessage::RecoverySection
@@ -299,13 +465,25 @@ impl State for SettingsState {
 
     fn view<'a>(&'a self, menu: &'a Menu, cache: &'a Cache) -> Element<'a, view::Message> {
         use iced::widget::Column;
-        // Recovery-Kit wizard takes over the entire settings page
-        // when active, the same way `BackupSeedState != None` does.
-        if !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None) {
+        let on_recovery_section = matches!(
+            menu,
+            Menu::Cube(crate::app::menu::CubeSubMenu::Settings(
+                crate::app::menu::CubeSettingsOption::Recovery
+            ))
+        );
+        // Recovery-Kit wizard takes over Backup & protection when active
+        // (and never hijacks unrelated Cube sections like Display & appearance).
+        if on_recovery_section
+            && !matches!(self.recovery_kit.flow, recovery_kit::RecoveryKitState::None)
+        {
             if let Some(wizard) = crate::app::view::settings::recovery_kit::dispatch(
                 &self.recovery_kit.flow,
                 &self.recovery_kit.pin,
                 self.recovery_kit.status.as_ref(),
+                &crate::services::recovery::identity_inputs(
+                    cache.connect_email.as_deref(),
+                    &cache.cube_name,
+                ),
             ) {
                 return crate::app::view::dashboard(
                     menu,
@@ -315,10 +493,16 @@ impl State for SettingsState {
             }
         }
         // So does the Vault descriptor, opened from Advanced on Backup.
-        if let Some(step) =
-            crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
-        {
-            return crate::app::view::dashboard(menu, cache, Column::new().spacing(20).push(step));
+        if on_recovery_section {
+            if let Some(step) =
+                crate::app::view::settings::advanced::descriptor_step(&self.vault_descriptor, cache)
+            {
+                return crate::app::view::dashboard(
+                    menu,
+                    cache,
+                    Column::new().spacing(20).push(step),
+                );
+            }
         }
         if let Some(setting) = &self.setting {
             // Reach into the concrete `GeneralSettingsState` (when
@@ -354,16 +538,19 @@ impl State for SettingsState {
     ) -> Task<Message> {
         self.setting = None;
         self.vault_descriptor.close();
+        self.recovery_kit.clear_connect_recheck();
         Task::none()
     }
 
     /// Leaving the page closes the recovery phrase and Vault descriptor
-    /// steps: neither stays in memory behind another page.
+    /// steps and drops any pending Connect slot recheck: none stay active
+    /// behind another page.
     fn interrupt(&mut self) {
         if let Some(setting) = &mut self.setting {
             setting.interrupt();
         }
         self.vault_descriptor.close();
+        self.recovery_kit.clear_connect_recheck();
     }
 }
 
@@ -471,5 +658,324 @@ mod btcb2_price_settings_tests {
         );
         assert_eq!(bitcoin.current_price_setting.currency, Currency::USD);
         std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod connect_recheck_invalidation_tests {
+    use super::*;
+    use crate::{
+        app::state::settings::recovery_kit::{ConnectCopyControl, RecoveryKitState, SeedSource},
+        app::view::{
+            BackupWalletMessage, RecoveryKitMessage, RecoveryKitMode, SettingsMessage,
+            VaultDescriptorMessage,
+        },
+        gui::settings_sheet::OwnScreenFlow,
+        services::coincube::{CoincubeClient, RecoveryKitStatus},
+    };
+
+    const MAINNET: &str = "mainnet";
+
+    fn no_kit_status() -> RecoveryKitStatus {
+        RecoveryKitStatus {
+            has_recovery_kit: false,
+            has_encrypted_seed: false,
+            has_encrypted_wallet_descriptor: false,
+            encryption_scheme: String::new(),
+            created_at: None,
+            updated_at: None,
+            owner_self: None,
+        }
+    }
+
+    fn arm_connect_recheck(rk: &mut recovery_kit::RecoveryKit, cache: &Cache) -> u64 {
+        rk.status = Some(no_kit_status());
+        rk.plan_kit_limit = Some(3);
+        let _ = recovery_kit::update(
+            rk,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![]),
+                rk.connect_cubes_generation_for_tests(),
+            ),
+            cache,
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        );
+        let _ = recovery_kit::update(
+            rk,
+            RecoveryKitMessage::StartConnectCopy(RecoveryKitMode::Create),
+            cache,
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        );
+        assert_eq!(
+            rk.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking,
+            "recheck should be in flight"
+        );
+        rk.connect_cubes_generation_for_tests()
+    }
+
+    #[test]
+    fn interrupt_section_switch_and_recovery_phrase_drop_pending_connect_recheck() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            datadir_path: crate::dir::CoincubeDirectory::new(root.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        // 1. Leaving Backup & protection (interrupt) drops the pending recheck.
+        let mut state = SettingsState::new(
+            "fixture-cube".into(),
+            PriceSetting::default(),
+            crate::app::settings::unit::UnitSetting::default(),
+        );
+        let generation = arm_connect_recheck(&mut state.recovery_kit, &cache);
+        state.interrupt();
+        let _ = recovery_kit::update(
+            &mut state.recovery_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+            &cache,
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        );
+        assert!(matches!(state.recovery_kit.flow, RecoveryKitState::None));
+        assert_eq!(
+            state.recovery_kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Offer
+        );
+
+        // 2. Switching to another Settings section drops the pending recheck.
+        let generation = arm_connect_recheck(&mut state.recovery_kit, &cache);
+        let _ = state.update(
+            None,
+            &cache,
+            Message::View(view::Message::Settings(SettingsMessage::GeneralSection)),
+        );
+        let _ = recovery_kit::update(
+            &mut state.recovery_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+            &cache,
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        );
+        assert!(matches!(state.recovery_kit.flow, RecoveryKitState::None));
+
+        // 3. Starting the Recovery Phrase flow drops the pending recheck.
+        let _ = state.update(
+            None,
+            &cache,
+            Message::View(view::Message::Settings(SettingsMessage::RecoverySection)),
+        );
+        let generation = arm_connect_recheck(&mut state.recovery_kit, &cache);
+        let _ = state.update(
+            None,
+            &cache,
+            Message::View(view::Message::Settings(SettingsMessage::BackupMasterSeed(
+                BackupWalletMessage::Start,
+            ))),
+        );
+        assert_eq!(
+            state.active_own_screen_flow(),
+            Some(OwnScreenFlow::RecoveryPhrase)
+        );
+        let _ = recovery_kit::update(
+            &mut state.recovery_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+            &cache,
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        );
+        assert!(matches!(state.recovery_kit.flow, RecoveryKitState::None));
+        assert_eq!(
+            state.active_own_screen_flow(),
+            Some(OwnScreenFlow::RecoveryPhrase)
+        );
+    }
+
+    #[test]
+    fn vault_descriptor_start_and_active_own_screen_guard_drop_pending_connect_recheck() {
+        use crate::services::coincube::{ConnectPlan, PlanEntitlements, PlanStatus, PlanTier};
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app::shell_tests::bitcoin_app(root.path());
+        // Load a Pro plan so `route_recovery_kit` syncs a non-zero kit limit
+        // and `ConnectCubesLoaded(Ok(vec![]))` would open the wizard if
+        // `connect_recheck` were still armed.
+        app.panels.connect.account.plan = Some(ConnectPlan {
+            plan: PlanTier::Pro,
+            status: PlanStatus::Active,
+            renewal_at: None,
+            entitlements: PlanEntitlements {
+                recovery_kit_limit: Some(3),
+                ..PlanEntitlements::default()
+            },
+            billing_cycle: None,
+            plan_provenance: None,
+            pending_plan: None,
+            pending_plan_at: None,
+            pending_billing_cycle: None,
+            payment_method: None,
+            auto_renew: None,
+            next_charge_at: None,
+            next_charge_amount: None,
+            grace_ends_at: None,
+        });
+        assert_eq!(app.panels.connect.account.connect_kit_limit(), Some(3));
+
+        // 1. Starting VaultDescriptor drops an in-flight connect recheck.
+        let generation =
+            arm_connect_recheck(&mut app.panels.global_settings.recovery_kit, &app.cache);
+        let _ = app.update(Message::View(view::Message::Settings(
+            SettingsMessage::VaultDescriptor(VaultDescriptorMessage::Start),
+        )));
+        let _ = app.update(Message::View(view::Message::Settings(
+            SettingsMessage::RecoveryKit(RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![]),
+                generation,
+            )),
+        )));
+        assert!(matches!(
+            app.panels.global_settings.recovery_kit.flow,
+            RecoveryKitState::None
+        ));
+        assert_eq!(
+            app.panels
+                .global_settings
+                .recovery_kit
+                .connect_copy_control(MAINNET),
+            ConnectCopyControl::Offer
+        );
+
+        // 2. Defense-in-depth in route_recovery_kit: even if a recheck was
+        // still set while another own-screen flow is active, ConnectCubesLoaded
+        // refreshes the cached Cubes without hijacking the active flow.
+        let generation =
+            arm_connect_recheck(&mut app.panels.global_settings.recovery_kit, &app.cache);
+        app.panels.global_settings.vault_descriptor.step = vault_descriptor::DescriptorStep::Intro;
+        assert_eq!(
+            app.panels.global_settings.active_own_screen_flow(),
+            Some(OwnScreenFlow::VaultDescriptor)
+        );
+        let _ = app.update(Message::View(view::Message::Settings(
+            SettingsMessage::RecoveryKit(RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![]),
+                generation,
+            )),
+        )));
+        assert!(matches!(
+            app.panels.global_settings.recovery_kit.flow,
+            RecoveryKitState::None
+        ));
+        assert_eq!(
+            app.panels.global_settings.active_own_screen_flow(),
+            Some(OwnScreenFlow::VaultDescriptor)
+        );
+    }
+
+    #[test]
+    fn failed_plan_fetch_retries_from_backup_load_status_and_save_to_connect() {
+        use crate::app::view::ConnectAccountMessage;
+        let _guard = crate::app::session::test_guard();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app::shell_tests::bitcoin_app(root.path());
+        app.panels.connect.account.client.set_token("test-token");
+        app.panels.connect.account.step =
+            crate::app::state::connect::account::ConnectFlowStep::Dashboard;
+        app.panels.connect.account.user = Some(crate::services::coincube::User {
+            id: 1,
+            email: "alice@example.invalid".into(),
+            email_verified: Some(true),
+            display_name: None,
+        });
+        app.panels.connect.cube.server_cube_id = Some(7);
+        app.panels.global_settings.recovery_kit.status = Some(no_kit_status());
+        let list_gen = app
+            .panels
+            .global_settings
+            .recovery_kit
+            .connect_cubes_generation_for_tests();
+        let _ = recovery_kit::update(
+            &mut app.panels.global_settings.recovery_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), list_gen),
+            &app.cache,
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        );
+
+        // Drive an initial failed plan reload through the account panel.
+        let gen = app.panels.connect.account.session_generation();
+        let _ = app.panels.connect.account.plan_fetch_task();
+        let _ = app.update(Message::View(view::Message::ConnectAccount(
+            ConnectAccountMessage::PlanReloaded(None, gen, u64::MAX),
+        )));
+        assert!(app.panels.connect.account.plan_fetch_failed());
+        assert!(app.panels.global_settings.recovery_kit.plan_fetch_failed);
+        assert_eq!(
+            app.panels
+                .global_settings
+                .recovery_kit
+                .connect_copy_control(MAINNET),
+            ConnectCopyControl::Offer
+        );
+
+        // StartConnectCopy retries the failed plan request and clears the flag.
+        let task = app.update(Message::View(view::Message::Settings(
+            SettingsMessage::RecoveryKit(RecoveryKitMessage::StartConnectCopy(
+                RecoveryKitMode::Create,
+            )),
+        )));
+        assert!(app
+            .panels
+            .global_settings
+            .recovery_kit
+            .has_pending_connect_recheck());
+        assert_eq!(task.units(), 2, "list_cubes and plan retry tasks spawned");
+        assert!(!app.panels.connect.account.plan_fetch_failed());
+        assert!(!app.panels.global_settings.recovery_kit.plan_fetch_failed);
+
+        // Fail again and confirm LoadStatus also triggers a plan retry.
+        app.panels
+            .global_settings
+            .recovery_kit
+            .clear_connect_recheck();
+        let _ = app.update(Message::View(view::Message::ConnectAccount(
+            ConnectAccountMessage::PlanReloaded(None, gen, u64::MAX),
+        )));
+        assert!(app.panels.connect.account.plan_fetch_failed());
+        let task = app.update(Message::View(view::Message::Settings(
+            SettingsMessage::RecoveryKit(RecoveryKitMessage::LoadStatus),
+        )));
+        assert!(task.units() >= 1, "LoadStatus retries failed plan fetch");
+        assert!(!app.panels.connect.account.plan_fetch_failed());
+        assert!(!app.panels.global_settings.recovery_kit.plan_fetch_failed);
     }
 }

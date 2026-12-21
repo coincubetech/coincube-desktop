@@ -42,7 +42,8 @@ use crate::services::coincube::{
 };
 use crate::services::connect::crypto::CubeEncryptionKey;
 use crate::services::inheritance::{
-    find_owner_self_recipient, seal_and_upload_owner_self, OwnerSelfError,
+    find_owner_self_recipient, resolve_owner_self_recipient, seal_and_upload_owner_self_resolved,
+    OwnerSelfError, ResolvedOwnerSelf,
 };
 use crate::services::recovery::{
     self, DescriptorBlob, DescriptorBlobCube, DescriptorBlobSigner, DescriptorBlobVault,
@@ -330,6 +331,24 @@ pub enum RecoveryKitState {
     PhoneSealing {
         mode: RecoveryKitMode,
     },
+    /// Fetching and opening the phone recovery key before anything is sealed
+    /// (CDSK-79 D1). Carries the unlocked mnemonic on to the verification step.
+    PhonePreparing {
+        mode: RecoveryKitMode,
+        mnemonic: Option<Zeroizing<Vec<String>>>,
+    },
+    /// The owner compares the key's verification code with COINCUBE Mobile and,
+    /// for a Full-Cube key, agrees to seal the Master Seed Phrase to it
+    /// (CDSK-79 D1). Skipped when the key matches the Cube's stored pin.
+    PhoneVerify {
+        mode: RecoveryKitMode,
+        mnemonic: Option<Zeroizing<Vec<String>>>,
+        resolved: ResolvedOwnerSelf,
+        /// A different key was checked before: say so.
+        key_changed: bool,
+        code_confirmed: bool,
+        seed_confirmed: bool,
+    },
     /// A passkey Cube's stand-in for `PinEntry`: the system Touch ID sheet is
     /// up, re-authenticating so the Kit can carry the master seed (**I11**).
     ///
@@ -361,6 +380,19 @@ pub enum RecoveryKitState {
         updated_at: String,
         now_has_seed: bool,
         now_has_descriptor: bool,
+    },
+    /// The kit file is being sealed (CDSK-13). Carries the password step's
+    /// inputs, as `Uploading` does, so a failed seal returns to it intact.
+    SealingFile {
+        pending: PasswordEntryPending,
+    },
+    /// The kit is sealed and waits to be saved as a file. `kit` holds the
+    /// sealed kit (ciphertext) and the save's progress; `fingerprint` is the
+    /// digest of the wallet descriptor part, `None` for a seed-only kit.
+    KitFile {
+        kit: Box<crate::home::kit_step::KitFlow>,
+        fingerprint: Option<String>,
+        cube_name: String,
     },
     /// Full-page confirmation before any delete happens (master F5). Lists which
     /// backup paths will be torn down (derived from the current `rk.status` in
@@ -400,6 +432,27 @@ impl std::fmt::Debug for RecoveryKitState {
             Self::PhoneSealing { mode } => {
                 f.debug_struct("PhoneSealing").field("mode", mode).finish()
             }
+            Self::PhonePreparing { mode, mnemonic } => f
+                .debug_struct("PhonePreparing")
+                .field("mode", mode)
+                .field("mnemonic", &mnemonic.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::PhoneVerify {
+                mode,
+                mnemonic,
+                resolved,
+                key_changed,
+                code_confirmed,
+                seed_confirmed,
+            } => f
+                .debug_struct("PhoneVerify")
+                .field("mode", mode)
+                .field("mnemonic", &mnemonic.as_ref().map(|_| "<redacted>"))
+                .field("resolved", resolved)
+                .field("key_changed", key_changed)
+                .field("code_confirmed", code_confirmed)
+                .field("seed_confirmed", seed_confirmed)
+                .finish(),
             Self::PasswordEntry {
                 mode,
                 mnemonic,
@@ -436,6 +489,11 @@ impl std::fmt::Debug for RecoveryKitState {
                 .field("now_has_seed", now_has_seed)
                 .field("now_has_descriptor", now_has_descriptor)
                 .finish(),
+            Self::SealingFile { pending } => f
+                .debug_struct("SealingFile")
+                .field("pending", pending)
+                .finish(),
+            Self::KitFile { kit, .. } => f.debug_struct("KitFile").field("kit", kit).finish(),
             Self::ConfirmRemove => write!(f, "ConfirmRemove"),
             Self::Removing => write!(f, "Removing"),
             Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
@@ -479,6 +537,378 @@ pub struct RecoveryKit {
     /// `RecoveryProtectionMode::Both`; consumed in the `UploadResult` handler;
     /// cleared on `reset_flow`.
     pub also_phone_seal: bool,
+    /// "Both" protection mode: what the password upload stored
+    /// (`now_has_seed`, `now_has_descriptor`) before the chained phone seal
+    /// started, so the completion screen can report the union of both halves
+    /// once the phone half succeeds. Set only when the chain starts; taken by
+    /// the `PhoneSealResult` handler; cleared on `reset_flow`.
+    chained_password_halves: Option<(bool, bool)>,
+    /// The plan's Connect kit limit per network
+    /// (`PlanEntitlements::recovery_kit_limit`, 0 for a lapsed plan), `None`
+    /// while the plan is not loaded. Set by the App before each update.
+    pub plan_kit_limit: Option<u32>,
+    /// True when the latest plan fetch failed and no plan has loaded yet.
+    /// Lets Backup offer a retry while keeping uploads gated until a plan loads.
+    pub plan_fetch_failed: bool,
+    /// The account's Cubes from the last `list_cubes()`, `None` until one
+    /// answered. Feeds [`hosted_kit_slot`].
+    connect_cubes: Option<Vec<ConnectCubeKit>>,
+    /// Whether the last `list_cubes()` reported a Connect kit for this Cube.
+    /// Feeds [`hosted_kit_slot`] when detailed `status` has not caught up yet;
+    /// cleared when fresh status loads or the Cube list is dropped.
+    connect_target_has_kit: bool,
+    /// Incremented by each `list_cubes()` request; older answers are dropped.
+    connect_cubes_generation: u64,
+    /// "Save to Connect…" was pressed and the slot is being checked again:
+    /// the wizard opens in this mode once `list_cubes()` answers `Allowed`.
+    connect_recheck: Option<RecoveryKitMode>,
+    /// Connect refused an upload with `RECOVERY_KIT_LIMIT_REACHED` after the
+    /// check allowed it. Holds the row on the refused line until a fresh
+    /// `list_cubes()` answer replaces what the check knew.
+    connect_refused: bool,
+    /// The last `list_cubes()` failed and no newer one is in flight. With no
+    /// list to count, the row offers "Save to Connect…" instead of waiting
+    /// on an answer that is not coming: the press asks again.
+    connect_cubes_failed: bool,
+    /// Where the open wizard keeps the kit: a file, or Connect.
+    destination: KitDestination,
+    /// Incremented when a kit file seal starts and when the flow is reset;
+    /// a seal's answer for an older flow is dropped.
+    file_generation: u64,
+}
+
+/// Where the wizard keeps the kit it makes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KitDestination {
+    /// A `.cubekit` file. Needs nothing from Connect, on any plan.
+    File,
+    /// This Cube's kit on Connect, as on master.
+    #[default]
+    Connect,
+}
+
+// ── Connect kit slot (CDSK-13) ───────────────────────────────────────────────
+
+/// One of the account's Cubes as `list_cubes()` reports it, reduced to what
+/// the Connect kit slot check reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectCubeKit {
+    pub id: u64,
+    /// The API network string (`mainnet`, `testnet4`, …).
+    pub network: String,
+    pub has_recovery_kit: bool,
+}
+
+impl From<&crate::services::coincube::CubeResponse> for ConnectCubeKit {
+    fn from(cube: &crate::services::coincube::CubeResponse) -> Self {
+        Self {
+            id: cube.id,
+            network: cube.network.clone(),
+            has_recovery_kit: cube.has_recovery_kit,
+        }
+    }
+}
+
+/// Whether Connect has a kit slot for this Cube's copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostedKitSlot {
+    Allowed,
+    /// Every slot the plan has on this network is in use (`limit` 0: the
+    /// plan keeps no kits on Connect).
+    Refused {
+        limit: u32,
+        used: u32,
+    },
+    /// The plan or the account's Cubes have not loaded yet.
+    Unknown,
+}
+
+/// The Connect kit slot check. A Cube that already has a kit on Connect
+/// keeps its slot on any plan, so it is allowed before the plan is read.
+/// Otherwise `limit` is the plan's per-network limit (`None` while the plan
+/// is not loaded) and `cubes` the account's Cubes (`None` until listed);
+/// only kits on `network` count against it.
+pub fn hosted_kit_slot(
+    limit: Option<u32>,
+    cubes: Option<&[ConnectCubeKit]>,
+    network: &str,
+    target_has_connect_kit: bool,
+) -> HostedKitSlot {
+    if target_has_connect_kit {
+        return HostedKitSlot::Allowed;
+    }
+    let Some(limit) = limit else {
+        return HostedKitSlot::Unknown;
+    };
+    let used = cubes.map(|cubes| {
+        let count = cubes
+            .iter()
+            .filter(|cube| cube.has_recovery_kit && cube.network == network)
+            .count();
+        <u32 as std::convert::TryFrom<usize>>::try_from(count).unwrap_or(u32::MAX)
+    });
+    match used {
+        // A plan with no slots needs no count.
+        None if limit == 0 => HostedKitSlot::Refused { limit, used: 0 },
+        None => HostedKitSlot::Unknown,
+        Some(used) if used < limit => HostedKitSlot::Allowed,
+        Some(used) => HostedKitSlot::Refused { limit, used },
+    }
+}
+
+/// The Recovery Kit row's Connect copy control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectCopyControl {
+    /// No separate Connect action: the status is not usable, or the Cube
+    /// already has a kit on Connect (Update and Remove cover it).
+    Hidden,
+    /// "Save to Connect…", enabled.
+    Offer,
+    /// "Checking your plan…", disabled.
+    Checking,
+    /// One muted Off line naming the plan's limit, in place of the button.
+    Refused { limit: u32 },
+}
+
+/// Whether Connect already holds any kit for this Cube — a password kit or
+/// phone (`owner-self`) envelopes. Both share the Cube's one Connect kit slot,
+/// and a status payload or test fixture may report `owner_self` envelopes with
+/// `has_recovery_kit: false`.
+fn status_has_connect_kit(status: Option<&RecoveryKitStatus>) -> bool {
+    status.is_some_and(|s| s.has_recovery_kit || backup_overview(Some(s)).any_enabled())
+}
+
+impl RecoveryKit {
+    /// The slot check for this Cube's Connect copy on `network` (the API
+    /// network string).
+    pub fn connect_slot(&self, network: &str) -> HostedKitSlot {
+        let status_has = status_has_connect_kit(self.status.as_ref());
+        let target_has = status_has || self.connect_target_has_kit;
+        let slot = hosted_kit_slot(
+            self.plan_kit_limit,
+            self.connect_cubes.as_deref(),
+            network,
+            target_has,
+        );
+        match slot {
+            // Connect's own refusal outranks a count or cached list match it disagrees with.
+            _ if self.connect_refused && !status_has => {
+                let limit = self.plan_kit_limit.unwrap_or(0);
+                let used = match slot {
+                    HostedKitSlot::Refused { used, .. } => used,
+                    _ => limit,
+                };
+                HostedKitSlot::Refused { limit, used }
+            }
+            slot => slot,
+        }
+    }
+
+    /// What the row shows for the Connect copy. The kit file action is
+    /// never read from here: it ignores the plan.
+    pub fn connect_copy_control(&self, network: &str) -> ConnectCopyControl {
+        let Some(status) = self.status.as_ref() else {
+            return ConnectCopyControl::Hidden;
+        };
+        if self.status_stale || status_has_connect_kit(Some(status)) {
+            return ConnectCopyControl::Hidden;
+        }
+        if self.connect_recheck.is_some() {
+            return ConnectCopyControl::Checking;
+        }
+        match self.connect_slot(network) {
+            HostedKitSlot::Allowed => ConnectCopyControl::Offer,
+            // The plan is loaded but the Cube list failed, or the plan request
+            // failed while no plan is loaded: offer a retry without allowing an
+            // unchecked upload.
+            HostedKitSlot::Unknown
+                if (self.connect_cubes_failed && self.plan_kit_limit.is_some())
+                    || (self.plan_fetch_failed && self.plan_kit_limit.is_none()) =>
+            {
+                ConnectCopyControl::Offer
+            }
+            HostedKitSlot::Unknown => ConnectCopyControl::Checking,
+            HostedKitSlot::Refused { limit, .. } => ConnectCopyControl::Refused { limit },
+        }
+    }
+}
+
+/// The refused line: the plan's slots on this network are all in use, or
+/// (limit 0, Free or lapsed) the plan keeps none. The count is never 0.
+pub fn connect_refusal_line(limit: u32, chain: ChainId) -> String {
+    use coincube_ui::locale::Text as CopyText;
+    if limit == 0 {
+        CopyText::KitConnectPlanKeepsNone.get().to_string()
+    } else {
+        CopyText::KitConnectSlotsFull
+            .get()
+            .replace("{limit}", &limit.to_string())
+            .replace("{network}", crate::home::launcher_network_name(chain))
+    }
+}
+
+/// Ask Connect for the account's Cubes, for the slot check.
+fn load_connect_cubes(rk: &mut RecoveryKit, client: Option<CoincubeClient>) -> Task<Message> {
+    let Some(client) = client else {
+        return Task::none();
+    };
+    rk.connect_cubes_generation = rk.connect_cubes_generation.wrapping_add(1);
+    rk.connect_cubes_failed = false;
+    let generation = rk.connect_cubes_generation;
+    Task::perform(
+        async move {
+            client
+                .list_cubes()
+                .await
+                .map(|cubes| cubes.iter().map(ConnectCubeKit::from).collect())
+                .map_err(|e| e.to_string())
+        },
+        move |res| {
+            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                RecoveryKitMessage::ConnectCubesLoaded(res, generation),
+            )))
+        },
+    )
+}
+
+/// "Save to Connect…": show Checking at once and list the Cubes again. A
+/// second press while the check runs does nothing.
+fn start_connect_copy(
+    rk: &mut RecoveryKit,
+    mode: RecoveryKitMode,
+    network: &str,
+    client: Option<CoincubeClient>,
+) -> Task<Message> {
+    if rk.connect_recheck.is_some()
+        || !matches!(rk.flow, RecoveryKitState::None)
+        || rk.connect_copy_control(network) != ConnectCopyControl::Offer
+    {
+        return Task::none();
+    }
+    if client.is_none() {
+        return Task::done(Message::View(view::Message::ShowError(
+            "Sign in to Connect to back up your Recovery Kit.".to_owned(),
+        )));
+    }
+    rk.connect_recheck = Some(mode);
+    load_connect_cubes(rk, client)
+}
+
+/// A `list_cubes()` answer. A fresh list replaces what the check knew,
+/// Connect's earlier refusal included. When "Save to Connect…" is waiting
+/// on it, an `Allowed` answer opens the wizard; any other leaves the row
+/// showing the answer.
+#[allow(clippy::too_many_arguments)]
+fn apply_connect_cubes(
+    rk: &mut RecoveryKit,
+    res: Result<Vec<ConnectCubeKit>, String>,
+    network: &str,
+    scope: RecoveryKitScope<'_>,
+    seed_source: SeedSource,
+    client: Option<&CoincubeClient>,
+    server_cube_id: Option<u64>,
+    imported: Option<&ImportedBackupSource>,
+) -> Task<Message> {
+    let recheck = rk.connect_recheck.take();
+    match res {
+        Ok(cubes) => {
+            // Connect's list may know of a kit this Cube gained elsewhere.
+            let listed_kit = server_cube_id.is_some_and(|id| {
+                cubes
+                    .iter()
+                    .any(|cube| cube.id == id && cube.has_recovery_kit)
+            });
+            rk.connect_cubes = Some(cubes);
+            rk.connect_target_has_kit = listed_kit;
+            rk.connect_refused = false;
+            rk.connect_cubes_failed = false;
+            let Some(mode) = recheck else {
+                // If Connect's Cube list already reports a kit for this Cube
+                // that detailed status does not show yet, refresh status so
+                // the row catches up instead of treating the kit as absent.
+                if listed_kit && !status_has_connect_kit(rk.status.as_ref()) {
+                    return force_load_status(rk, client.cloned(), server_cube_id);
+                }
+                return Task::none();
+            };
+            // Another flow opened while the check ran. Its start clears the
+            // check; this is the second guard. The answer updates the row
+            // and opens nothing.
+            if !matches!(rk.flow, RecoveryKitState::None) {
+                return Task::none();
+            }
+            let target_has = listed_kit || status_has_connect_kit(rk.status.as_ref());
+            match hosted_kit_slot(
+                rk.plan_kit_limit,
+                rk.connect_cubes.as_deref(),
+                network,
+                target_has,
+            ) {
+                HostedKitSlot::Allowed => start_recovery_kit(
+                    rk,
+                    mode,
+                    KitDestination::Connect,
+                    scope,
+                    seed_source,
+                    client,
+                    server_cube_id,
+                    imported,
+                ),
+                // The row now shows the refused line in place of the
+                // button; nothing opens. Focus moves to the next button
+                // (Remove… when the row has one), else the one before.
+                HostedKitSlot::Refused { .. } => {
+                    use crate::app::view::settings::general::{KIT_PRIMARY_ID, KIT_REMOVE_ID};
+                    let remove_shown = backup_overview(rk.status.as_ref()).any_enabled()
+                        && !rk.status_stale
+                        && !rk.status_loading;
+                    let next = if remove_shown {
+                        KIT_REMOVE_ID
+                    } else {
+                        KIT_PRIMARY_ID
+                    };
+                    Task::done(Message::View(view::Message::FocusAction(
+                        iced::advanced::widget::Id::new(next),
+                    )))
+                }
+                // The plan is still loading: the row keeps Checking.
+                HostedKitSlot::Unknown => Task::none(),
+            }
+        }
+        Err(e) => {
+            tracing::warn!("list_cubes for the Connect kit slot failed: {}", e);
+            // The cached count is no longer trusted after a failed refresh.
+            rk.connect_cubes = None;
+            rk.connect_target_has_kit = false;
+            rk.connect_cubes_failed = true;
+            match recheck {
+                Some(_) => Task::done(Message::View(view::Message::ShowError(kit_toast(
+                    "Couldn't check your plan",
+                    "Check your internet connection and try again.",
+                    &e,
+                )))),
+                None => Task::none(),
+            }
+        }
+    }
+}
+
+/// Connect refused the upload: no slot is free. The wizard closes, the row
+/// shows the refused line, and the kit file action stays as it was.
+fn apply_upload_limit_reached(rk: &mut RecoveryKit) -> Task<Message> {
+    let in_flight = matches!(rk.flow, RecoveryKitState::Uploading { .. })
+        || (matches!(rk.flow, RecoveryKitState::PhoneSealing { .. })
+            && rk.chained_password_halves.is_none());
+    if !in_flight {
+        return Task::none();
+    }
+    rk.reset_flow();
+    rk.connect_refused = true;
+    rk.connect_target_has_kit = false;
+    // Invalidate any `list_cubes()` started before Connect refused the upload
+    // so an older response cannot clear this refusal.
+    rk.connect_cubes_generation = rk.connect_cubes_generation.wrapping_add(1);
+    Task::none()
 }
 
 impl RecoveryKit {
@@ -493,6 +923,17 @@ impl RecoveryKit {
             pin_attempt: None,
             nudge_on_next_status_load: false,
             also_phone_seal: false,
+            chained_password_halves: None,
+            plan_kit_limit: None,
+            plan_fetch_failed: false,
+            connect_cubes: None,
+            connect_target_has_kit: false,
+            connect_cubes_generation: 0,
+            connect_recheck: None,
+            connect_refused: false,
+            connect_cubes_failed: false,
+            destination: KitDestination::default(),
+            file_generation: 0,
         }
     }
 
@@ -503,6 +944,81 @@ impl RecoveryKit {
         self.pin.clear();
         self.pin_attempt = None;
         self.also_phone_seal = false;
+        self.chained_password_halves = None;
+        // A "Save to Connect…" check still in flight must not open the
+        // wizard after the flow it belonged to was closed.
+        self.connect_recheck = None;
+        self.destination = KitDestination::default();
+        self.file_generation = self.file_generation.wrapping_add(1);
+    }
+
+    /// Drop any pending "Save to Connect…" recheck so a delayed `list_cubes()`
+    /// answer only refreshes the row instead of opening the wizard.
+    pub(crate) fn clear_connect_recheck(&mut self) {
+        self.connect_recheck = None;
+    }
+
+    pub(crate) fn has_pending_connect_recheck(&self) -> bool {
+        self.connect_recheck.is_some()
+    }
+
+    /// Drop the signed-in account's Connect slot cache and invalidate any
+    /// `list_cubes()` request still in flight for the previous session.
+    pub(crate) fn clear_connect_slot_state(&mut self) {
+        self.plan_kit_limit = None;
+        self.plan_fetch_failed = false;
+        self.connect_cubes = None;
+        self.connect_target_has_kit = false;
+        self.connect_cubes_generation = self.connect_cubes_generation.wrapping_add(1);
+        self.connect_recheck = None;
+        self.connect_refused = false;
+        self.connect_cubes_failed = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_cubes_generation_for_tests(&self) -> u64 {
+        self.connect_cubes_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_connect_slot_for_tests(
+        &mut self,
+        limit: Option<u32>,
+        cubes: Vec<ConnectCubeKit>,
+        target_has_kit: bool,
+        refused: bool,
+        failed: bool,
+    ) -> u64 {
+        self.plan_kit_limit = limit;
+        self.connect_cubes = Some(cubes);
+        self.connect_target_has_kit = target_has_kit;
+        self.connect_refused = refused;
+        self.connect_cubes_failed = failed;
+        self.connect_recheck = Some(RecoveryKitMode::Create);
+        self.connect_cubes_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_slot_cache_empty_for_tests(&self) -> bool {
+        self.plan_kit_limit.is_none()
+            && self.connect_cubes.is_none()
+            && !self.connect_target_has_kit
+            && self.connect_recheck.is_none()
+            && !self.connect_refused
+            && !self.connect_cubes_failed
+    }
+
+    /// Where the Recovery Kit action keeps the kit. A Cube with a kit on
+    /// Connect — a password kit or phone (`owner-self`) envelopes — updates
+    /// that kit on Connect so `Rotate` can reach `ProtectionChoice` and
+    /// re-seal the phone copy. Any other Cube makes a kit file, which no plan
+    /// limits; "Save to Connect…" is its Connect copy.
+    fn kit_action_destination(&self) -> KitDestination {
+        if status_has_connect_kit(self.status.as_ref()) {
+            KitDestination::Connect
+        } else {
+            KitDestination::File
+        }
     }
 }
 
@@ -559,7 +1075,52 @@ pub fn update_with_imported(
         return task;
     }
     match msg {
-        RecoveryKitMessage::LoadStatus => load_status(rk, client, server_cube_id),
+        RecoveryKitMessage::LoadStatus => {
+            let was_loading = rk.status_loading;
+            let status = load_status(rk, client.clone(), server_cube_id);
+            if !was_loading && rk.status_loading {
+                // A fresh status load spawns a new `list_cubes()` and supersedes
+                // any earlier "Save to Connect…" recheck: its answer only refreshes
+                // the row instead of opening the wizard.
+                rk.connect_recheck = None;
+                // The slot check reads the account's Cubes; list them with
+                // every fresh status.
+                Task::batch([status, load_connect_cubes(rk, client)])
+            } else {
+                status
+            }
+        }
+
+        RecoveryKitMessage::StartConnectCopy(mode) => {
+            start_connect_copy(rk, mode, &network_str(cache.chain()), client)
+        }
+
+        RecoveryKitMessage::ConnectCubesLoaded(res, generation)
+            if generation == rk.connect_cubes_generation =>
+        {
+            apply_connect_cubes(
+                rk,
+                res,
+                &network_str(cache.chain()),
+                RecoveryKitScope {
+                    cache,
+                    local_cube_id,
+                },
+                seed_source,
+                client.as_ref(),
+                server_cube_id,
+                imported.as_ref(),
+            )
+        }
+        RecoveryKitMessage::ConnectCubesLoaded(..) => Task::none(),
+
+        RecoveryKitMessage::UploadLimitReached => apply_upload_limit_reached(rk),
+
+        RecoveryKitMessage::KitFileSealed(generation, res) => {
+            apply_kit_file_sealed(rk, generation, res, cache, local_cube_id)
+        }
+
+        RecoveryKitMessage::KitFile(msg) => update_kit_file(rk, msg, cache, local_cube_id),
 
         RecoveryKitMessage::StatusLoaded(res, generation) if generation == rk.status_generation => {
             apply_kit_status(rk, res, cache, local_cube_id)
@@ -569,6 +1130,21 @@ pub fn update_with_imported(
         RecoveryKitMessage::Start(mode) => start_recovery_kit(
             rk,
             mode,
+            rk.kit_action_destination(),
+            RecoveryKitScope {
+                cache,
+                local_cube_id,
+            },
+            seed_source,
+            client.as_ref(),
+            server_cube_id,
+            imported.as_ref(),
+        ),
+
+        RecoveryKitMessage::StartFile => start_recovery_kit(
+            rk,
+            RecoveryKitMode::Create,
+            KitDestination::File,
             RecoveryKitScope {
                 cache,
                 local_cube_id,
@@ -672,6 +1248,41 @@ pub fn update_with_imported(
             apply_phone_seal_result(rk, res, cache, local_cube_id, client, server_cube_id)
         }
 
+        RecoveryKitMessage::PhonePrepared(res) => apply_phone_prepared(
+            rk,
+            res,
+            cache,
+            local_cube_id,
+            client,
+            server_cube_id,
+            wallet,
+            imported,
+        ),
+
+        RecoveryKitMessage::PhoneVerifyCodeConfirmed(checked) => {
+            if let RecoveryKitState::PhoneVerify { code_confirmed, .. } = &mut rk.flow {
+                *code_confirmed = checked;
+            }
+            Task::none()
+        }
+
+        RecoveryKitMessage::PhoneVerifySeedConfirmed(checked) => {
+            if let RecoveryKitState::PhoneVerify { seed_confirmed, .. } = &mut rk.flow {
+                *seed_confirmed = checked;
+            }
+            Task::none()
+        }
+
+        RecoveryKitMessage::PhoneVerifySubmit => submit_phone_verify(
+            rk,
+            cache,
+            local_cube_id,
+            client,
+            server_cube_id,
+            wallet,
+            imported,
+        ),
+
         RecoveryKitMessage::SubmitPassword => submit_password(
             rk,
             cache,
@@ -698,7 +1309,7 @@ pub fn update_with_imported(
         RecoveryKitMessage::DismissCompleted => {
             rk.reset_flow();
             // Re-fetch status so the card shows the new state.
-            load_status(rk, client, server_cube_id)
+            reload_after_change(rk, client, server_cube_id)
         }
 
         RecoveryKitMessage::Remove => {
@@ -706,6 +1317,7 @@ pub fn update_with_imported(
             // on the first press. Take over the page with a confirmation screen
             // that names exactly which backup paths will be torn down; the
             // actual delete runs only on `ConfirmRemove`. Cancel → `reset_flow`.
+            rk.connect_recheck = None;
             rk.flow = RecoveryKitState::ConfirmRemove;
             Task::none()
         }
@@ -741,6 +1353,7 @@ fn reject_kit_update(
     if matches!(
         msg,
         RecoveryKitMessage::Start(_)
+            | RecoveryKitMessage::StartConnectCopy(_)
             | RecoveryKitMessage::Remove
             | RecoveryKitMessage::ConfirmRemove
     ) && (rk.status_loading || rk.status_stale || rk.status.is_none())
@@ -769,6 +1382,7 @@ fn apply_kit_status(
         Ok(Some(s)) => {
             rk.status = Some(s);
             rk.status_stale = false;
+            rk.connect_target_has_kit = false;
         }
         Ok(None) => {
             // 404 — no kit on the server; render card in
@@ -783,6 +1397,7 @@ fn apply_kit_status(
                 owner_self: None,
             });
             rk.status_stale = false;
+            rk.connect_target_has_kit = false;
         }
         Err(e) => {
             tracing::warn!("get_recovery_kit_status failed: {}", e);
@@ -857,9 +1472,11 @@ fn apply_kit_status(
     Task::batch(reconcile.into_iter().chain(nudge))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_recovery_kit(
     rk: &mut RecoveryKit,
     mode: RecoveryKitMode,
+    destination: KitDestination,
     scope: RecoveryKitScope<'_>,
     seed_source: SeedSource,
     client: Option<&CoincubeClient>,
@@ -872,6 +1489,10 @@ fn start_recovery_kit(
     } = scope;
     rk.pin.clear();
     rk.pin_attempt = None;
+    // This flow replaces a "Save to Connect…" check still in flight: its
+    // late answer must not start the wizard over.
+    rk.connect_recheck = None;
+    rk.destination = destination;
     if let Some(error) = imported_backup_source_error(cache, local_cube_id, imported) {
         rk.flow = RecoveryKitState::Error {
             message: error.into(),
@@ -884,7 +1505,12 @@ fn start_recovery_kit(
     // `submit_password` would always fail — and the user
     // would've re-entered their PIN and typed a password
     // for nothing. Fail fast and point them at sign-in.
-    match start_guard(client, server_cube_id) {
+    // A kit file needs neither: it is sealed and saved on this computer.
+    let guard = match destination {
+        KitDestination::File => StartGuard::Ok,
+        KitDestination::Connect => start_guard(client, server_cube_id),
+    };
+    match guard {
         StartGuard::Ok => {}
         StartGuard::NotSignedIn => {
             rk.flow = RecoveryKitState::Error {
@@ -1031,6 +1657,7 @@ fn select_kit_protection(
         }
         RecoveryProtectionMode::Phone => {
             rk.also_phone_seal = false;
+            rk.chained_password_halves = None;
             start_phone_seal(
                 rk,
                 cache,
@@ -1090,9 +1717,25 @@ fn apply_phone_seal_result(
     if !matches!(rk.flow, RecoveryKitState::PhoneSealing { .. }) {
         return Task::none();
     }
+    // In "Both" mode the password half already uploaded; take what it
+    // stored so the completion screen reports both halves together.
+    let password_halves = rk.chained_password_halves.take();
     match res {
         Ok(outcome) => {
+            // End on the same "Recovery Kit backed up" screen the password
+            // path shows (CDSK-58). Dropping straight back to the card made
+            // the phone step look like it had failed, and the card's button
+            // reopened the chooser with "Use my phone" ready again. What the
+            // screen reports is what the seal actually stored, merged with the
+            // password half in "Both" mode.
+            let (password_seed, password_descriptor) = password_halves.unwrap_or((false, false));
+            let completed = RecoveryKitState::Completed {
+                updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                now_has_seed: outcome.has_seed || password_seed,
+                now_has_descriptor: outcome.has_descriptor || password_descriptor,
+            };
             rk.reset_flow();
+            rk.flow = completed;
             // The cached answer predates the seal. Until Connect answers again,
             // Settings and the Launcher both use the newly persisted record.
             rk.status = None;
@@ -1111,7 +1754,7 @@ fn apply_phone_seal_result(
             let persist = update_cube_settings(cache, local_cube_id, move |cube| {
                 apply_phone_sealed(cube, outcome)
             });
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             let toast = Task::done(Message::View(view::Message::ShowToast(
                 log::Level::Info,
                 "Backed up to your phone. You can restore this Cube by approving in \
@@ -1128,7 +1771,7 @@ fn apply_phone_seal_result(
             // `rk.status`, not the `Error` flow) so the inline card reflects
             // the real server state once the user dismisses the error —
             // otherwise it keeps showing the pre-upload cache.
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             Task::batch([
                 Task::done(Message::View(view::Message::ShowError(kit_toast(
                     "Couldn't finish sealing your Recovery Kit",
@@ -1179,6 +1822,7 @@ fn apply_kit_upload_result(
             // the borrow before `start_phone_seal` reborrows `rk`).
             if rk.also_phone_seal {
                 rk.also_phone_seal = false;
+                rk.chained_password_halves = Some((now_has_seed, now_has_descriptor));
                 let (mode, mnemonic) = match &mut rk.flow {
                     RecoveryKitState::Uploading { pending } => {
                         (pending.mode, pending.mnemonic.take())
@@ -1253,7 +1897,7 @@ fn confirm_kit_removal(
         // No-op guard: nothing enabled (e.g. status changed underneath
         // us). Return to the card rather than firing empty deletes.
         rk.reset_flow();
-        return load_status(rk, Some(client), server_cube_id);
+        return reload_after_change(rk, Some(client), server_cube_id);
     }
     rk.flow = RecoveryKitState::Removing;
     Task::perform(
@@ -1281,7 +1925,7 @@ fn apply_kit_removal_result(
             // fingerprint slots — Remove-all left nothing backed up, by
             // either method (per-method drift, PR 3).
             let persist = clear_recovery_kit_state(cache, local_cube_id);
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             Task::batch([persist, reload])
         }
         Err(RemoveFailure {
@@ -1302,7 +1946,7 @@ fn apply_kit_removal_result(
             // What the phone copy held when this device last saw the status,
             // read before the reload below can replace it.
             let remaining = holds_after_password_removal(rk.status.as_ref());
-            let reload = load_status(rk, client, server_cube_id);
+            let reload = reload_after_change(rk, client, server_cube_id);
             // `load_status` only fixes the in-memory `rk.status`; the
             // persisted per-method state drives `has_recovery_kit()` /
             // `connect_state()`. When the password kit was already torn
@@ -1339,6 +1983,43 @@ fn apply_phone_detection_result(rk: &mut RecoveryKit, outcome: PhoneKeyOutcome) 
     };
     set_phone_detection(rk, status);
     Task::none()
+}
+
+/// Reload after this Cube's backups on Connect changed (a kit saved, sealed
+/// or removed). The listed Cubes predate the change, and a count that still
+/// includes a kit this Cube no longer has would keep the Connect copy
+/// refused, so the list is dropped and asked for again with the status: the
+/// row shows Checking until Connect answers.
+fn reload_after_change(
+    rk: &mut RecoveryKit,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+) -> Task<Message> {
+    let status = force_load_status(rk, client.clone(), server_cube_id);
+    if client.is_some() {
+        rk.connect_cubes = None;
+        rk.connect_target_has_kit = false;
+    }
+    Task::batch([status, load_connect_cubes(rk, client)])
+}
+
+/// Supersede any in-flight status load so an older status response cannot
+/// overwrite a newer state transition (for example, when `list_cubes()`
+/// already discovered a Connect kit for this Cube or after a Connect
+/// mutation).
+fn force_load_status(
+    rk: &mut RecoveryKit,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+) -> Task<Message> {
+    if client.is_none() || server_cube_id.is_none() {
+        return Task::none();
+    }
+    if rk.status_loading {
+        rk.status_generation = rk.status_generation.wrapping_add(1);
+        rk.status_loading = false;
+    }
+    load_status(rk, client, server_cube_id)
 }
 
 fn load_status(
@@ -1425,7 +2106,7 @@ pub(crate) enum SeedUnlock {
 
 /// Unlock this Cube's master seed with `pin`, for a Recovery Kit.
 ///
-/// The one PIN unlock every Recovery Kit flow uses (Settings › Backup and the
+/// The one PIN unlock every Recovery Kit flow uses (Settings › Cube › Backup & protection and the
 /// Vault creation's kit update): the seed file is opened under the shared
 /// per-Cube unlock throttle, so guesses accumulate against the same counter
 /// as every other route to the seed. `Err` is a line to show before any
@@ -1584,7 +2265,12 @@ fn submit_password(
                 );
                 return Task::none();
             }
-            let (strength, _) = recovery::score_password(password, &[]);
+            // Scored against the account email and Cube name (CDSK-79 D7).
+            let (strength, _) = recovery::score_with_identity(
+                password,
+                cache.connect_email.as_deref(),
+                &cache.cube_name,
+            );
             if !strength.is_acceptable() {
                 set_pw_error(
                     rk,
@@ -1638,6 +2324,29 @@ fn submit_password(
         .map(|t| t.to_rfc3339())
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
 
+    if rk.destination == KitDestination::File {
+        // No Connect session, registration or plan is read from here on.
+        let descriptor_blob = wallet
+            .as_ref()
+            .and_then(|w| descriptor_blob_from_wallet(w, &cube_uuid, &network))
+            .map(RecoveredWalletBlob::Vault);
+        return seal_kit_file(
+            rk,
+            pending,
+            password_copy,
+            mnemonic_clone_opt,
+            descriptor_blob,
+            imported,
+            SeedBlobCube {
+                uuid: cube_uuid,
+                name: cube_name,
+                network,
+                created_at: created_at_str,
+                lightning_address,
+            },
+        );
+    }
+
     let Some(client) = client else {
         set_pw_error(rk, "Sign in to Connect to back up your Recovery Kit.");
         return Task::none();
@@ -1657,6 +2366,7 @@ fn submit_password(
         .and_then(|w| descriptor_blob_from_wallet(w, &cube_uuid, &network))
         .map(RecoveredWalletBlob::Vault);
 
+    let report_slot_refusal = !status_has_connect_kit(rk.status.as_ref());
     rk.flow = RecoveryKitState::Uploading { pending };
 
     let mnemonic = mnemonic_clone_opt;
@@ -1679,12 +2389,159 @@ fn submit_password(
             )
             .await
         },
-        |res| {
+        move |res| {
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
-                RecoveryKitMessage::UploadResult(res),
+                KitUploadError::upload_message(res, report_slot_refusal),
             )))
         },
     )
+}
+
+// ── The kit file (CDSK-13) ───────────────────────────────────────────────────
+
+/// What the kit file's seal returns: the sealed kit and the fingerprint of
+/// the wallet descriptor part it holds, if any.
+type SealedKitFile = (Box<recovery::PackedKit>, Option<String>);
+
+/// Seal the kit for a file. Nothing here reaches Connect: the kit is sealed
+/// to the Cube's local id, on a blocking thread, and the plan is not read.
+/// The password step's inputs ride along in `SealingFile` so a failed seal
+/// returns to it intact.
+fn seal_kit_file(
+    rk: &mut RecoveryKit,
+    pending: PasswordEntryPending,
+    password: Zeroizing<String>,
+    mnemonic: Option<Zeroizing<Vec<String>>>,
+    descriptor_blob: Option<RecoveredWalletBlob>,
+    imported: Option<ImportedBackupSource>,
+    cube: SeedBlobCube,
+) -> Task<Message> {
+    // A kit file always holds the master seed (`kit_file::pack`).
+    let Some(words) = mnemonic else {
+        set_pw_error(
+            rk,
+            "This Cube's master seed isn't unlocked. Cancel and start again.",
+        );
+        return Task::none();
+    };
+    rk.file_generation = rk.file_generation.wrapping_add(1);
+    let generation = rk.file_generation;
+    rk.flow = RecoveryKitState::SealingFile { pending };
+    Task::perform(
+        async move {
+            let chain = ChainId::from_api_str(&cube.network)
+                .ok_or_else(|| "This Cube has an unsupported Recovery Kit network".to_string())?;
+            let wallet = resolve_wallet_blob(descriptor_blob, imported, &cube.uuid, chain).await?;
+            let fingerprint = wallet.as_ref().and_then(wallet_blob_fingerprint);
+            let to = crate::home::kit_step::SealTo::Local(cube.uuid.clone());
+            let seed = SeedBlob {
+                version: BLOB_VERSION,
+                cube,
+                mnemonic: SeedBlobMnemonic {
+                    phrase: words.join(" "),
+                    language: "en".to_string(),
+                },
+            };
+            drop(words);
+            let kit = crate::home::kit_step::seal(seed, wallet, password, to, chrono::Utc::now())
+                .await
+                .map_err(|_| "Couldn't seal the Recovery Kit.".to_string())?;
+            Ok::<SealedKitFile, String>((Box::new(kit), fingerprint))
+        },
+        move |res| {
+            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                RecoveryKitMessage::KitFileSealed(generation, res),
+            )))
+        },
+    )
+}
+
+/// The seal's answer: on to the save step, or back to the password step
+/// with its inputs. An answer for a flow that was cancelled or replaced is
+/// dropped.
+fn apply_kit_file_sealed(
+    rk: &mut RecoveryKit,
+    generation: u64,
+    res: Result<SealedKitFile, String>,
+    cache: &Cache,
+    local_cube_id: &str,
+) -> Task<Message> {
+    if generation != rk.file_generation || !matches!(rk.flow, RecoveryKitState::SealingFile { .. })
+    {
+        return Task::none();
+    }
+    match res {
+        Ok((kit, fingerprint)) => {
+            use crate::home::kit_step::{KitFlow, Sealed};
+            let cube_name = lookup_cube(cache, local_cube_id)
+                .map(|cube| cube.name)
+                .unwrap_or_default();
+            // Dropping `SealingFile` wipes the password and the seed words.
+            rk.flow = RecoveryKitState::KitFile {
+                kit: Box::new(KitFlow {
+                    sealed: Some(Sealed {
+                        kit: *kit,
+                        registration: None,
+                        connect_unreachable: false,
+                    }),
+                    generation,
+                    ..KitFlow::default()
+                }),
+                fingerprint,
+                cube_name,
+            };
+            Task::none()
+        }
+        Err(e) => {
+            restore_entry_on_upload_error(&mut rk.flow, &e);
+            Task::done(Message::View(view::Message::ShowError(kit_toast(
+                "Couldn't create your Recovery Kit",
+                "Your password is still filled in. Try again.",
+                &e,
+            ))))
+        }
+    }
+}
+
+/// The save step: "Save kit file…" opens the save dialog and writes the
+/// sealed kit; a saved file is recorded on the Cube at once, so the badge
+/// reads it. Cancelling the dialog leaves the step as it was.
+fn update_kit_file(
+    rk: &mut RecoveryKit,
+    msg: crate::home::kit_step::KitFlowMessage,
+    cache: &Cache,
+    local_cube_id: &str,
+) -> Task<Message> {
+    use crate::home::kit_step::{localized_file_name, KitFlowMessage, KitRoute, KitStep};
+    let RecoveryKitState::KitFile {
+        kit,
+        fingerprint,
+        cube_name,
+    } = &mut rk.flow
+    else {
+        return Task::none();
+    };
+    match kit.route(KitStep::File, msg) {
+        KitRoute::SaveFile => {
+            let name = localized_file_name(cube_name, chrono::Local::now().date_naive());
+            let generation = kit.generation;
+            match kit.begin_file_save(name) {
+                Some(save) => Task::perform(save, move |result| {
+                    Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                        RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(generation, result)),
+                    )))
+                }),
+                None => Task::none(),
+            }
+        }
+        KitRoute::FileSaved(at) => {
+            let fingerprint = fingerprint.clone();
+            update_cube_settings(cache, local_cube_id, move |cube| {
+                cube.record_recovery_kit_file(at, fingerprint)
+            })
+        }
+        _ => Task::none(),
+    }
 }
 
 /// Wrap a Recovery Kit failure for display.
@@ -1766,6 +2623,12 @@ fn enter_after_seed_unlock(
     client: Option<CoincubeClient>,
     server_cube_id: Option<u64>,
 ) -> Task<Message> {
+    if rk.destination == KitDestination::File {
+        // A kit file is always sealed under a recovery password; the phone
+        // copy is Connect's.
+        rk.flow = password_entry(mode, mnemonic);
+        return Task::none();
+    }
     rk.flow = next_after_seed_unlock(mode, mnemonic);
     if matches!(rk.flow, RecoveryKitState::ProtectionChoice { .. }) {
         begin_phone_detection(rk, client, server_cube_id)
@@ -1912,10 +2775,13 @@ fn fail_phone_preflight(
     Task::none()
 }
 
-/// Transition into `PhoneSealing` and spawn the phone seal+upload task. Used by
-/// both the direct phone path and the "Both" chain. On a missing client / cube /
-/// settings, hands off to `fail_phone_preflight` (inline error + mnemonic
-/// restored on the choice screen, or terminal error for the "Both" chain).
+/// Start the phone backup: preflight, then fetch and open the phone recovery
+/// key (`PhonePreparing`). Nothing is sealed until the key is checked against
+/// the Cube's pin or the owner compares its verification code (CDSK-79 D1).
+/// Used by both the direct phone path and the "Both" chain. On a missing
+/// client / cube / settings, hands off to `fail_phone_preflight` (inline error
+/// and mnemonic restored on the choice screen, or terminal error for the "Both"
+/// chain).
 #[allow(clippy::too_many_arguments)]
 fn start_phone_seal(
     rk: &mut RecoveryKit,
@@ -1923,7 +2789,7 @@ fn start_phone_seal(
     local_cube_id: &str,
     client: Option<CoincubeClient>,
     server_cube_id: Option<u64>,
-    wallet: Option<Arc<Wallet>>,
+    _wallet: Option<Arc<Wallet>>,
     imported: Option<ImportedBackupSource>,
     mode: RecoveryKitMode,
     mnemonic: Option<Zeroizing<Vec<String>>>,
@@ -1940,25 +2806,212 @@ fn start_phone_seal(
     if let Some(held) = upload_hold(cache) {
         return fail_phone_preflight(rk, mnemonic, held);
     }
-    let Some((cube_meta, cube_uuid, network)) = gather_cube_meta(cache, local_cube_id) else {
+    if gather_cube_meta(cache, local_cube_id).is_none() {
         return fail_phone_preflight(rk, mnemonic, "Failed to read settings file.");
+    }
+    // Connect blinding (PR D3 / API A3): the recipients list serves the phone
+    // key's xpub as an envelope sealed to this Cube's encryption key, so
+    // reading the recipient needs that key.
+    let cube_enc_key = cache.cube_encryption_key.clone();
+    let network = cache.chain().bitcoin_network();
+    rk.flow = RecoveryKitState::PhonePreparing { mode, mnemonic };
+    Task::perform(
+        async move { prepare_phone_seal(client, cube_id, cube_enc_key.as_deref(), network).await },
+        |res| {
+            Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
+                RecoveryKitMessage::PhonePrepared(res),
+            )))
+        },
+    )
+}
+
+/// Find the Cube's `owner-self` recipient and open its key (CDSK-79 D1).
+async fn prepare_phone_seal(
+    client: CoincubeClient,
+    cube_id: u64,
+    cube_enc_key: Option<&CubeEncryptionKey>,
+    network: coincube_core::miniscript::bitcoin::Network,
+) -> Result<ResolvedOwnerSelf, String> {
+    let recipient = find_owner_self_recipient(&client, cube_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    resolve_owner_self_recipient(&recipient, cube_id, cube_enc_key, network)
+        .map_err(|e| e.to_string())
+}
+
+/// The phone key this Cube last checked, read fresh from `settings.json`.
+fn stored_owner_self_pin(cache: &Cache, local_cube_id: &str) -> Option<settings::OwnerSelfKeyPin> {
+    lookup_cube(cache, local_cube_id).and_then(|c| c.owner_self_key_pin)
+}
+
+fn pin_for(resolved: &ResolvedOwnerSelf) -> settings::OwnerSelfKeyPin {
+    settings::OwnerSelfKeyPin {
+        xpub_sha256: resolved.pin_digest(),
+        includes_seed: resolved.includes_seed,
+    }
+}
+
+/// The opened phone key is back. Seal straight away only when it is the key
+/// (and seed choice) the owner already checked; otherwise ask them to compare
+/// the verification code with their phone.
+#[allow(clippy::too_many_arguments)]
+fn apply_phone_prepared(
+    rk: &mut RecoveryKit,
+    res: Result<ResolvedOwnerSelf, String>,
+    cache: &Cache,
+    local_cube_id: &str,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+    wallet: Option<Arc<Wallet>>,
+    imported: Option<ImportedBackupSource>,
+) -> Task<Message> {
+    // Stale result: the owner cancelled or moved on while it was in flight.
+    if !matches!(rk.flow, RecoveryKitState::PhonePreparing { .. }) {
+        return Task::none();
+    }
+    let RecoveryKitState::PhonePreparing { mode, mnemonic } =
+        std::mem::replace(&mut rk.flow, RecoveryKitState::None)
+    else {
+        unreachable!("checked above");
+    };
+    let resolved = match res {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            // Same terminal handling as a failed seal (it is one: nothing was
+            // sealed), including the "Both" chain's status refresh.
+            rk.flow = RecoveryKitState::PhoneSealing { mode };
+            return apply_phone_seal_result(
+                rk,
+                Err(e),
+                cache,
+                local_cube_id,
+                client,
+                server_cube_id,
+            );
+        }
+    };
+    let stored = stored_owner_self_pin(cache, local_cube_id);
+    if stored.as_ref() == Some(&pin_for(&resolved)) {
+        return begin_phone_seal(
+            rk,
+            cache,
+            local_cube_id,
+            client,
+            server_cube_id,
+            wallet,
+            imported,
+            mode,
+            mnemonic,
+            resolved,
+        );
+    }
+    rk.flow = RecoveryKitState::PhoneVerify {
+        mode,
+        mnemonic,
+        key_changed: stored.is_some(),
+        resolved,
+        code_confirmed: false,
+        seed_confirmed: false,
+    };
+    Task::none()
+}
+
+/// "Back up to this phone" on the verification screen. Inert until the owner
+/// has confirmed the code and, for a Full-Cube key, the seed.
+#[allow(clippy::too_many_arguments)]
+fn submit_phone_verify(
+    rk: &mut RecoveryKit,
+    cache: &Cache,
+    local_cube_id: &str,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+    wallet: Option<Arc<Wallet>>,
+    imported: Option<ImportedBackupSource>,
+) -> Task<Message> {
+    let ready = matches!(
+        &rk.flow,
+        RecoveryKitState::PhoneVerify { resolved, code_confirmed: true, seed_confirmed, .. }
+            if *seed_confirmed || !resolved.includes_seed
+    );
+    if !ready {
+        return Task::none();
+    }
+    let RecoveryKitState::PhoneVerify {
+        mode,
+        mnemonic,
+        resolved,
+        ..
+    } = std::mem::replace(&mut rk.flow, RecoveryKitState::None)
+    else {
+        unreachable!("checked above");
+    };
+    begin_phone_seal(
+        rk,
+        cache,
+        local_cube_id,
+        client,
+        server_cube_id,
+        wallet,
+        imported,
+        mode,
+        mnemonic,
+        resolved,
+    )
+}
+
+/// Transition into `PhoneSealing` and seal to a checked key. The preflight is
+/// re-run because settings or the session may have changed while the owner
+/// compared codes; a failure here ends in the terminal error state.
+#[allow(clippy::too_many_arguments)]
+fn begin_phone_seal(
+    rk: &mut RecoveryKit,
+    cache: &Cache,
+    local_cube_id: &str,
+    client: Option<CoincubeClient>,
+    server_cube_id: Option<u64>,
+    wallet: Option<Arc<Wallet>>,
+    imported: Option<ImportedBackupSource>,
+    mode: RecoveryKitMode,
+    mnemonic: Option<Zeroizing<Vec<String>>>,
+    resolved: ResolvedOwnerSelf,
+) -> Task<Message> {
+    let preflight = || -> Result<_, &'static str> {
+        if let Some(error) = imported_backup_source_error(cache, local_cube_id, imported.as_ref()) {
+            return Err(error);
+        }
+        let client = client
+            .clone()
+            .ok_or("Sign in to Connect to back up to your phone.")?;
+        let cube_id = server_cube_id.ok_or("This Cube isn't registered with Connect yet.")?;
+        if let Some(held) = upload_hold(cache) {
+            return Err(held);
+        }
+        let meta = gather_cube_meta(cache, local_cube_id).ok_or("Failed to read settings file.")?;
+        Ok((client, cube_id, meta))
+    };
+    let (client, cube_id, (cube_meta, cube_uuid, network)) = match preflight() {
+        Ok(v) => v,
+        Err(msg) => {
+            rk.flow = RecoveryKitState::Error {
+                message: msg.to_string(),
+            };
+            return Task::none();
+        }
     };
     let descriptor_blob = wallet
         .as_ref()
         .and_then(|w| descriptor_blob_from_wallet(w, &cube_uuid, &network))
         .map(RecoveredWalletBlob::Vault);
-    // Connect blinding (PR D3 / API A3): the recipients list now serves the
-    // phone key's xpub as an envelope sealed to this Cube's encryption key, so
-    // the seal needs that key to read the recipient before sealing to it.
-    let cube_enc_key = cache.cube_encryption_key.clone();
     let cube_network = cache.chain();
+    let report_slot_refusal =
+        rk.chained_password_halves.is_none() && !status_has_connect_kit(rk.status.as_ref());
     rk.flow = RecoveryKitState::PhoneSealing { mode };
     Task::perform(
         async move {
             seal_phone_wallet(
                 client,
                 cube_id,
-                cube_enc_key.as_deref(),
+                resolved,
                 cube_network,
                 descriptor_blob,
                 imported,
@@ -1967,9 +3020,9 @@ fn start_phone_seal(
             )
             .await
         },
-        |res| {
+        move |res| {
             Message::View(view::Message::Settings(view::SettingsMessage::RecoveryKit(
-                RecoveryKitMessage::PhoneSealResult(res),
+                KitUploadError::phone_seal_message(res, report_slot_refusal),
             )))
         },
     )
@@ -2007,10 +3060,18 @@ async fn seal_phone(
     mnemonic: Option<Zeroizing<Vec<String>>>,
     cube_meta: SeedBlobCube,
 ) -> Result<PhoneSealOutcome, String> {
+    let network = network.into();
+    let resolved = prepare_phone_seal(
+        client.clone(),
+        cube_id,
+        cube_enc_key,
+        network.bitcoin_network(),
+    )
+    .await?;
     seal_phone_wallet(
         client,
         cube_id,
-        cube_enc_key,
+        resolved,
         network,
         descriptor_blob.map(RecoveredWalletBlob::Vault),
         None,
@@ -2018,6 +3079,9 @@ async fn seal_phone(
         cube_meta,
     )
     .await
+    .map_err(|e| match e {
+        KitUploadError::LimitReached(message) | KitUploadError::Other(message) => message,
+    })
 }
 
 async fn resolve_wallet_blob(
@@ -2061,19 +3125,16 @@ fn serialize_wallet_blob(blob: &RecoveredWalletBlob) -> Result<Zeroizing<Vec<u8>
 async fn seal_phone_wallet(
     client: CoincubeClient,
     cube_id: u64,
-    cube_enc_key: Option<&CubeEncryptionKey>,
+    resolved: ResolvedOwnerSelf,
     network: impl Into<crate::chain::ChainId>,
     descriptor_blob: Option<RecoveredWalletBlob>,
     imported: Option<ImportedBackupSource>,
     mnemonic: Option<Zeroizing<Vec<String>>>,
     cube_meta: SeedBlobCube,
-) -> Result<PhoneSealOutcome, String> {
+) -> Result<PhoneSealOutcome, KitUploadError> {
     let network = network.into();
     let descriptor_blob =
         resolve_wallet_blob(descriptor_blob, imported, &cube_meta.uuid, network).await?;
-    let recipient = find_owner_self_recipient(&client, cube_id)
-        .await
-        .map_err(|e| e.to_string())?;
     // Fingerprint the exact descriptor being sealed, before it's serialized into
     // the envelope, so the keychain drift slot reflects what the phone now holds.
     let descriptor_fingerprint = descriptor_blob.as_ref().and_then(wallet_blob_fingerprint);
@@ -2081,7 +3142,9 @@ async fn seal_phone_wallet(
         .as_ref()
         .map(serialize_wallet_blob)
         .transpose()?;
-    let include_seed = recipient.tier.map(|t| t.includes_seed()).unwrap_or(false);
+    // The owner confirmed this seed choice on the verification screen (or it
+    // matches the pin they confirmed before).
+    let include_seed = resolved.includes_seed;
     let seed_json = if include_seed {
         let words = mnemonic
             .ok_or_else(|| "This Cube can't back up its seed to your phone.".to_string())?;
@@ -2099,21 +3162,20 @@ async fn seal_phone_wallet(
     } else {
         None
     };
-    seal_and_upload_owner_self(
+    seal_and_upload_owner_self_resolved(
         &client,
         cube_id,
-        cube_enc_key,
-        network.bitcoin_network(),
-        &recipient,
+        &resolved,
         descriptor_json.as_deref().map(Vec::as_slice),
         seed_json,
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(KitUploadError::from_owner_self)?;
     Ok(PhoneSealOutcome {
         has_seed: include_seed,
         has_descriptor: descriptor_blob.is_some(),
         descriptor_fingerprint,
+        owner_self_pin: Some(pin_for(&resolved)),
     })
 }
 
@@ -2520,7 +3582,9 @@ fn restore_entry_on_upload_error(flow: &mut RecoveryKitState, err: &str) {
             message: err.to_string(),
         },
     );
-    if let RecoveryKitState::Uploading { pending } = prev {
+    if let RecoveryKitState::Uploading { pending } | RecoveryKitState::SealingFile { pending } =
+        prev
+    {
         *flow = RecoveryKitState::PasswordEntry {
             mode: pending.mode,
             mnemonic: pending.mnemonic,
@@ -2563,6 +3627,99 @@ pub(crate) async fn encrypt_and_upload(
         password,
     )
     .await
+    .map_err(KitUploadError::into_message)
+}
+
+/// Why the Settings upload failed. Connect's plan refusal is kept apart so
+/// the row can show the plan's limit instead of the error path.
+#[derive(Debug)]
+enum KitUploadError {
+    /// 403 `RECOVERY_KIT_LIMIT_REACHED`, carrying the raw error string for
+    /// callers that cannot switch to the row's refusal (such as a chained
+    /// "Both" phone seal after the password kit already uploaded).
+    LimitReached(String),
+    Other(String),
+}
+
+impl From<String> for KitUploadError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl KitUploadError {
+    /// Connect's answer to `put_recovery_kit`, sorted.
+    fn from_connect(error: &CoincubeError) -> Self {
+        match crate::home::kit_step::classify_refusal(error) {
+            crate::home::kit_step::ConnectRefusal::SlotsFull => {
+                Self::LimitReached(error.to_string())
+            }
+            _ => Self::Other(error.to_string()),
+        }
+    }
+
+    /// Connect's answer to `seal_and_upload_owner_self`, sorted.
+    fn from_owner_self(error: OwnerSelfError) -> Self {
+        match &error {
+            OwnerSelfError::Connect(connect_err)
+                if matches!(
+                    crate::home::kit_step::classify_refusal(connect_err),
+                    crate::home::kit_step::ConnectRefusal::SlotsFull
+                ) =>
+            {
+                Self::LimitReached(error.to_string())
+            }
+            _ => Self::Other(error.to_string()),
+        }
+    }
+
+    #[cfg_attr(not(feature = "integration-tests"), allow(dead_code))]
+    fn into_message(self) -> String {
+        match self {
+            Self::LimitReached(_) => "RECOVERY_KIT_LIMIT_REACHED".to_string(),
+            Self::Other(message) => message,
+        }
+    }
+
+    /// The message a password upload's answer becomes. A new Connect copy on a
+    /// Cube with no Connect kit switches the row to its plan refusal on 403
+    /// `RECOVERY_KIT_LIMIT_REACHED`; an update on a Cube that already holds a
+    /// Connect kit keeps the error path so the failure is not silently hidden.
+    fn upload_message(
+        res: Result<RecoveryKitUploadOutcome, Self>,
+        report_slot_refusal: bool,
+    ) -> RecoveryKitMessage {
+        match res {
+            Ok(outcome) => RecoveryKitMessage::UploadResult(Ok(outcome)),
+            Err(Self::LimitReached(_)) if report_slot_refusal => {
+                RecoveryKitMessage::UploadLimitReached
+            }
+            Err(Self::LimitReached(message) | Self::Other(message)) => {
+                RecoveryKitMessage::UploadResult(Err(message))
+            }
+        }
+    }
+
+    /// The message a phone seal's answer becomes. A direct phone seal on a
+    /// Cube with no Connect kit switches the row to its plan refusal on 403
+    /// `RECOVERY_KIT_LIMIT_REACHED`; a chained "Both" seal (password kit
+    /// already uploaded) or an update on a Cube that already holds a Connect
+    /// kit keeps the error + status-reload path so the row does not silently
+    /// hide the failure.
+    fn phone_seal_message(
+        res: Result<PhoneSealOutcome, Self>,
+        report_slot_refusal: bool,
+    ) -> RecoveryKitMessage {
+        match res {
+            Ok(outcome) => RecoveryKitMessage::PhoneSealResult(Ok(outcome)),
+            Err(Self::LimitReached(_)) if report_slot_refusal => {
+                RecoveryKitMessage::UploadLimitReached
+            }
+            Err(Self::LimitReached(message) | Self::Other(message)) => {
+                RecoveryKitMessage::PhoneSealResult(Err(message))
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2574,7 +3731,7 @@ async fn encrypt_and_upload_wallet(
     imported: Option<ImportedBackupSource>,
     cube_meta: SeedBlobCube,
     password: Zeroizing<String>,
-) -> Result<RecoveryKitUploadOutcome, String> {
+) -> Result<RecoveryKitUploadOutcome, KitUploadError> {
     let chain = ChainId::from_api_str(&cube_meta.network)
         .ok_or_else(|| "This Cube has an unsupported Recovery Kit network".to_string())?;
     let descriptor_blob =
@@ -2585,7 +3742,8 @@ async fn encrypt_and_upload_wallet(
     if !include_seed && !include_descriptor {
         return Err(
             "Nothing to back up — mnemonic cubes need a PIN, passkey cubes need a Vault."
-                .to_string(),
+                .to_string()
+                .into(),
         );
     }
 
@@ -2653,7 +3811,7 @@ async fn encrypt_and_upload_wallet(
             RECOVERY_KIT_SCHEME_AES_256_GCM,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| KitUploadError::from_connect(&e))?;
 
     Ok(RecoveryKitUploadOutcome {
         updated_at: kit.updated_at,
@@ -2837,6 +3995,9 @@ fn apply_phone_sealed(cube: &mut settings::CubeSettings, outcome: PhoneSealOutco
         }
     };
     cube.recovery_kit_connect_holds = Some(holds);
+    if let Some(pin) = outcome.owner_self_pin.clone() {
+        cube.owner_self_key_pin = Some(pin);
+    }
     if outcome.descriptor_fingerprint.is_some() {
         apply_descriptor_fingerprint(
             cube,
@@ -3993,6 +5154,7 @@ mod tests {
                     has_seed: seed,
                     has_descriptor: descriptor,
                     descriptor_fingerprint: descriptor.then(|| "kc-fp".to_string()),
+                    owner_self_pin: None,
                 },
             );
             assert_eq!(
@@ -4053,6 +5215,7 @@ mod tests {
                 has_seed: true,
                 has_descriptor: false,
                 descriptor_fingerprint: None,
+                owner_self_pin: None,
             },
         );
         assert_eq!(flagged.recovery_kit_connect_holds, Some(Holds::Unknown));
@@ -4064,6 +5227,7 @@ mod tests {
                 has_seed: true,
                 has_descriptor: false,
                 descriptor_fingerprint: None,
+                owner_self_pin: None,
             },
         );
         assert_eq!(
@@ -4077,7 +5241,7 @@ mod tests {
 
     /// A Cube saved in a datadir of its own, and the cache that points at
     /// it, so a handler's settings write can be read back.
-    struct SavedCube {
+    pub(super) struct SavedCube {
         root: tempfile::TempDir,
         runtime: tokio::runtime::Runtime,
         cache: Cache,
@@ -4085,7 +5249,7 @@ mod tests {
     }
 
     impl SavedCube {
-        fn new(cube: settings::CubeSettings) -> Self {
+        pub(super) fn new(cube: settings::CubeSettings) -> Self {
             let root = tempfile::tempdir().unwrap();
             let cache = Cache {
                 datadir_path: crate::dir::CoincubeDirectory::new(root.path().to_path_buf()),
@@ -4119,9 +5283,38 @@ mod tests {
 
         /// Send `msg` to the Recovery Kit reducer, signed out so no request
         /// leaves, and run every task it returns.
-        fn send(&self, rk: &mut RecoveryKit, msg: RecoveryKitMessage) {
-            use iced::futures::StreamExt;
-            let task = update(
+        pub(super) fn send(&self, rk: &mut RecoveryKit, msg: RecoveryKitMessage) {
+            drop(self.answers(rk, msg));
+        }
+
+        /// The reducer with this Cube and a signed-in, registered Connect
+        /// session, the returned task not run.
+        pub(super) fn update_signed_in(
+            &self,
+            rk: &mut RecoveryKit,
+            msg: RecoveryKitMessage,
+            server_cube_id: u64,
+        ) -> Task<Message> {
+            update(
+                rk,
+                msg,
+                &self.cache,
+                &self.id,
+                SeedSource::Mnemonic,
+                Some(CoincubeClient::new()),
+                Some(server_cube_id),
+                None,
+            )
+        }
+
+        /// The reducer with this Cube and no Connect session or
+        /// registration, the returned task not run.
+        pub(super) fn update(
+            &self,
+            rk: &mut RecoveryKit,
+            msg: RecoveryKitMessage,
+        ) -> Task<Message> {
+            update(
                 rk,
                 msg,
                 &self.cache,
@@ -4130,14 +5323,35 @@ mod tests {
                 None,
                 None,
                 None,
-            );
-            if let Some(stream) = iced_runtime::task::into_stream(task) {
-                self.runtime.block_on(stream.collect::<Vec<_>>());
-            }
+            )
+        }
+
+        /// As [`Self::send`], returning the Recovery Kit messages the tasks
+        /// answered with.
+        pub(super) fn answers(
+            &self,
+            rk: &mut RecoveryKit,
+            msg: RecoveryKitMessage,
+        ) -> Vec<RecoveryKitMessage> {
+            use iced::futures::StreamExt;
+            let task = self.update(rk, msg);
+            let Some(stream) = iced_runtime::task::into_stream(task) else {
+                return Vec::new();
+            };
+            self.runtime
+                .block_on(stream.collect::<Vec<_>>())
+                .into_iter()
+                .filter_map(|action| match action {
+                    iced_runtime::Action::Output(Message::View(view::Message::Settings(
+                        view::SettingsMessage::RecoveryKit(msg),
+                    ))) => Some(msg),
+                    _ => None,
+                })
+                .collect()
         }
 
         /// The Cube as `settings.json` now has it.
-        fn saved(&self) -> settings::CubeSettings {
+        pub(super) fn saved(&self) -> settings::CubeSettings {
             assert!(self.root.path().exists());
             let dir = self
                 .cache
@@ -4306,6 +5520,7 @@ mod tests {
                     has_seed: true,
                     has_descriptor: sealed.is_some(),
                     descriptor_fingerprint: sealed.map(str::to_string),
+                    owner_self_pin: None,
                 })),
             );
             assert!(!rk.status_loading, "no reload went out");
@@ -4353,6 +5568,204 @@ mod tests {
             Some(Holds::SeedAndDescriptor)
         );
         assert_eq!(after.recovery_kit_badge(), KitBadge::Full);
+    }
+
+    /// The "Last updated" time on a completion screen reached by a phone seal
+    /// is the seal's own time: RFC 3339, like the password path's, and now.
+    fn assert_backed_up_just_now(updated_at: &str) {
+        let at = chrono::DateTime::parse_from_rfc3339(updated_at)
+            .unwrap_or_else(|e| panic!("{:?} is not RFC 3339: {}", updated_at, e));
+        let age = chrono::Utc::now().signed_duration_since(at);
+        assert!(
+            age >= chrono::Duration::seconds(-5) && age <= chrono::Duration::seconds(60),
+            "backed-up time {} is not the time of the seal",
+            updated_at
+        );
+    }
+
+    #[test]
+    fn phone_seal_success_ends_on_completed_screen() {
+        // CDSK-58: "Use my phone" succeeded but dropped straight back to the
+        // card, whose button reopened the chooser with "Use my phone" ready
+        // again. It must end on the "Recovery Kit backed up" screen, reporting
+        // what the seal actually stored.
+        for (seed, descriptor) in [(true, true), (true, false), (false, true)] {
+            let saved = SavedCube::new(cube_with_vault());
+            let mut rk = RecoveryKit::new();
+            rk.flow = RecoveryKitState::PhoneSealing {
+                mode: RecoveryKitMode::Create,
+            };
+            saved.send(
+                &mut rk,
+                RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
+                    has_seed: seed,
+                    has_descriptor: descriptor,
+                    descriptor_fingerprint: descriptor.then(|| "kc-fp".to_string()),
+                    owner_self_pin: None,
+                })),
+            );
+            match &rk.flow {
+                RecoveryKitState::Completed {
+                    updated_at,
+                    now_has_seed,
+                    now_has_descriptor,
+                } => {
+                    assert_eq!(
+                        (*now_has_seed, *now_has_descriptor),
+                        (seed, descriptor),
+                        "the screen reports what the seal stored"
+                    );
+                    assert_backed_up_just_now(updated_at);
+                }
+                other => panic!(
+                    "({}, {}): expected Completed, got {:?}",
+                    seed, descriptor, other
+                ),
+            }
+            assert!(!rk.also_phone_seal);
+            assert!(rk.chained_password_halves.is_none());
+            // The device record was still written, so the row that follows
+            // "Back to Settings" reads the phone copy even before Connect
+            // answers.
+            assert!(saved.saved().recovery_kit_connect_holds.is_some());
+
+            // "Back to Settings" leaves the wizard for the card.
+            saved.send(&mut rk, RecoveryKitMessage::DismissCompleted);
+            assert!(matches!(rk.flow, RecoveryKitState::None));
+        }
+    }
+
+    #[test]
+    fn both_mode_phone_seal_success_ends_on_completed_screen() {
+        // "Both": the password upload succeeds and chains the phone seal. Once
+        // the phone half succeeds, the wizard ends on the same completion
+        // screen, holding what either half stored.
+        let saved = SavedCube::new(cube_with_vault());
+        let mut rk = RecoveryKit::new();
+        rk.also_phone_seal = true;
+        rk.flow = RecoveryKitState::Uploading {
+            pending: sample_pending(),
+        };
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::UploadResult(Ok(RecoveryKitUploadOutcome {
+                updated_at: "2026-04-22T00:00:00Z".to_string(),
+                now_has_seed: true,
+                now_has_descriptor: false,
+                descriptor_fingerprint: None,
+            })),
+        );
+        // The chain went on to the phone half rather than ending on the
+        // password-only completion screen. (Signed out here, so its
+        // preflight stops it; the seal itself is driven below.)
+        assert!(!rk.also_phone_seal, "the chain was consumed");
+        assert!(!matches!(rk.flow, RecoveryKitState::Completed { .. }));
+        assert_eq!(rk.chained_password_halves, Some((true, false)));
+
+        rk.flow = RecoveryKitState::PhoneSealing {
+            mode: RecoveryKitMode::Create,
+        };
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
+                has_seed: false,
+                has_descriptor: true,
+                descriptor_fingerprint: Some("kc-fp".to_string()),
+                owner_self_pin: None,
+            })),
+        );
+        match &rk.flow {
+            RecoveryKitState::Completed {
+                updated_at,
+                now_has_seed,
+                now_has_descriptor,
+            } => {
+                assert!(*now_has_seed, "the password half stored the seed");
+                assert!(*now_has_descriptor, "the phone half stored the descriptor");
+                assert_backed_up_just_now(updated_at);
+            }
+            other => panic!("expected Completed, got {:?}", other),
+        }
+        assert!(rk.chained_password_halves.is_none());
+
+        // A later phone-only seal does not inherit the old password half.
+        rk.reset_flow();
+        rk.flow = RecoveryKitState::PhoneSealing {
+            mode: RecoveryKitMode::Rotate,
+        };
+        saved.send(
+            &mut rk,
+            RecoveryKitMessage::PhoneSealResult(Ok(PhoneSealOutcome {
+                has_seed: false,
+                has_descriptor: true,
+                descriptor_fingerprint: Some("kc-fp".to_string()),
+                owner_self_pin: None,
+            })),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::Completed {
+                now_has_seed: false,
+                now_has_descriptor: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn stale_phone_seal_result_leaves_flow_alone() {
+        // A seal result that lands after the user cancelled, finished, or
+        // started another flow must change nothing: no completion screen, no
+        // status reset, no settings write.
+        let stale_flows = || {
+            vec![
+                RecoveryKitState::None,
+                RecoveryKitState::ProtectionChoice {
+                    mode: RecoveryKitMode::Create,
+                    mnemonic: None,
+                    phone: PhoneKey::Absent,
+                    error: None,
+                },
+                RecoveryKitState::Completed {
+                    updated_at: "2026-04-22T00:00:00Z".to_string(),
+                    now_has_seed: true,
+                    now_has_descriptor: false,
+                },
+                RecoveryKitState::Error {
+                    message: "earlier failure".to_string(),
+                },
+            ]
+        };
+        for flow in stale_flows() {
+            let before_flow = format!("{:?}", flow);
+            let mut cube = cube_with_vault();
+            cube.recovery_kit_connect_holds = Some(settings::ConnectKitHolds::Nothing);
+            let saved = SavedCube::new(cube);
+            let mut rk = RecoveryKit::new();
+            rk.flow = flow;
+            rk.status = Some(status_complete());
+            let generation = rk.status_generation;
+            for res in [
+                Ok(PhoneSealOutcome {
+                    has_seed: true,
+                    has_descriptor: true,
+                    descriptor_fingerprint: Some("kc-fp".to_string()),
+                    owner_self_pin: None,
+                }),
+                Err("late failure".to_string()),
+            ] {
+                saved.send(&mut rk, RecoveryKitMessage::PhoneSealResult(res));
+                assert_eq!(format!("{:?}", rk.flow), before_flow);
+                assert!(rk.status.is_some(), "{}: status kept", before_flow);
+                assert_eq!(rk.status_generation, generation, "{}", before_flow);
+                assert_eq!(
+                    saved.saved().recovery_kit_connect_holds,
+                    Some(settings::ConnectKitHolds::Nothing),
+                    "{}: nothing persisted",
+                    before_flow
+                );
+            }
+        }
     }
 
     #[test]
@@ -4750,6 +6163,33 @@ mod tests {
         }
     }
 
+    /// The phone key as an honest server serves it under blinding (CDSK-79
+    /// D1 refuses a plaintext-only owner-self row): an envelope sealed to this
+    /// Cube's key. Returns the Cube key and the `xpubEnvelope` JSON.
+    fn phone_seal_blinded_key() -> (CubeEncryptionKey, serde_json::Value) {
+        use crate::services::connect::crypto::cube_enc_key::seal_to_cube_pubkey;
+        use coincube_core::miniscript::bitcoin::secp256k1::{PublicKey, SecretKey};
+        use coincube_core::signer::MasterSigner;
+
+        let signer = MasterSigner::from_str(
+            Network::Bitcoin,
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let cube_key = CubeEncryptionKey::derive(&signer, Network::Bitcoin);
+        let recipient = PublicKey::from_slice(&cube_key.public_key()).unwrap();
+        let env = seal_to_cube_pubkey(
+            &recipient,
+            &SecretKey::from_slice(&[0x11; 32]).unwrap(),
+            &[0x22; 12],
+            42,
+            7,
+            phone_seal_xpub().as_bytes(),
+        )
+        .unwrap();
+        (cube_key, serde_json::to_value(env).unwrap())
+    }
+
     fn phone_seal_xpub() -> String {
         use coincube_core::miniscript::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
         use coincube_core::miniscript::bitcoin::secp256k1::Secp256k1;
@@ -4773,7 +6213,7 @@ mod tests {
     #[tokio::test]
     async fn seal_phone_without_vault_uploads_seed_only_and_has_no_fingerprint() {
         let server = MockServer::start();
-        let xpub = phone_seal_xpub();
+        let (cube_key, envelope) = phone_seal_blinded_key();
         let recipients = server.mock(|when, then| {
             when.method(MockMethod::GET)
                 .path("/api/v1/connect/cubes/42/recovery-kit/recipients");
@@ -4786,7 +6226,8 @@ mod tests {
                     "tier": "full_cube",
                     "key": {
                         "id": 7,
-                        "xpub": xpub,
+                        "xpub": "",
+                        "xpubEnvelope": envelope,
                         "derivationPath": "m/48'/0'/0'/2'"
                     }
                 }]
@@ -4814,7 +6255,7 @@ mod tests {
         let outcome = seal_phone(
             CoincubeClient::for_test(server.base_url()),
             42,
-            None,
+            Some(&cube_key),
             Network::Bitcoin,
             None,
             Some(Zeroizing::new(vec!["abandon".to_string(); 12])),
@@ -4836,7 +6277,7 @@ mod tests {
     #[tokio::test]
     async fn seal_phone_without_vault_rejects_vault_only_before_upload() {
         let server = MockServer::start();
-        let xpub = phone_seal_xpub();
+        let (cube_key, envelope) = phone_seal_blinded_key();
         let recipients = server.mock(|when, then| {
             when.method(MockMethod::GET)
                 .path("/api/v1/connect/cubes/42/recovery-kit/recipients");
@@ -4849,7 +6290,8 @@ mod tests {
                     "tier": "vault_only",
                     "key": {
                         "id": 7,
-                        "xpub": xpub,
+                        "xpub": "",
+                        "xpubEnvelope": envelope,
                         "derivationPath": "m/48'/0'/0'/2'"
                     }
                 }]
@@ -4865,7 +6307,7 @@ mod tests {
         let error = seal_phone(
             CoincubeClient::for_test(server.base_url()),
             42,
-            None,
+            Some(&cube_key),
             Network::Bitcoin,
             None,
             Some(Zeroizing::new(vec!["abandon".to_string(); 12])),
@@ -5365,6 +6807,2013 @@ mod tests {
             err.message.contains("confirm"),
             "error must flag the unconfirmed removal: {}",
             err.message
+        );
+    }
+}
+
+/// Settings › Backup: the Connect copy when no slot is free (CDSK-13).
+#[cfg(test)]
+mod connect_slot_tests {
+    use super::*;
+    use crate::app::state::preferences::BalancePrivacy;
+    use crate::app::view::nav::shell::capture_tests;
+    use crate::app::view::settings::general::{
+        recovery_kit_row, KIT_CONNECT_ID, KIT_PRIMARY_ID, KIT_REMOVE_ID,
+    };
+    use crate::app::view::shared::landing::capture::{self, Inspection};
+    use crate::services::coincube::OwnerSelfRecoverySummary;
+    use iced::advanced::widget::Id;
+
+    const MAINNET: &str = "mainnet";
+    const PLAN_KEEPS_NONE: &str = "Your plan keeps no kits on Connect.";
+    const SAVE: &str = "Save to Connect…";
+    const CHECKING: &str = "Checking your plan…";
+
+    fn cube(id: u64, network: &str, has_recovery_kit: bool) -> ConnectCubeKit {
+        ConnectCubeKit {
+            id,
+            network: network.to_string(),
+            has_recovery_kit,
+        }
+    }
+
+    fn no_kit() -> RecoveryKitStatus {
+        RecoveryKitStatus {
+            has_recovery_kit: false,
+            has_encrypted_seed: false,
+            has_encrypted_wallet_descriptor: false,
+            encryption_scheme: String::new(),
+            created_at: None,
+            updated_at: None,
+            owner_self: None,
+        }
+    }
+
+    fn connect_kit() -> RecoveryKitStatus {
+        RecoveryKitStatus {
+            has_recovery_kit: true,
+            has_encrypted_seed: true,
+            has_encrypted_wallet_descriptor: false,
+            encryption_scheme: RECOVERY_KIT_SCHEME_AES_256_GCM.to_string(),
+            created_at: Some("2026-12-01T00:00:00Z".into()),
+            updated_at: Some("2026-12-01T00:00:00Z".into()),
+            owner_self: None,
+        }
+    }
+
+    /// A phone copy only: the row has Remove…, but no password kit.
+    fn phone_only() -> RecoveryKitStatus {
+        RecoveryKitStatus {
+            owner_self: Some(OwnerSelfRecoverySummary {
+                has_recipient: true,
+                tier: "full_cube".into(),
+                envelope_kinds: vec!["seed".into()],
+                updated_at: None,
+            }),
+            ..no_kit()
+        }
+    }
+
+    /// A kit with this status, the plan's limit and the account's Cubes.
+    fn kit(
+        status: RecoveryKitStatus,
+        limit: Option<u32>,
+        cubes: Option<Vec<ConnectCubeKit>>,
+    ) -> RecoveryKit {
+        let mut kit = RecoveryKit::new();
+        kit.status = Some(status);
+        kit.plan_kit_limit = limit;
+        kit.connect_cubes = cubes;
+        kit
+    }
+
+    /// Three mainnet Cubes with a kit on Connect, one on Testnet4, and this
+    /// Cube (7) with none.
+    fn three_used() -> Vec<ConnectCubeKit> {
+        vec![
+            cube(1, MAINNET, true),
+            cube(2, MAINNET, true),
+            cube(3, MAINNET, true),
+            cube(4, "testnet4", true),
+            cube(7, MAINNET, false),
+        ]
+    }
+
+    fn run(kit: &mut RecoveryKit, message: RecoveryKitMessage) -> Task<Message> {
+        update(
+            kit,
+            message,
+            &Cache::default(),
+            "fixture-cube",
+            SeedSource::Mnemonic,
+            Some(CoincubeClient::new()),
+            Some(7),
+            None,
+        )
+    }
+
+    /// A signed-in, registered Cube with no Vault on mainnet.
+    fn signed_in_cache() -> Cache {
+        let mut cache = capture_tests::cache(false, BalancePrivacy::Shown);
+        cache.has_vault = false;
+        cache.has_imported_bitcoin = false;
+        cache.connect_authenticated = true;
+        cache.current_cube_server_id = Some(7);
+        cache.fiat_chain = ChainId::Bitcoin;
+        cache
+    }
+
+    fn row(kit: &RecoveryKit, scenario: &str) -> Inspection {
+        let cache = signed_in_cache();
+        let (element, _) = recovery_kit_row(&cache, kit);
+        capture::inspect(
+            scenario,
+            element,
+            (1440, 900),
+            "dark",
+            coincube_ui::theme::Theme::dark(),
+        )
+    }
+
+    fn slots_full(limit: u32) -> String {
+        format!(
+            "All {limit} of your Connect kit slots on {} are in use.",
+            crate::home::launcher_network_name(ChainId::Bitcoin)
+        )
+    }
+
+    fn refusal(status: u16, code: &str) -> CoincubeError {
+        CoincubeError::Unsuccessful(crate::services::http::NotSuccessResponseInfo {
+            status_code: status,
+            text: format!(r#"{{"success":false,"error":{{"code":"{code}","message":"x"}}}}"#),
+        })
+    }
+
+    fn uploading(kit: &mut RecoveryKit) {
+        kit.flow = RecoveryKitState::Uploading {
+            pending: PasswordEntryPending {
+                mode: RecoveryKitMode::Create,
+                mnemonic: None,
+                password: Zeroizing::new("correct horse battery".into()),
+                confirm: Zeroizing::new("correct horse battery".into()),
+                acknowledged: true,
+            },
+        };
+    }
+
+    fn tap(kit: &mut RecoveryKit) -> u64 {
+        let _ = run(
+            kit,
+            RecoveryKitMessage::StartConnectCopy(RecoveryKitMode::Create),
+        );
+        kit.connect_cubes_generation
+    }
+
+    // ── The slot check ──────────────────────────────────────────────────
+
+    #[test]
+    fn existing_connect_kit_is_allowed_before_the_plan_is_read() {
+        for limit in [None, Some(0), Some(3)] {
+            for cubes in [None, Some(three_used())] {
+                assert_eq!(
+                    hosted_kit_slot(limit, cubes.as_deref(), MAINNET, true),
+                    HostedKitSlot::Allowed,
+                    "limit {limit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_connect_copy_with_no_loaded_plan_is_unknown() {
+        assert_eq!(
+            hosted_kit_slot(None, Some(&[]), MAINNET, false),
+            HostedKitSlot::Unknown
+        );
+        assert_eq!(
+            hosted_kit_slot(None, None, MAINNET, false),
+            HostedKitSlot::Unknown
+        );
+        // A paid plan still needs the Cubes before it can count.
+        assert_eq!(
+            hosted_kit_slot(Some(3), None, MAINNET, false),
+            HostedKitSlot::Unknown
+        );
+    }
+
+    #[test]
+    fn new_connect_copy_counts_only_kits_on_the_same_network() {
+        let cubes = vec![
+            cube(1, MAINNET, true),
+            cube(2, MAINNET, true),
+            cube(3, "testnet4", true),
+            cube(4, "testnet4", true),
+            cube(5, MAINNET, false),
+        ];
+        assert_eq!(
+            hosted_kit_slot(Some(3), Some(&cubes), MAINNET, false),
+            HostedKitSlot::Allowed
+        );
+        assert_eq!(
+            hosted_kit_slot(Some(1), Some(&cubes), "signet", false),
+            HostedKitSlot::Allowed
+        );
+        assert_eq!(
+            hosted_kit_slot(Some(2), Some(&cubes), "testnet4", false),
+            HostedKitSlot::Refused { limit: 2, used: 2 }
+        );
+    }
+
+    #[test]
+    fn new_connect_copy_is_refused_at_limit_zero_or_when_full() {
+        assert_eq!(
+            hosted_kit_slot(Some(0), Some(&[]), MAINNET, false),
+            HostedKitSlot::Refused { limit: 0, used: 0 }
+        );
+        // Limit 0 needs no Cube list.
+        assert_eq!(
+            hosted_kit_slot(Some(0), None, MAINNET, false),
+            HostedKitSlot::Refused { limit: 0, used: 0 }
+        );
+        assert_eq!(
+            hosted_kit_slot(Some(3), Some(&three_used()), MAINNET, false),
+            HostedKitSlot::Refused { limit: 3, used: 3 }
+        );
+        // Over the limit after a downgrade.
+        assert_eq!(
+            hosted_kit_slot(Some(2), Some(&three_used()), MAINNET, false),
+            HostedKitSlot::Refused { limit: 2, used: 3 }
+        );
+    }
+
+    // ── The row ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn connect_copy_offered_when_slot_free() {
+        let kit = kit(no_kit(), Some(3), Some(vec![cube(1, MAINNET, true)]));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        let page = row(&kit, "kit-connect-allowed");
+        assert!(page.contains(SAVE));
+        assert!(page.has_focus(Id::new(KIT_CONNECT_ID)), "enabled");
+        assert!(page.contains("Create Recovery Kit…"));
+        assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)));
+        assert!(!page.contains(CHECKING));
+    }
+
+    #[test]
+    fn connect_copy_busy_and_disabled_while_unknown() {
+        for (name, kit) in [
+            ("plan", kit(no_kit(), None, Some(vec![]))),
+            ("cubes", kit(no_kit(), Some(3), None)),
+        ] {
+            assert_eq!(
+                kit.connect_copy_control(MAINNET),
+                ConnectCopyControl::Checking,
+                "{name}"
+            );
+            let page = row(&kit, "kit-connect-unknown");
+            assert!(page.contains(CHECKING), "{}", name);
+            assert!(
+                !page.has_focus(Id::new(KIT_CONNECT_ID)),
+                "{}: disabled",
+                name
+            );
+            assert!(!page.contains(SAVE), "{}", name);
+            // The kit file action stays live.
+            assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)), "{}", name);
+        }
+    }
+
+    #[test]
+    fn connect_copy_refused_on_free_and_lapsed() {
+        // Free and lapsed plans both reach the state as limit 0.
+        let kit = kit(no_kit(), Some(0), Some(vec![]));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 0 }
+        );
+        let page = row(&kit, "kit-connect-free");
+        assert!(page.contains(PLAN_KEEPS_NONE));
+        assert!(!page.contains(SAVE) && !page.contains(CHECKING));
+        assert!(!page.has_focus(Id::new(KIT_CONNECT_ID)));
+        assert!(!page.contains("Compare plans") && !page.contains("Upgrade"));
+        assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)), "kit file action");
+    }
+
+    #[test]
+    fn connect_copy_refused_names_pro_limit() {
+        let kit = kit(no_kit(), Some(3), Some(three_used()));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+        assert_eq!(connect_refusal_line(3, ChainId::Bitcoin), slots_full(3));
+        let page = row(&kit, "kit-connect-pro-full");
+        assert!(page.contains(&slots_full(3)));
+        assert!(!page.contains(SAVE) && !page.contains(PLAN_KEEPS_NONE));
+        assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)), "kit file action");
+    }
+
+    #[test]
+    fn connect_copy_refused_names_estate_limit() {
+        let cubes: Vec<_> = (1..=10).map(|id| cube(id, MAINNET, true)).collect();
+        let kit = kit(no_kit(), Some(10), Some(cubes));
+        let page = row(&kit, "kit-connect-estate-full");
+        assert!(page.contains(&slots_full(10)));
+        assert!(!page.contains(SAVE));
+        assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)), "kit file action");
+    }
+
+    #[test]
+    fn existing_connect_kit_keeps_update_and_remove_on_full_plan() {
+        // Pro 3/3, lapsed (0) and an unloaded plan: never gated.
+        for (name, limit) in [
+            ("pro-full", Some(3)),
+            ("lapsed", Some(0)),
+            ("unknown", None),
+        ] {
+            let mut kit = kit(connect_kit(), limit, Some(three_used()));
+            assert_eq!(
+                kit.connect_copy_control(MAINNET),
+                ConnectCopyControl::Hidden,
+                "{name}"
+            );
+            let page = row(&kit, "kit-connect-existing");
+            assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)), "{}: Update", name);
+            assert!(page.contains("Remove…"), "{}", name);
+            assert!(page.has_focus(Id::new(KIT_REMOVE_ID)), "{}: Remove", name);
+            assert!(!page.has_focus(Id::new(KIT_CONNECT_ID)), "{}", name);
+            for gone in [SAVE, CHECKING, PLAN_KEEPS_NONE, slots_full(3).as_str()] {
+                assert!(!page.contains(gone), "{}: {}", name, gone);
+            }
+            // Its Update and Remove still start their flows.
+            let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Rotate));
+            assert!(
+                matches!(kit.flow, RecoveryKitState::PinEntry { .. }),
+                "{}: Update opens",
+                name
+            );
+            kit.reset_flow();
+            let _ = run(&mut kit, RecoveryKitMessage::Remove);
+            assert!(
+                matches!(kit.flow, RecoveryKitState::ConfirmRemove),
+                "{}: Remove opens",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn kit_file_action_starts_in_every_slot_state() {
+        for (name, limit, cubes) in [
+            ("allowed", Some(3), Some(vec![])),
+            ("unknown", None, None),
+            ("refused", Some(0), Some(vec![])),
+        ] {
+            let mut kit = kit(no_kit(), limit, cubes);
+            let page = row(&kit, "kit-file-action");
+            assert!(page.contains("Create Recovery Kit…"), "{}", name);
+            assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)), "{}", name);
+            let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Create));
+            assert!(
+                matches!(kit.flow, RecoveryKitState::PinEntry { .. }),
+                "{}",
+                name
+            );
+            // It makes a file: the unlocked seed goes straight to the
+            // recovery password, with no Connect protection choice.
+            assert_eq!(kit.destination, KitDestination::File, "{}", name);
+            let _ = run(&mut kit, RecoveryKitMessage::PinVerified(Ok(words())));
+            assert!(
+                matches!(kit.flow, RecoveryKitState::PasswordEntry { .. }),
+                "{}",
+                name
+            );
+        }
+    }
+
+    fn words() -> Zeroizing<Vec<String>> {
+        let mut words = vec!["abandon".to_string(); 11];
+        words.push("about".to_string());
+        Zeroizing::new(words)
+    }
+
+    const PASSWORD: &str = "SYNTHETIC recovery fixture 2026!";
+
+    /// The kit file action from the row to a sealed kit waiting to be saved,
+    /// on `saved`'s Cube: signed out, unregistered, whatever the plan.
+    fn seal_a_kit_file(saved: &super::tests::SavedCube, kit: &mut RecoveryKit) {
+        let _ = saved.update(kit, RecoveryKitMessage::Start(RecoveryKitMode::Create));
+        assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+        let _ = saved.update(kit, RecoveryKitMessage::PinVerified(Ok(words())));
+        for message in [
+            RecoveryKitMessage::PasswordChanged(Zeroizing::new(PASSWORD.into())),
+            RecoveryKitMessage::ConfirmChanged(Zeroizing::new(PASSWORD.into())),
+            RecoveryKitMessage::AcknowledgeToggled(true),
+        ] {
+            let _ = saved.update(kit, message);
+        }
+        let mut answers = saved.answers(kit, RecoveryKitMessage::SubmitPassword);
+        assert!(
+            matches!(kit.flow, RecoveryKitState::SealingFile { .. }),
+            "{:?}",
+            kit.flow
+        );
+        assert_eq!(answers.len(), 1, "the seal answers once");
+        let sealed = answers.remove(0);
+        assert!(
+            matches!(sealed, RecoveryKitMessage::KitFileSealed(_, Ok(_))),
+            "{:?}",
+            sealed
+        );
+        let _ = saved.update(kit, sealed);
+    }
+
+    #[test]
+    fn kit_file_is_made_and_saved_with_no_connect_upload() {
+        use crate::home::kit_step::KitFlowMessage;
+        use crate::services::recovery::kit_file;
+        // Free, Pro with every slot in use, and a plan that never loaded. The
+        // Cube has no Connect session and no registration: an upload cannot
+        // even be sent, and none is needed.
+        for (name, limit, cubes) in [
+            ("free", Some(0), None),
+            ("full", Some(3), Some(three_used())),
+            ("unknown", None, None),
+        ] {
+            let saved = super::tests::SavedCube::new(settings::CubeSettings::new(
+                "Family".to_string(),
+                Network::Bitcoin,
+            ));
+            assert_eq!(saved.saved().recovery_kit_file, None);
+            let mut kit = kit(no_kit(), limit, cubes);
+            seal_a_kit_file(&saved, &mut kit);
+
+            // The sealed kit is a real kit file: it opens with the password
+            // and holds the master seed.
+            let RecoveryKitState::KitFile { kit: file, .. } = &kit.flow else {
+                panic!("{name}: expected the save step, got {:?}", kit.flow);
+            };
+            let bytes = file.sealed.as_ref().unwrap().kit.to_file_bytes().unwrap();
+            let opened = kit_file::unpack(&bytes, &Zeroizing::new(PASSWORD.into())).unwrap();
+            assert_eq!(opened.seed.mnemonic.phrase, words().join(" "), "{name}");
+            let generation = file.generation;
+
+            // "Save kit file…" opens the save dialog (not run here).
+            let task = saved.update(
+                &mut kit,
+                RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile),
+            );
+            assert_eq!(task.units(), 1, "{name}: the save dialog");
+            // Cancelling the dialog leaves the step ready to save again.
+            saved.send(
+                &mut kit,
+                RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(generation, Ok(None))),
+            );
+            assert_eq!(saved.saved().recovery_kit_file, None, "{name}");
+            let _ = saved.update(
+                &mut kit,
+                RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile),
+            );
+            saved.send(
+                &mut kit,
+                RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(
+                    generation,
+                    Ok(Some("USB Drive/COINCUBE".into())),
+                )),
+            );
+            let RecoveryKitState::KitFile { kit: file, .. } = &kit.flow else {
+                panic!("{}: the save step stays open", name);
+            };
+            assert!(file.file_saved() && !file.busy(), "{}", name);
+            // The saved file is on the Cube's record, which the badge reads.
+            assert!(saved.saved().recovery_kit_file.is_some(), "{}", name);
+
+            // Back to Settings: the row is as it was for the plan.
+            saved.send(&mut kit, RecoveryKitMessage::Cancel);
+            assert!(matches!(kit.flow, RecoveryKitState::None), "{}", name);
+            assert!(row(&kit, "kit-file-saved").has_focus(Id::new(KIT_PRIMARY_ID)));
+        }
+    }
+
+    #[test]
+    fn a_failed_kit_file_seal_returns_to_the_password_step() {
+        let mut kit = kit(no_kit(), Some(0), None);
+        let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Create));
+        kit.file_generation = 4;
+        kit.flow = RecoveryKitState::SealingFile {
+            pending: PasswordEntryPending {
+                mode: RecoveryKitMode::Create,
+                mnemonic: Some(words()),
+                password: Zeroizing::new(PASSWORD.into()),
+                confirm: Zeroizing::new(PASSWORD.into()),
+                acknowledged: true,
+            },
+        };
+        // An answer for an older flow is dropped.
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::KitFileSealed(3, Err("stale".into())),
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::SealingFile { .. }));
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::KitFileSealed(4, Err("seal".into())),
+        );
+        assert_eq!(task.units(), 1, "error toast");
+        let RecoveryKitState::PasswordEntry {
+            password, mnemonic, ..
+        } = &kit.flow
+        else {
+            panic!("expected the password step, got {:?}", kit.flow);
+        };
+        assert_eq!(password.as_str(), PASSWORD);
+        assert!(mnemonic.is_some(), "no second PIN entry");
+        assert_eq!(kit.destination, KitDestination::File);
+    }
+
+    #[test]
+    fn a_cancelled_kit_file_flow_drops_its_late_seal() {
+        use crate::home::kit_step::KitFlowMessage;
+        let saved = super::tests::SavedCube::new(settings::CubeSettings::new(
+            "Family".to_string(),
+            Network::Bitcoin,
+        ));
+        let mut kit = kit(no_kit(), Some(0), None);
+        seal_a_kit_file(&saved, &mut kit);
+        let RecoveryKitState::KitFile { kit: file, .. } = &kit.flow else {
+            panic!("expected the save step");
+        };
+        let generation = file.generation;
+        let _ = saved.update(
+            &mut kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile),
+        );
+        saved.send(&mut kit, RecoveryKitMessage::Cancel);
+        // The dialog's answer and a seal's arrive after the flow closed.
+        saved.send(
+            &mut kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(
+                generation,
+                Ok(Some("USB Drive".into())),
+            )),
+        );
+        saved.send(
+            &mut kit,
+            RecoveryKitMessage::KitFileSealed(generation, Err("late".into())),
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(saved.saved().recovery_kit_file, None);
+    }
+
+    #[test]
+    fn a_cube_with_a_connect_kit_updates_it_on_connect() {
+        // Update on a Cube whose kit is on Connect is the flow master has.
+        let mut kit = kit(connect_kit(), Some(0), Some(three_used()));
+        let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Rotate));
+        assert_eq!(kit.destination, KitDestination::Connect);
+        // And so is the Connect copy once the check allows it.
+        let mut kit = self::kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+        assert_eq!(kit.destination, KitDestination::Connect);
+    }
+
+    // ── A check that another flow outran ────────────────────────────────
+
+    #[test]
+    fn a_late_recheck_does_not_restart_a_newer_flow() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        // Create Recovery Kit… before list_cubes() answers, then progress.
+        let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Create));
+        assert_eq!(kit.connect_recheck, None, "the start drops the check");
+        let _ = run(&mut kit, RecoveryKitMessage::PinVerified(Ok(words())));
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::PasswordChanged(Zeroizing::new(PASSWORD.into())),
+        );
+
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert_eq!(task.units(), 0);
+        let RecoveryKitState::PasswordEntry { password, .. } = &kit.flow else {
+            panic!("the newer flow was replaced: {:?}", kit.flow);
+        };
+        assert_eq!(password.as_str(), PASSWORD, "its progress is kept");
+        assert_eq!(kit.destination, KitDestination::File);
+        // The answer still updates what the row knows.
+        assert_eq!(kit.connect_cubes, Some(vec![]));
+    }
+
+    #[test]
+    fn a_late_recheck_does_not_reopen_a_cancelled_wizard() {
+        for close in [RecoveryKitMessage::Cancel, RecoveryKitMessage::Remove] {
+            let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+            let generation = tap(&mut kit);
+            assert_eq!(generation, 1, "{close:?}: recheck started");
+            let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Create));
+            let _ = run(&mut kit, close.clone());
+            // Cancel again, for the confirmation Remove… opened.
+            let _ = run(&mut kit, RecoveryKitMessage::Cancel);
+            assert!(matches!(kit.flow, RecoveryKitState::None));
+            let _ = run(
+                &mut kit,
+                RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+            );
+            assert!(
+                matches!(kit.flow, RecoveryKitState::None),
+                "{close:?}: reopened as {:?}",
+                kit.flow
+            );
+            assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        }
+    }
+
+    #[test]
+    fn a_recheck_answer_never_replaces_an_open_flow() {
+        // The second guard: even with the check still recorded, an answer
+        // that finds a flow open opens nothing.
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        kit.flow = RecoveryKitState::ConfirmRemove;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::ConfirmRemove));
+        assert_eq!(kit.connect_recheck, None);
+    }
+
+    #[test]
+    fn cancelling_during_an_in_flight_recheck_drops_it_directly() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        assert!(kit.connect_recheck.is_some());
+        let _ = run(&mut kit, RecoveryKitMessage::Cancel);
+        assert_eq!(kit.connect_recheck, None);
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn a_fresh_status_load_drops_an_in_flight_connect_recheck() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let first = tap(&mut kit);
+        assert!(kit.connect_recheck.is_some());
+        // Returning to Backup & protection fires LoadStatus, which starts a
+        // fresh list_cubes(). Its answer must only refresh the row, not open
+        // the wizard on behalf of the superseded press.
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let refreshed = kit.connect_cubes_generation;
+        assert_ne!(refreshed, first);
+        assert_eq!(kit.connect_recheck, None);
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), refreshed),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    // ── A Cube list that failed ─────────────────────────────────────────
+
+    #[test]
+    fn a_failed_first_cube_list_does_not_leave_the_row_checking() {
+        let mut kit = kit(no_kit(), Some(3), None);
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let generation = kit.connect_cubes_generation;
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking,
+            "while list_cubes() is in flight"
+        );
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(task.units(), 0, "a background failure is quiet");
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+
+        // Nothing is being checked: the button is live, and it is the retry.
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        let page = row(&kit, "kit-connect-list-failed");
+        assert!(page.contains(SAVE) && !page.contains(CHECKING));
+        assert!(page.has_focus(Id::new(KIT_CONNECT_ID)));
+
+        // The press lists the Cubes again before anything opens.
+        let retry = tap(&mut kit);
+        assert_ne!(retry, generation);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        // Still failing: a toast, and the button again.
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), retry),
+        );
+        assert_eq!(task.units(), 1, "error toast");
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        // Connect answers: a full plan is refused, never opened.
+        let retry = tap(&mut kit);
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(three_used()), retry),
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+    }
+
+    #[test]
+    fn a_failed_cube_list_keeps_checking_while_the_plan_is_not_loaded() {
+        // Unknown is for a plan that has not loaded.
+        let mut kit = kit(no_kit(), None, None);
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let generation = kit.connect_cubes_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking
+        );
+        // A plan with no slots needs no list.
+        kit.plan_kit_limit = Some(0);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 0 }
+        );
+    }
+
+    // ── Tapping Save to Connect… ────────────────────────────────────────
+
+    #[test]
+    fn tapping_connect_copy_rechecks_before_the_password_step() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        // Checking at once, with list_cubes() asked again; nothing opens.
+        assert_eq!(generation, 1);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking
+        );
+        assert!(row(&kit, "kit-connect-tapped").contains(CHECKING));
+        // A second tap does nothing.
+        assert_eq!(tap(&mut kit), generation);
+
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![cube(1, MAINNET, true)]), generation),
+        );
+        assert!(matches!(
+            kit.flow,
+            RecoveryKitState::PinEntry {
+                mode: RecoveryKitMode::Create,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tapping_connect_copy_switches_to_refused_when_now_full() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![cube(1, MAINNET, true)]));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        let generation = tap(&mut kit);
+        // Another device used the last slots meanwhile.
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(three_used()), generation),
+        );
+        assert_eq!(task.units(), 1, "focus moves on");
+        assert!(
+            matches!(kit.flow, RecoveryKitState::None),
+            "no password step"
+        );
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+        let page = row(&kit, "kit-connect-recheck-refused");
+        assert!(page.contains(&slots_full(3)));
+        assert!(!page.contains(SAVE) && !page.contains(CHECKING));
+        assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)));
+    }
+
+    #[test]
+    fn a_kit_this_cube_gained_elsewhere_opens_the_wizard_on_a_full_plan() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        let mut cubes = three_used();
+        cubes.retain(|cube| cube.id != 7);
+        cubes.push(cube(7, MAINNET, true));
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(cubes), generation),
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+    }
+
+    #[test]
+    fn a_stale_cube_list_does_not_answer_the_tap() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation + 1),
+        );
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking
+        );
+    }
+
+    #[test]
+    fn a_failed_recheck_opens_nothing_and_offers_the_button_again() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let generation = tap(&mut kit);
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(task.units(), 1, "error toast");
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn phone_only_cube_keeps_connect_rotate_and_remove_on_every_plan() {
+        // A Cube that already has phone (`owner_self`) envelopes holds a
+        // Connect kit even when `has_recovery_kit` is false on the status
+        // payload. Its primary Rotate action ("Update" on a vaultless Cube,
+        // "Finish backing up" / "Update Recovery Kit…" on a Vault Cube missing
+        // the descriptor) must stay on Connect, open ProtectionChoice, and
+        // start `start_phone_seal` on every plan (full, Free/lapsed, unknown).
+        for (name, limit, cubes) in [
+            ("pro-full", Some(3), Some(three_used())),
+            ("lapsed", Some(0), Some(vec![])),
+            ("unknown", None, None),
+        ] {
+            let saved = super::tests::SavedCube::new(settings::CubeSettings::new(
+                "Family".to_string(),
+                Network::Bitcoin,
+            ));
+            let mut kit = kit(phone_only(), limit, cubes);
+            assert_eq!(
+                kit.connect_slot(MAINNET),
+                HostedKitSlot::Allowed,
+                "{name}: phone-only Cube already holds a Connect slot"
+            );
+            assert_eq!(
+                kit.connect_copy_control(MAINNET),
+                ConnectCopyControl::Hidden,
+                "{name}: existing Connect phone kit hides Save to Connect"
+            );
+            for has_vault in [false, true] {
+                let mut cache = signed_in_cache();
+                cache.has_vault = has_vault;
+                let (element, _) = recovery_kit_row(&cache, &kit);
+                let page = capture::inspect(
+                    &format!("kit-phone-only-{name}-vault-{has_vault}"),
+                    element,
+                    (1440, 900),
+                    "dark",
+                    coincube_ui::theme::Theme::dark(),
+                );
+                assert!(
+                    page.has_focus(Id::new(KIT_PRIMARY_ID)),
+                    "{} vault={}",
+                    name,
+                    has_vault
+                );
+                assert!(
+                    page.has_focus(Id::new(KIT_REMOVE_ID)),
+                    "{} vault={}",
+                    name,
+                    has_vault
+                );
+                assert!(
+                    !page.has_focus(Id::new(KIT_CONNECT_ID)),
+                    "{} vault={}",
+                    name,
+                    has_vault
+                );
+                for gone in [SAVE, CHECKING, PLAN_KEEPS_NONE, slots_full(3).as_str()] {
+                    assert!(
+                        !page.contains(gone),
+                        "{} vault={}: unexpected {:?}",
+                        name,
+                        has_vault,
+                        gone
+                    );
+                }
+            }
+
+            let _ = saved.update_signed_in(
+                &mut kit,
+                RecoveryKitMessage::Start(RecoveryKitMode::Rotate),
+                7,
+            );
+            assert_eq!(kit.destination, KitDestination::Connect, "{name}");
+            assert!(
+                matches!(
+                    kit.flow,
+                    RecoveryKitState::PinEntry {
+                        mode: RecoveryKitMode::Rotate,
+                        ..
+                    }
+                ),
+                "{name}: got {:?}",
+                kit.flow
+            );
+            let _ =
+                saved.update_signed_in(&mut kit, RecoveryKitMessage::PinVerified(Ok(words())), 7);
+            if feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
+                assert!(
+                    matches!(
+                        kit.flow,
+                        RecoveryKitState::ProtectionChoice {
+                            mode: RecoveryKitMode::Rotate,
+                            phone: PhoneKey::Checking,
+                            ..
+                        }
+                    ),
+                    "{name}: expected ProtectionChoice, got {:?}",
+                    kit.flow
+                );
+                let _ = saved.update_signed_in(
+                    &mut kit,
+                    RecoveryKitMessage::ProvisionResult(PhoneKeyOutcome::Present),
+                    7,
+                );
+                let seal_task = saved.update_signed_in(
+                    &mut kit,
+                    RecoveryKitMessage::SelectProtectionMode(RecoveryProtectionMode::Phone),
+                    7,
+                );
+                assert_eq!(seal_task.units(), 1, "{name}: phone seal task spawned");
+                assert!(
+                    matches!(
+                        kit.flow,
+                        RecoveryKitState::PhonePreparing {
+                            mode: RecoveryKitMode::Rotate,
+                            ..
+                        }
+                    ),
+                    "{}: expected PhonePreparing",
+                    name
+                );
+            } else {
+                assert!(
+                    matches!(kit.flow, RecoveryKitState::PasswordEntry { .. }),
+                    "{name}: got {:?}",
+                    kit.flow
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phone_recipient_without_envelopes_does_not_hold_a_connect_slot() {
+        // A registered recipient with no envelopes yet does not use a Connect
+        // slot (matching the API contract and `backup_overview` F1): the
+        // primary action makes a local file and Save to Connect… is gated.
+        let status = RecoveryKitStatus {
+            owner_self: Some(OwnerSelfRecoverySummary {
+                has_recipient: true,
+                tier: "full_cube".into(),
+                envelope_kinds: vec![],
+                updated_at: None,
+            }),
+            ..no_kit()
+        };
+        let mut kit = kit(status, Some(0), Some(vec![]));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 0 }
+        );
+        let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Create));
+        assert_eq!(kit.destination, KitDestination::File);
+    }
+
+    #[test]
+    fn direct_phone_seal_limit_reached_closes_wizard_and_shows_refusal() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![cube(1, MAINNET, true)]));
+        let generation = tap(&mut kit);
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![cube(1, MAINNET, true)]), generation),
+        );
+        assert_eq!(kit.destination, KitDestination::Connect);
+        let _ = run(&mut kit, RecoveryKitMessage::PinVerified(Ok(words())));
+        if feature_flags::OWNER_KEYCHAIN_RECOVERY_ENABLED {
+            assert!(matches!(
+                kit.flow,
+                RecoveryKitState::ProtectionChoice { .. }
+            ));
+        }
+
+        // Direct phone seal hitting 403 RECOVERY_KIT_LIMIT_REACHED maps to
+        // UploadLimitReached and switches the row to the refused line.
+        kit.flow = RecoveryKitState::PhoneSealing {
+            mode: RecoveryKitMode::Create,
+        };
+        let limit_err = KitUploadError::from_owner_self(OwnerSelfError::Connect(refusal(
+            403,
+            "RECOVERY_KIT_LIMIT_REACHED",
+        )));
+        let direct_msg = KitUploadError::phone_seal_message(Err(limit_err), true);
+        assert!(matches!(direct_msg, RecoveryKitMessage::UploadLimitReached));
+        let task = run(&mut kit, direct_msg);
+        assert_eq!(task.units(), 0, "no error toast on plan refusal");
+        assert!(matches!(kit.flow, RecoveryKitState::None), "wizard closed");
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+        let page = row(&kit, "kit-connect-phone-403");
+        assert!(page.contains(&slots_full(3)));
+        assert!(
+            page.has_focus(Id::new(KIT_PRIMARY_ID)),
+            "kit file action stays live"
+        );
+
+        // When `report_slot_refusal` is false (e.g. "Both" after the password
+        // kit uploaded, or an existing Connect kit), the same 403 stays on the
+        // phone-seal error path instead of silently hiding the failure.
+        let chained_err = KitUploadError::from_owner_self(OwnerSelfError::Connect(refusal(
+            403,
+            "RECOVERY_KIT_LIMIT_REACHED",
+        )));
+        let chained_msg = KitUploadError::phone_seal_message(Err(chained_err), false);
+        assert!(matches!(
+            chained_msg,
+            RecoveryKitMessage::PhoneSealResult(Err(_))
+        ));
+    }
+
+    // ── Connect's own refusal ───────────────────────────────────────────
+
+    #[test]
+    fn connect_limit_reached_after_an_allowed_check_shows_the_plan_refusal() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![cube(1, MAINNET, true)]));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        uploading(&mut kit);
+
+        let message = KitUploadError::upload_message(
+            Err(KitUploadError::from_connect(&refusal(
+                403,
+                "RECOVERY_KIT_LIMIT_REACHED",
+            ))),
+            true,
+        );
+        assert!(matches!(message, RecoveryKitMessage::UploadLimitReached));
+        let task = run(&mut kit, message);
+        assert_eq!(task.units(), 0, "no error toast");
+
+        assert!(matches!(kit.flow, RecoveryKitState::None), "wizard closed");
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+        let page = row(&kit, "kit-connect-403");
+        assert!(page.contains(&slots_full(3)));
+        assert!(!page.contains(SAVE));
+        assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)), "kit file action");
+        // The kit file action still starts.
+        let _ = run(&mut kit, RecoveryKitMessage::Start(RecoveryKitMode::Create));
+        assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+
+        // A fresh Cube list replaces what Connect's refusal said.
+        kit.reset_flow();
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let generation = kit.connect_cubes_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn connect_limit_reached_on_a_lapsed_plan_says_it_keeps_none() {
+        let mut kit = kit(no_kit(), Some(0), None);
+        uploading(&mut kit);
+        let _ = run(&mut kit, RecoveryKitMessage::UploadLimitReached);
+        let page = row(&kit, "kit-connect-403-free");
+        assert!(page.contains(PLAN_KEEPS_NONE));
+        assert!(page.has_focus(Id::new(KIT_PRIMARY_ID)));
+    }
+
+    #[test]
+    fn other_connect_answers_keep_the_existing_error_path() {
+        for error in [
+            refusal(403, "PLAN_PRO_REQUIRED"),
+            refusal(403, "SOMETHING_ELSE"),
+            refusal(409, "RECOVERY_KIT_LIMIT_REACHED"),
+            refusal(500, "INTERNAL"),
+        ] {
+            let message =
+                KitUploadError::upload_message(Err(KitUploadError::from_connect(&error)), true);
+            let RecoveryKitMessage::UploadResult(Err(text)) = &message else {
+                panic!("{}: expected the error path", error);
+            };
+            assert_eq!(text, &error.to_string());
+
+            let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+            uploading(&mut kit);
+            let task = run(&mut kit, message);
+            assert_eq!(task.units(), 1, "{error}: error toast");
+            assert!(
+                matches!(kit.flow, RecoveryKitState::PasswordEntry { .. }),
+                "{}: password kept",
+                error
+            );
+            assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        }
+    }
+
+    #[test]
+    fn a_late_limit_answer_does_not_touch_an_idle_row() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let _ = run(&mut kit, RecoveryKitMessage::UploadLimitReached);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    // ── The Cube list after this Cube's kit changes ─────────────────────
+
+    /// A Pro plan at its limit, this Cube (7) holding one of the three kits.
+    fn at_limit_with_own_kit() -> RecoveryKit {
+        kit(
+            connect_kit(),
+            Some(3),
+            Some(vec![
+                cube(1, MAINNET, true),
+                cube(2, MAINNET, true),
+                cube(7, MAINNET, true),
+            ]),
+        )
+    }
+
+    #[test]
+    fn removing_this_cubes_kit_at_the_limit_frees_its_slot() {
+        let mut kit = at_limit_with_own_kit();
+        kit.flow = RecoveryKitState::Removing;
+        let listed = kit.connect_cubes_generation;
+
+        let _ = run(&mut kit, RecoveryKitMessage::RemoveResult(Ok(())));
+        let generation = kit.connect_cubes_generation;
+        assert_ne!(generation, listed, "list_cubes() asked again");
+
+        // The status answers first: the list that still counted this Cube's
+        // kit is gone, so the row checks instead of refusing.
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Checking
+        );
+        let page = row(&kit, "kit-connect-after-remove");
+        assert!(page.contains(CHECKING) && !page.contains(&slots_full(3)));
+
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(1, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(7, MAINNET, false),
+                ]),
+                generation,
+            ),
+        );
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+        assert!(row(&kit, "kit-connect-after-remove-listed").contains(SAVE));
+    }
+
+    #[test]
+    fn a_partly_failed_removal_lists_the_cubes_again() {
+        let mut kit = at_limit_with_own_kit();
+        kit.flow = RecoveryKitState::Removing;
+        let listed = kit.connect_cubes_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::RemoveResult(Err(RemoveFailure {
+                message: "phone copy".into(),
+                password_kit_deleted: true,
+            })),
+        );
+        assert_ne!(kit.connect_cubes_generation, listed);
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        assert_eq!(
+            kit.connect_slot(MAINNET),
+            HostedKitSlot::Unknown,
+            "the old count is not trusted"
+        );
+    }
+
+    #[test]
+    fn dismissing_the_completed_screen_lists_the_cubes_again() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        kit.flow = RecoveryKitState::Completed {
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            now_has_seed: true,
+            now_has_descriptor: false,
+        };
+        let listed = kit.connect_cubes_generation;
+        let _ = run(&mut kit, RecoveryKitMessage::DismissCompleted);
+        assert_ne!(kit.connect_cubes_generation, listed);
+    }
+
+    #[test]
+    fn opening_the_tab_keeps_the_listed_cubes_while_they_refresh() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn spanish_copy_for_the_connect_copy() {
+        use coincube_ui::locale::{render_in, Language, Text as CopyText};
+        render_in(Language::Spanish, || {
+            assert_eq!(
+                connect_refusal_line(0, ChainId::Bitcoin),
+                "Tu plan no guarda kits en Connect."
+            );
+            assert_eq!(CopyText::KitConnectCopyAction.get(), "Guardar en Connect…");
+            assert_eq!(CopyText::KitConnectChecking.get(), "Comprobando tu plan…");
+        });
+    }
+
+    // ── PR #441 CodeRabbit review regressions ───────────────────────────
+
+    #[test]
+    fn start_file_starts_from_fresh_recovery_kit_without_connect_status() {
+        use crate::home::kit_step::KitFlowMessage;
+        let saved = super::tests::SavedCube::new(settings::CubeSettings::new(
+            "Family".to_string(),
+            Network::Bitcoin,
+        ));
+        let mut kit = RecoveryKit::new();
+        assert!(kit.status.is_none());
+
+        // StartFile works from a fresh RecoveryKit::new() with no client,
+        // no server Cube ID, and no status response, and seals a real file.
+        let _ = saved.update(&mut kit, RecoveryKitMessage::StartFile);
+        assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+        assert_eq!(kit.destination, KitDestination::File);
+        let _ = saved.update(&mut kit, RecoveryKitMessage::PinVerified(Ok(words())));
+        for message in [
+            RecoveryKitMessage::PasswordChanged(Zeroizing::new(PASSWORD.into())),
+            RecoveryKitMessage::ConfirmChanged(Zeroizing::new(PASSWORD.into())),
+            RecoveryKitMessage::AcknowledgeToggled(true),
+        ] {
+            let _ = saved.update(&mut kit, message);
+        }
+        let mut answers = saved.answers(&mut kit, RecoveryKitMessage::SubmitPassword);
+        assert!(matches!(kit.flow, RecoveryKitState::SealingFile { .. }));
+        assert_eq!(answers.len(), 1);
+        let sealed = answers.remove(0);
+        assert!(matches!(
+            sealed,
+            RecoveryKitMessage::KitFileSealed(_, Ok(_))
+        ));
+        let _ = saved.update(&mut kit, sealed);
+        assert!(matches!(kit.flow, RecoveryKitState::KitFile { .. }));
+        let RecoveryKitState::KitFile { kit: file, .. } = &kit.flow else {
+            panic!("expected kit file step");
+        };
+        let generation = file.generation;
+        let task = saved.update(
+            &mut kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile),
+        );
+        assert_eq!(task.units(), 1, "the save dialog opens");
+        saved.send(
+            &mut kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(
+                generation,
+                Ok(Some("USB Drive".into())),
+            )),
+        );
+        assert!(saved.saved().recovery_kit_file.is_some());
+
+        // StartFile also succeeds when Connect status is stale or loading.
+        for (stale, loading) in [(true, false), (false, true)] {
+            let mut kit = RecoveryKit::new();
+            kit.status_stale = stale;
+            kit.status_loading = loading;
+            let _ = saved.update(&mut kit, RecoveryKitMessage::StartFile);
+            assert!(matches!(kit.flow, RecoveryKitState::PinEntry { .. }));
+            assert_eq!(kit.destination, KitDestination::File);
+        }
+
+        // Conflicting wallet sources still block StartFile.
+        let mut kit = RecoveryKit::new();
+        let task = reject_kit_update(&mut kit, &RecoveryKitMessage::StartFile, true);
+        assert!(task.is_some());
+        assert!(matches!(kit.flow, RecoveryKitState::Error { .. }));
+
+        // Connect-backed actions remain gated when status is missing/stale/loading.
+        for msg in [
+            RecoveryKitMessage::Start(RecoveryKitMode::Create),
+            RecoveryKitMessage::StartConnectCopy(RecoveryKitMode::Create),
+            RecoveryKitMessage::Remove,
+            RecoveryKitMessage::ConfirmRemove,
+        ] {
+            let mut kit = RecoveryKit::new();
+            let task = reject_kit_update(&mut kit, &msg, false);
+            assert!(task.is_some(), "expected status gate to reject action");
+        }
+    }
+
+    #[test]
+    fn failed_list_refresh_clears_cached_cubes_and_offers_retry_when_limit_positive() {
+        // Cached full list on Pro: refresh failure clears it so the row offers retry.
+        let mut kit = kit(no_kit(), Some(3), Some(three_used()));
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let generation = kit.connect_cubes_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(kit.connect_cubes, None);
+        assert!(!kit.connect_target_has_kit);
+        assert!(kit.connect_cubes_failed);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+
+        // Limit 0 stays refused even after a failed list refresh.
+        let mut free_kit = kit_with_limit(Some(0), Some(vec![]));
+        let generation = free_kit.connect_cubes_generation;
+        let _ = run(
+            &mut free_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(
+            free_kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 0 }
+        );
+
+        // Server-side refusal still outranks a failed refresh.
+        let mut refused_kit = kit_with_limit(Some(3), Some(three_used()));
+        refused_kit.connect_refused = true;
+        let generation = refused_kit.connect_cubes_generation;
+        let _ = run(
+            &mut refused_kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Err("offline".into()), generation),
+        );
+        assert_eq!(
+            refused_kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+    }
+
+    fn kit_with_limit(limit: Option<u32>, cubes: Option<Vec<ConnectCubeKit>>) -> RecoveryKit {
+        kit(no_kit(), limit, cubes)
+    }
+
+    #[test]
+    fn existing_kit_update_limit_reached_stays_on_upload_error_path() {
+        let mut kit = kit(connect_kit(), Some(3), Some(three_used()));
+        uploading(&mut kit);
+        let message = KitUploadError::upload_message(
+            Err(KitUploadError::from_connect(&refusal(
+                403,
+                "RECOVERY_KIT_LIMIT_REACHED",
+            ))),
+            false,
+        );
+        assert!(matches!(message, RecoveryKitMessage::UploadResult(Err(_))));
+        let task = run(&mut kit, message);
+        assert_eq!(task.units(), 1, "error toast shown for refused update");
+        assert!(matches!(kit.flow, RecoveryKitState::PasswordEntry { .. }));
+        assert!(!kit.connect_refused);
+    }
+
+    #[test]
+    fn background_list_matching_target_kit_allows_row_and_refreshes_status() {
+        let cache = signed_in_cache();
+        let client = CoincubeClient::with_base_url("http://127.0.0.1:1".into());
+
+        // Target Cube 7 gained a kit elsewhere using the last slot; detailed
+        // status still says no kit. Background list must not falsely refuse
+        // and must trigger a detailed status refresh when a client is present.
+        let mut kit = self::kit(no_kit(), Some(3), Some(vec![]));
+        let generation = kit.connect_cubes_generation;
+        let task = update(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(1, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(7, MAINNET, true),
+                ]),
+                generation,
+            ),
+            &cache,
+            "local-id",
+            SeedSource::Mnemonic,
+            Some(client.clone()),
+            Some(7),
+            None,
+        );
+        assert_eq!(task.units(), 1, "triggers detailed status refresh");
+        assert!(kit.status_loading);
+        assert!(kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+
+        // Fresh status clears `connect_target_has_kit`.
+        let _ = run(&mut kit, RecoveryKitMessage::StatusLoaded(Ok(None), 0));
+        assert!(!kit.connect_target_has_kit);
+
+        // A kit on a different Cube (99) must NOT match target Cube 7.
+        let mut other = self::kit(no_kit(), Some(3), Some(vec![]));
+        let generation = other.connect_cubes_generation;
+        let task = update(
+            &mut other,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(1, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(99, MAINNET, true),
+                ]),
+                generation,
+            ),
+            &cache,
+            "local-id",
+            SeedSource::Mnemonic,
+            Some(client),
+            Some(7),
+            None,
+        );
+        assert_eq!(task.units(), 0, "no status refresh for foreign Cube kit");
+        assert!(!other.connect_target_has_kit);
+        assert_eq!(
+            other.connect_slot(MAINNET),
+            HostedKitSlot::Refused { limit: 3, used: 3 }
+        );
+        assert_eq!(
+            other.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+    }
+
+    #[test]
+    fn clear_connect_slot_state_drops_cache_and_invalidates_inflight_list() {
+        let mut kit = self::kit(no_kit(), Some(3), Some(three_used()));
+        kit.connect_target_has_kit = true;
+        kit.connect_refused = true;
+        kit.connect_cubes_failed = true;
+        kit.connect_recheck = Some(RecoveryKitMode::Create);
+        let stale_generation = kit.connect_cubes_generation;
+
+        kit.clear_connect_slot_state();
+        assert!(kit.connect_slot_cache_empty_for_tests());
+        assert_ne!(kit.connect_cubes_generation, stale_generation);
+
+        // Stale list response from the prior account is dropped.
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(three_used()), stale_generation),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(kit.connect_slot_cache_empty_for_tests());
+    }
+
+    #[test]
+    fn cancel_own_screen_flow_preserves_busy_kit_file_save_and_resets_idle() {
+        use crate::home::kit_step::KitFlowMessage;
+        let saved = super::tests::SavedCube::new(settings::CubeSettings::new(
+            "Family".to_string(),
+            Network::Bitcoin,
+        ));
+        let mut settings_state = super::super::SettingsState::new(
+            "Family".into(),
+            crate::app::settings::fiat::PriceSetting::default(),
+            crate::app::settings::unit::UnitSetting::default(),
+        );
+        settings_state.recovery_kit.status = Some(no_kit());
+        seal_a_kit_file(&saved, &mut settings_state.recovery_kit);
+        let RecoveryKitState::KitFile { kit: file, .. } = &settings_state.recovery_kit.flow else {
+            panic!("expected kit file step");
+        };
+        let generation = file.generation;
+        let _ = saved.update(
+            &mut settings_state.recovery_kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::SaveFile),
+        );
+        let RecoveryKitState::KitFile { kit: file, .. } = &settings_state.recovery_kit.flow else {
+            panic!("expected busy kit file step");
+        };
+        assert!(file.busy());
+
+        // Busy save survives tab-switch cancel and records the save on completion.
+        settings_state.cancel_own_screen_flow();
+        assert!(matches!(
+            settings_state.recovery_kit.flow,
+            RecoveryKitState::KitFile { .. }
+        ));
+        saved.send(
+            &mut settings_state.recovery_kit,
+            RecoveryKitMessage::KitFile(KitFlowMessage::FileSaved(
+                generation,
+                Ok(Some("USB Drive".into())),
+            )),
+        );
+        assert!(saved.saved().recovery_kit_file.is_some());
+
+        // Idle KitFile is reset by cancel_own_screen_flow.
+        let RecoveryKitState::KitFile { kit: file, .. } = &settings_state.recovery_kit.flow else {
+            panic!("expected kit file step after save completion");
+        };
+        assert!(!file.busy());
+        settings_state.cancel_own_screen_flow();
+        assert!(matches!(
+            settings_state.recovery_kit.flow,
+            RecoveryKitState::None
+        ));
+    }
+
+    #[test]
+    fn failed_plan_fetch_offers_retry_without_allowing_unchecked_upload() {
+        let mut kit = kit(no_kit(), None, Some(vec![]));
+        kit.plan_fetch_failed = true;
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Unknown);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+
+        // Tapping Save to Connect starts a recheck, but without a loaded plan
+        // a Cube list response keeps the wizard closed.
+        let generation = tap(&mut kit);
+        assert!(kit.has_pending_connect_recheck());
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), generation),
+        );
+        assert_eq!(task.units(), 0);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn latched_upload_refusal_overrides_cached_target_kit_match() {
+        let mut kit = kit(no_kit(), Some(3), Some(three_used()));
+        kit.connect_target_has_kit = true;
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+        uploading(&mut kit);
+
+        let _ = run(&mut kit, RecoveryKitMessage::UploadLimitReached);
+        assert!(matches!(kit.flow, RecoveryKitState::None));
+        assert!(kit.connect_refused);
+        assert!(!kit.connect_target_has_kit);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+
+        // Even if a stale cached target flag were still set while detailed
+        // status reports no kit, the latched refusal still wins.
+        kit.connect_target_has_kit = true;
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+
+        // Detailed status holding a kit keeps the existing update error path.
+        let mut existing = self::kit(connect_kit(), Some(3), Some(three_used()));
+        uploading(&mut existing);
+        let msg = KitUploadError::upload_message(
+            Err(KitUploadError::from_connect(&refusal(
+                403,
+                "RECOVERY_KIT_LIMIT_REACHED",
+            ))),
+            false,
+        );
+        assert!(matches!(msg, RecoveryKitMessage::UploadResult(Err(_))));
+    }
+
+    #[test]
+    fn upload_refusal_invalidates_pre_refusal_cube_lists() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let pre_refusal_gen = kit.connect_cubes_generation;
+        uploading(&mut kit);
+
+        let _ = run(&mut kit, RecoveryKitMessage::UploadLimitReached);
+        assert!(kit.connect_refused);
+        assert_ne!(kit.connect_cubes_generation, pre_refusal_gen);
+
+        // A list started before the refusal must not clear it.
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), pre_refusal_gen),
+        );
+        assert!(kit.connect_refused);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Refused { limit: 3 }
+        );
+
+        // Only a fresh list requested after the refusal clears it.
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        let post_refusal_gen = kit.connect_cubes_generation;
+        assert_ne!(post_refusal_gen, pre_refusal_gen);
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(Ok(vec![]), post_refusal_gen),
+        );
+        assert!(!kit.connect_refused);
+        assert_eq!(kit.connect_copy_control(MAINNET), ConnectCopyControl::Offer);
+    }
+
+    #[test]
+    fn listed_kit_during_in_flight_status_load_forces_refresh_and_ignores_stale_status() {
+        let mut kit = kit(no_kit(), Some(3), Some(vec![]));
+        let _ = run(&mut kit, RecoveryKitMessage::LoadStatus);
+        assert!(kit.status_loading);
+        let stale_status_gen = kit.status_generation;
+        let cubes_gen = kit.connect_cubes_generation;
+
+        // While the initial status request is still in flight, list_cubes()
+        // discovers this Cube already holds a Connect kit on a full plan.
+        let task = run(
+            &mut kit,
+            RecoveryKitMessage::ConnectCubesLoaded(
+                Ok(vec![
+                    cube(7, MAINNET, true),
+                    cube(2, MAINNET, true),
+                    cube(3, MAINNET, true),
+                ]),
+                cubes_gen,
+            ),
+        );
+        assert_eq!(task.units(), 1);
+        assert!(kit.status_loading);
+        assert_ne!(kit.status_generation, stale_status_gen);
+        assert!(kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+
+        // The older in-flight status response must be ignored so it cannot
+        // clear `connect_target_has_kit` and refuse a Cube that owns a slot.
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::StatusLoaded(Ok(None), stale_status_gen),
+        );
+        assert!(kit.status_loading);
+        assert!(kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+
+        // The newer status response settles both the slot and the row control.
+        let fresh_status_gen = kit.status_generation;
+        let _ = run(
+            &mut kit,
+            RecoveryKitMessage::StatusLoaded(Ok(Some(connect_kit())), fresh_status_gen),
+        );
+        assert!(!kit.status_loading);
+        assert!(!kit.connect_target_has_kit);
+        assert_eq!(kit.connect_slot(MAINNET), HostedKitSlot::Allowed);
+        assert_eq!(
+            kit.connect_copy_control(MAINNET),
+            ConnectCopyControl::Hidden
+        );
+    }
+}
+
+/// CDSK-79 D1: nothing is sealed to the phone key until the owner has compared
+/// its verification code, or the key matches the one they checked before.
+#[cfg(test)]
+mod owner_self_verify_tests {
+    use super::*;
+    use crate::chain::ChainId;
+    use crate::dir::CoincubeDirectory;
+    use crate::services::connect::crypto::owner_self_key_code;
+    use coincube_core::miniscript::bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+    use coincube_core::miniscript::bitcoin::secp256k1::Secp256k1;
+    use std::str::FromStr;
+
+    fn resolved(seed: &[u8], includes_seed: bool) -> ResolvedOwnerSelf {
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(Network::Bitcoin, seed).unwrap();
+        let path = DerivationPath::from_str("m/48'/0'/0'/2'").unwrap();
+        let xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap());
+        ResolvedOwnerSelf {
+            key_id: 7,
+            code: owner_self_key_code(&xpub),
+            xpub,
+            account_derivation: "m/48'/0'/0'/2'".into(),
+            includes_seed,
+        }
+    }
+
+    /// A Cache over a temp datadir holding one Cube, optionally pinned.
+    async fn cache_with_cube(pin: Option<settings::OwnerSelfKeyPin>) -> Cache {
+        let root_path =
+            std::env::temp_dir().join(format!("owner-self-pin-{}", uuid::Uuid::new_v4()));
+        let root = CoincubeDirectory::new(root_path);
+        let mut cube =
+            settings::CubeSettings::new_with_raw_id("cube".into(), "Cube".into(), ChainId::Bitcoin);
+        cube.owner_self_key_pin = pin;
+        crate::app::settings::update_settings_file(
+            &root.network_directory(ChainId::Bitcoin),
+            move |mut s| {
+                s.cubes.push(cube);
+                Some(s)
+            },
+        )
+        .await
+        .unwrap();
+        Cache {
+            datadir_path: root,
+            fiat_chain: ChainId::Bitcoin,
+            ..Cache::default()
+        }
+    }
+
+    fn send(rk: &mut RecoveryKit, cache: &Cache, msg: RecoveryKitMessage) {
+        drop(update_with_imported(
+            rk,
+            msg,
+            cache,
+            "cube",
+            SeedSource::Mnemonic,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    fn preparing(rk: &mut RecoveryKit) {
+        rk.flow = RecoveryKitState::PhonePreparing {
+            mode: RecoveryKitMode::Create,
+            mnemonic: Some(Zeroizing::new(vec!["abandon".into(); 12])),
+        };
+    }
+
+    #[tokio::test]
+    async fn an_unchecked_key_stops_at_the_verification_screen() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let key = resolved(b"owner-self-verify-unchecked-vector-0000000", true);
+        let code = key.code.clone();
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        match &rk.flow {
+            RecoveryKitState::PhoneVerify {
+                resolved,
+                key_changed,
+                code_confirmed,
+                seed_confirmed,
+                mnemonic,
+                ..
+            } => {
+                assert_eq!(resolved.code, code);
+                assert!(!key_changed);
+                assert!(!code_confirmed && !seed_confirmed);
+                assert!(mnemonic.is_some(), "the seed must survive the check");
+            }
+            other => panic!("expected PhoneVerify, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_is_inert_until_code_and_seed_are_confirmed() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let key = resolved(b"owner-self-verify-submit-vector-0000000000", true);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        assert!(matches!(rk.flow, RecoveryKitState::PhoneVerify { .. }));
+
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhoneVerifyCodeConfirmed(true),
+        );
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        assert!(
+            matches!(rk.flow, RecoveryKitState::PhoneVerify { .. }),
+            "a Full-Cube key also needs the seed confirmed"
+        );
+
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhoneVerifySeedConfirmed(true),
+        );
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        // Confirmed: the seal starts, and its preflight (no Connect client in
+        // this fixture) is what stops it.
+        assert!(
+            matches!(rk.flow, RecoveryKitState::Error { ref message } if message.contains("Sign in")),
+            "{:?}",
+            rk.flow
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vault_only_key_needs_only_the_code() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let key = resolved(b"owner-self-verify-vault-only-vector-000000", false);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhoneVerifyCodeConfirmed(true),
+        );
+        send(&mut rk, &cache, RecoveryKitMessage::PhoneVerifySubmit);
+        assert!(
+            matches!(rk.flow, RecoveryKitState::Error { .. }),
+            "{:?}",
+            rk.flow
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pinned_key_skips_the_check() {
+        let key = resolved(b"owner-self-verify-pinned-vector-0000000000", true);
+        let cache = cache_with_cube(Some(pin_for(&key))).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        // Straight to sealing; the fixture's missing client stops it there.
+        assert!(
+            matches!(rk.flow, RecoveryKitState::Error { ref message } if message.contains("Sign in")),
+            "{:?}",
+            rk.flow
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_key_or_seed_choice_asks_again() {
+        let pinned = resolved(b"owner-self-verify-pinned-vector-0000000000", false);
+        let cache = cache_with_cube(Some(pin_for(&pinned))).await;
+
+        // Same key, but Connect now reports a Full-Cube tier.
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let upgraded = resolved(b"owner-self-verify-pinned-vector-0000000000", true);
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhonePrepared(Ok(upgraded)),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::PhoneVerify {
+                key_changed: true,
+                ..
+            }
+        ));
+
+        // A different key altogether.
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        let swapped = resolved(b"owner-self-verify-swapped-vector-000000000", false);
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhonePrepared(Ok(swapped)),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::PhoneVerify {
+                key_changed: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stale_prepared_result_is_ignored() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        let key = resolved(b"owner-self-verify-stale-vector-00000000000", true);
+        send(&mut rk, &cache, RecoveryKitMessage::PhonePrepared(Ok(key)));
+        assert!(matches!(rk.flow, RecoveryKitState::None));
+    }
+
+    #[tokio::test]
+    async fn a_failed_prepare_seals_nothing_and_shows_the_error() {
+        let cache = cache_with_cube(None).await;
+        let mut rk = RecoveryKit::new();
+        preparing(&mut rk);
+        send(
+            &mut rk,
+            &cache,
+            RecoveryKitMessage::PhonePrepared(Err("key not blinded".into())),
+        );
+        assert!(matches!(
+            rk.flow,
+            RecoveryKitState::Error { ref message } if message == "key not blinded"
+        ));
+    }
+
+    #[test]
+    fn a_successful_seal_records_the_pin() {
+        let key = resolved(b"owner-self-verify-record-vector-0000000000", true);
+        let mut cube =
+            settings::CubeSettings::new_with_raw_id("cube".into(), "Cube".into(), ChainId::Bitcoin);
+        apply_phone_sealed(
+            &mut cube,
+            PhoneSealOutcome {
+                has_seed: true,
+                has_descriptor: false,
+                descriptor_fingerprint: None,
+                owner_self_pin: Some(pin_for(&key)),
+            },
+        );
+        assert_eq!(cube.owner_self_key_pin, Some(pin_for(&key)));
+    }
+
+    #[test]
+    fn the_verify_state_debug_redacts_the_mnemonic() {
+        let state = RecoveryKitState::PhoneVerify {
+            mode: RecoveryKitMode::Create,
+            mnemonic: Some(Zeroizing::new(vec!["zebra".into(); 12])),
+            resolved: resolved(b"owner-self-verify-debug-vector-00000000000", true),
+            key_changed: false,
+            code_confirmed: false,
+            seed_confirmed: false,
+        };
+        let rendered = format!("{:?}", state);
+        assert!(!rendered.contains("zebra"), "{}", rendered);
+        assert!(!rendered.contains("xpub"), "{}", rendered);
+    }
+}
+
+/// CDSK-79 D7: the Settings submit gate scores the password against the
+/// account email and the Cube name.
+#[cfg(test)]
+mod identity_password_tests {
+    use super::*;
+
+    #[test]
+    fn a_password_built_from_the_cube_name_is_refused() {
+        let cache = Cache {
+            cube_name: "Family Savings".into(),
+            ..Cache::default()
+        };
+        let pw = Zeroizing::new("familysavings2026".to_string());
+        assert!(
+            recovery::score_password(&pw, &[]).0.is_acceptable(),
+            "fixture must pass without identity data"
+        );
+        let mut rk = RecoveryKit::new();
+        rk.flow = RecoveryKitState::PasswordEntry {
+            mode: RecoveryKitMode::Create,
+            mnemonic: None,
+            password: pw.clone(),
+            confirm: pw,
+            acknowledged: true,
+            error: None,
+        };
+        drop(update_with_imported(
+            &mut rk,
+            RecoveryKitMessage::SubmitPassword,
+            &cache,
+            "cube",
+            SeedSource::Mnemonic,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(
+            matches!(
+                &rk.flow,
+                RecoveryKitState::PasswordEntry { error: Some(e), .. } if e.contains("too weak")
+            ),
+            "{:?}",
+            rk.flow
         );
     }
 }

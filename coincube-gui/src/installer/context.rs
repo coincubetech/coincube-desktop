@@ -59,13 +59,15 @@ pub enum DescriptorTemplate {
 
 /// How an install's descriptor reached this machine.
 ///
-/// All three carry a descriptor with on-chain history, so all three owe a
+/// Each carries a descriptor with on-chain history, so each owes a
 /// rescan. Only [`Self::PasswordKit`] evidences a password Recovery Kit for
 /// *this* Cube — the keychain seal has its own record
 /// (`recovery_kit_last_backed_up_keychain_descriptor_fingerprint`), and an
 /// heir restoring somebody else's Vault has no kit of their own at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreSource {
+    /// A public descriptor supplied alongside the owner's recovery phrase.
+    PhraseAndDescriptor,
     /// The owner's password-protected Cube Recovery Kit.
     PasswordKit,
     /// The owner's Cube, recovered through a paired phone's keychain seal.
@@ -80,6 +82,10 @@ pub struct Context {
     pub(crate) mcp_proposal: Option<Arc<super::proposal::Session>>,
     #[cfg(feature = "mcp-proposals")]
     pub(crate) creation_lease: Arc<std::sync::Mutex<Option<super::proposal::Lease>>>,
+    /// Unique identifier for this installer attempt so failed-install cleanup
+    /// can never delete seed files or markers written by a newer attempt for
+    /// the same Cube id.
+    pub(crate) restore_attempt_id: String,
     pub bitcoin_config: BitcoinConfig,
     pub bitcoin_backend: Option<BitcoinBackend>,
     pub descriptor_template: DescriptorTemplate,
@@ -107,6 +113,9 @@ pub struct Context {
     // In case a user entered a mnemonic,
     // we dont want to override the generated signer with it.
     pub recovered_signer: Option<Arc<Signer>>,
+    /// Phrase plus descriptor restore: which of the Vault's keys the
+    /// recovered phrase holds, as the descriptor step showed it. Done repeats it.
+    pub phrase_descriptor_review: Option<crate::installer::phrase_descriptor::VaultKeyReview>,
     /// A Vault for a Bitcoin Blake2b Cube that is already open: the Cube and
     /// its master seed exist, and its Vault may run on a local node without
     /// Connect.
@@ -143,6 +152,16 @@ pub struct Context {
     /// The installer was launched with a signed-in Connect session, which
     /// `CoincubeConnectStep` adopts without showing its sign-in form.
     pub connect_signed_in_at_launch: bool,
+    /// Whether a Connect account is signed in for local Cube visibility checks
+    /// ([`crate::app::settings::cube_hidden_from_account`]). Distinct from
+    /// [`Self::connect_signed_in_at_launch`] and [`Self::coincube_client`],
+    /// which local-only restore flows intentionally clear so no step can call
+    /// Connect.
+    pub connect_account_signed_in: bool,
+    /// Signed-in Connect account's user id when known (`None` when signed out,
+    /// or when signed in without a loaded profile — in which case
+    /// `cube_hidden_from_account` fails closed and hides owned Cubes).
+    pub connect_account_user_id: Option<u32>,
     pub install_node_alongside_connect: bool,
     /// Managed-node flavour chosen on the node-management step. Connect-first
     /// installs persist it for background provisioning after the Vault opens;
@@ -277,6 +296,18 @@ impl Context {
         self.in_cube_fork_vault
     }
 
+    /// Effective Connect sign-in state for local Cube visibility checks
+    /// ([`crate::app::settings::cube_hidden_from_account`]).
+    pub fn connect_account_signed_in(&self) -> bool {
+        self.connect_account_signed_in
+            || self.connect_jwt.is_some()
+            || self
+                .coincube_client
+                .as_ref()
+                .and_then(|client| client.token())
+                .is_some()
+    }
+
     /// The password to encrypt seed material under, preferring the restore PIN
     /// the user just chose over a session PIN inherited from another Cube, and
     /// falling back to the passkey Cube's seed-derived password.
@@ -395,6 +426,7 @@ impl Context {
             mcp_proposal: None,
             #[cfg(feature = "mcp-proposals")]
             creation_lease: Arc::new(std::sync::Mutex::new(None)),
+            restore_attempt_id: uuid::Uuid::new_v4().to_string(),
             descriptor_template: DescriptorTemplate::default(),
             bitcoin_config: BitcoinConfig::new(chain, Duration::from_secs(10)),
             hws: Vec::new(),
@@ -407,6 +439,7 @@ impl Context {
             network,
             hw_is_used: false,
             recovered_signer: None,
+            phrase_descriptor_review: None,
             in_cube_fork_vault: false,
             restore_source: None,
             existing_vault_descriptor: None,
@@ -415,6 +448,8 @@ impl Context {
             use_coincube_connect: false,
             connect_jwt: None,
             connect_signed_in_at_launch: false,
+            connect_account_signed_in: false,
+            connect_account_user_id: None,
             install_node_alongside_connect: false,
             node_flavor: if chain.is_blake2b() {
                 NodeFlavor::KnotsBlake2b

@@ -368,7 +368,7 @@ pub fn vault_overview_view<'a>(
     let history_unknown = matches!(sync, SyncState::Unknown { .. });
     let voice = empty_vault_voice(chain, total_balance, &sync, mask_amounts || alert.is_some());
     let primary = Figure::new(total_balance.to_formatted_string_with_unit(bitcoin_unit))
-        .unit(bitcoin_unit.label_for(crate::chain::ChainIdExt::ticker(chain)));
+        .unit(bitcoin_unit.label_for(crate::chain::active_ticker(chain)));
     let secondary = fiat_balance
         .as_ref()
         .map(|f| Figure::new(f.to_formatted_string()).unit(f.currency().to_string()));
@@ -378,7 +378,7 @@ pub fn vault_overview_view<'a>(
         } else {
             coincube_ui::image::asset_network_logo::<Message>("btc", "bitcoin", size::COIN)
         },
-        crate::chain::asset_name(chain),
+        crate::chain::active_coin_name(chain),
         if history_unknown {
             BalanceValue::Pending {
                 label: localized_copy("Vault history has not loaded").into(),
@@ -424,7 +424,7 @@ pub fn vault_overview_view<'a>(
                                 fiat: fiat_balance,
                                 balance_masked: mask_amounts,
                                 bitcoin_unit,
-                                btc_ticker: crate::chain::ChainIdExt::ticker(chain),
+                                btc_ticker: crate::chain::active_ticker(chain),
                                 variant: HeaderVariant::Landing,
                                 sync,
                                 unconfirmed: None,
@@ -1235,6 +1235,92 @@ mod capture_tests {
             let exact = |w: &str| mounted.text.iter().filter(|(v, _)| v == w).count();
             assert!(exact(ticker) > 0, "{chain:?}: {:?}", mounted.text);
             assert_eq!(exact(other), 0, "{chain:?}: {:?}", mounted.text);
+        }
+    }
+
+    /// The balance unit and the asset row name follow the worldview the
+    /// screen renders in; Samurai keeps the technical names.
+    #[test]
+    fn the_btc_unit_follows_the_worldview() {
+        use crate::app::settings::preferences::WorldviewMode::{Luke, Samurai, Suitcoiner};
+        use crate::chain::ChainId::{Bitcoin, BitcoinBlake2b};
+        let balance = bitcoin::Amount::from_sat(250_000);
+        let zero = bitcoin::Amount::ZERO;
+        // (chain, mode, must show, must not show)
+        let cases: [(_, _, &[&str], &[&str]); 5] = [
+            (
+                BitcoinBlake2b,
+                Luke,
+                &["XBT", "Bitcoin"],
+                &["BTCB2", "Bitcoin Blake2b"],
+            ),
+            (
+                BitcoinBlake2b,
+                Suitcoiner,
+                &["LukeCoin", "BTCB2"],
+                &["XBT", "Bitcoin Blake2b"],
+            ),
+            (
+                BitcoinBlake2b,
+                Samurai,
+                &["Bitcoin Blake2b", "BTCB2"],
+                &["XBT", "LukeCoin"],
+            ),
+            (Bitcoin, Luke, &["Spamcoin", "BTC"], &["XBT", "BTCB2"]),
+            (
+                Bitcoin,
+                Samurai,
+                &["Bitcoin", "BTC"],
+                &["Spamcoin", "BTCB2"],
+            ),
+        ];
+        for (chain, mode, shown, hidden) in cases {
+            let mounted = coincube_ui::worldview_copy::render_in(mode, || {
+                capture::inspect(
+                    "vault-btc-unit-worldview",
+                    vault_overview_view(
+                        &balance,
+                        &zero,
+                        &None,
+                        None,
+                        &[],
+                        None,
+                        "synthetic-cube",
+                        chain,
+                        false,
+                        &SyncStatus::Synced,
+                        false,
+                        false,
+                        BitcoinDisplayUnit::BTC,
+                        None,
+                        None,
+                        true,
+                        DisplayMode::BitcoinNative,
+                        false,
+                        0,
+                        None,
+                    ),
+                    (1440, 900),
+                    "dark",
+                    theme::Theme::dark(),
+                )
+            });
+            let exact = |w: &str| mounted.text.iter().filter(|(v, _)| v == w).count();
+            for word in shown {
+                assert!(
+                    exact(word) > 0,
+                    "{chain:?} {mode:?} {word}: {:?}",
+                    mounted.text
+                );
+            }
+            for word in hidden {
+                assert_eq!(
+                    exact(word),
+                    0,
+                    "{chain:?} {mode:?} {word}: {:?}",
+                    mounted.text
+                );
+            }
         }
     }
 

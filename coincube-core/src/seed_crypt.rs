@@ -206,7 +206,7 @@ impl KdfParams {
 
     /// Cheap parameters for tests only. Deriving at [`Self::SEED`] cost
     /// hundreds of times over serialises CI into uselessness.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "test-kdf", debug_assertions)))]
     pub const TEST: Self = Self {
         memory_kib: 64,
         t_cost: 1,
@@ -214,13 +214,56 @@ impl KdfParams {
     };
 }
 
-/// The parameters this build writes. Test builds drop the cost; the format,
-/// the AAD binding, and every code path are identical either way, because the
-/// parameters live on the wire.
-#[cfg(not(test))]
+/// The parameters this build writes. Test builds (including downstream test
+/// targets that enable the `test-kdf` feature in debug mode) drop the cost;
+/// the format, the AAD binding, and every code path are identical either way,
+/// because the parameters live on the wire. Release builds (`not(debug_assertions)`)
+/// always use [`KdfParams::SEED`].
+#[cfg(not(any(test, all(feature = "test-kdf", debug_assertions))))]
 pub const WRITE_PARAMS: KdfParams = KdfParams::SEED;
-#[cfg(test)]
+#[cfg(any(test, all(feature = "test-kdf", debug_assertions)))]
 pub const WRITE_PARAMS: KdfParams = KdfParams::TEST;
+
+#[cfg(any(test, all(feature = "test-kdf", debug_assertions)))]
+std::thread_local! {
+    static FORCE_PRODUCTION_KDF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with [`KdfParams::SEED`] even in test builds where [`WRITE_PARAMS`]
+/// is [`KdfParams::TEST`]. Used by timing-parity tests that must exercise the
+/// real production Argon2id cost.
+#[cfg(any(test, all(feature = "test-kdf", debug_assertions)))]
+pub fn with_production_kdf<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_PRODUCTION_KDF.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FORCE_PRODUCTION_KDF.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// In release/non-test builds [`WRITE_PARAMS`] is already [`KdfParams::SEED`].
+#[cfg(not(any(test, all(feature = "test-kdf", debug_assertions))))]
+pub fn with_production_kdf<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+#[cfg(any(test, all(feature = "test-kdf", debug_assertions)))]
+pub(crate) fn effective_write_params() -> KdfParams {
+    if FORCE_PRODUCTION_KDF.with(std::cell::Cell::get) {
+        KdfParams::SEED
+    } else {
+        WRITE_PARAMS
+    }
+}
+
+#[cfg(not(any(test, all(feature = "test-kdf", debug_assertions))))]
+pub(crate) fn effective_write_params() -> KdfParams {
+    WRITE_PARAMS
+}
 
 fn header_bytes(version: u8, kdf_id: u8, params: KdfParams) -> [u8; HEADER_LEN] {
     let m = params.memory_kib.to_be_bytes();
@@ -371,7 +414,7 @@ pub fn encrypt(
         device_secret,
         &salt,
         &nonce,
-        WRITE_PARAMS,
+        effective_write_params(),
     )
 }
 
@@ -1107,5 +1150,26 @@ mod tests {
             "the frame tag must contain a byte no ASCII plaintext can hold"
         );
         assert!(!MNEMONIC.as_bytes().starts_with(PAD_MAGIC));
+    }
+
+    #[test]
+    fn with_production_kdf_overrides_write_params_and_resets_on_unwind() {
+        assert_eq!(effective_write_params(), KdfParams::TEST);
+        let inside = with_production_kdf(effective_write_params);
+        assert_eq!(inside, KdfParams::SEED);
+        assert_eq!(effective_write_params(), KdfParams::TEST);
+
+        let panicked = std::panic::catch_unwind(|| {
+            with_production_kdf(|| {
+                assert_eq!(effective_write_params(), KdfParams::SEED);
+                panic!("unwind check");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            effective_write_params(),
+            KdfParams::TEST,
+            "unwind must restore the previous KDF override"
+        );
     }
 }

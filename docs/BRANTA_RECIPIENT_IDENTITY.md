@@ -1,9 +1,10 @@
 # Recipient identity checks
 
 COINCUBE Desktop performs optional, send-only Branta lookups during preparation of
-external Spark BOLT11 payments and VAULT Bitcoin/BIP21 requests containing both
-`branta_id` and `branta_secret`. No lookup runs on typing, internal-transfer paths,
-Spark-native addresses/invoices, stablecoin/cross-chain sends, plain
+external BOLT11 and native Spark invoices (sats and USDB) in the Spark wallet,
+and VAULT Bitcoin/BIP21 requests containing both `branta_id` and `branta_secret`.
+No lookup runs on typing, internal transfers, bare Spark addresses,
+Bitcoin Blake2b, stablecoin/cross-chain sends, plain
 Bitcoin addresses, BOLT12, LNURL or Lightning addresses. Ark and silent-payment
 support in the SDK does not enable those payment routes in COINCUBE Desktop.
 
@@ -15,11 +16,11 @@ hides old identity results across tabs. No lookup or logo client starts while
 disabled. Turning it on enables future preparation only. No account synchronization,
 check/result/preference telemetry, API key, HMAC secret or payment registration.
 
-Lookups never send plaintext destinations or payment amounts. The SDK (4.0.0)
+Lookups never send plaintext destinations or payment amounts. The SDK (4.8.0)
 processes the original payload locally: on-chain requests send only their
-`branta_id`, BOLT11 requests send an encrypted token derived from the invoice,
-and plain addresses make no request at all. BOLT11 tokens are deterministic and
-repeated lookups are linkable. Lookups do not follow redirects, and response
+`branta_id`, and BOLT11 and native Spark invoice requests send an encrypted token
+derived from the invoice. Plain addresses make no request. Invoice tokens are
+deterministic, so repeated lookups are linkable. Lookups do not follow redirects, and response
 bodies are capped (see *SDK provenance*). Branta
 can observe lookup timing and the connecting network address. Only an explicit
 "View with Branta" click opens the SDK verification URL; the secret-bearing URL
@@ -49,6 +50,14 @@ user action, not a lookup or prefetch.
 Spark joins its existing payment preparation with a bounded identity lookup;
 responses carry a generation, and identity is attached to the exact prepared
 handle. Edits, cancellation and navigation invalidate the prior generation.
+The bridge checks the payment method and invoice in the stored preparation
+against Branta's match before executing it. For a native Spark invoice, Breez
+parses the receiving asset from the original invoice. The bridge checks the
+matched invoice and that asset against the prepared invoice and token identifiers.
+A sats invoice can still be funded from either balance. A bridge that cannot
+check the match stops a matched send before dispatch. If the send times out, a
+history entry must name the same invoice to confirm settlement.
+
 After the SDK classifies a BOLT11 invoice, Spark preparation receives the bare
 invoice with outer whitespace and one case-insensitive `lightning:` wrapper removed.
 Invoice bytes/case and checksum validation are preserved; Branta keeps the original
@@ -57,15 +66,13 @@ payment request. Other payment routes retain their existing input handling.
 VAULT retains BIP21 input separately from the parsed/network-checked address used
 for transaction construction. URI amounts populate an empty amount field;
 disagreements invalidate the form. Unknown required fields and ambiguous amounts
-are rejected. Each original recipient row is matched to a distinct script/amount
-output in the actual prepared PSBT. If optional association cannot be made (for
-example, recovery/MAX changes after redraft), the valid PSBT proceeds without
-identity metadata. Explicit BIP21 requested amounts still constrain the final output
-regardless of the privacy preference. Association handles response
-reordering. The existing duplicate-address form restriction remains; association
-logic itself never collapses equal addresses. Descriptor-owned deposit/change
-outputs are excluded before lookup. Existing output and fee checks remain in the
-signing/broadcast path. Identity appears beside each output in review and again
+are rejected. Each matched recipient row is associated with a distinct external output in
+the actual prepared PSBT. The match is checked against the output script and kept
+with the unsigned transaction ID and output index. Signing and broadcast check
+that binding again. Send Max and recovery may change the calculated amount.
+Explicit BIP21 amounts still constrain the final output independently of Branta.
+A successful Branta match that cannot be bound to the payment warns and blocks.
+Identity appears beside each output in review and again
 inside the final broadcast modal. Identity is not persisted in saved PSBTs.
 
 The three-second lookup deadline includes logos. Batch identity lookups finish before
@@ -77,10 +84,9 @@ sending. Positive identity requires a `match` from the SDK, which returns only p
 bound by decryption, and a returned destination of the same type equal to the
 prepared destination. Identity attribution makes no claim of payment safety.
 
-Only a `tampered` verdict from the SDK's `verify` blocks sending and requires
-replacing the request. In SDK 4.0.0 it covers an on-chain BIP21 address that does
-not match the address decrypted from `branta_id`, and on-chain addresses in one
-request (path, `bc=`, `tb=`) that disagree. It is not reachable for BOLT11. VAULT
+An SDK `tampered` verdict also blocks sending. It covers a destination that
+differs from the value decrypted by the SDK and conflicting on-chain addresses
+in one request (path, `bc=`, `tb=`). VAULT
 pays only the path address, so COINCUBE Desktop passes the SDK only the path address,
 `branta_id`, `branta_secret` and any `bc=`/`tb=`. Other legs (`pay=`, `lno=`,
 `lightning=`, `bolt12`, ...) are dropped first: the SDK would otherwise return
@@ -113,7 +119,7 @@ and **neither one can demonstrate a success in the send panel**:
 | Fixture | Derived-key lookup | Payable? |
 |---|---|---|
 | zk-lightning | resolves — platform "Peony Lane" | **no** — signed by a node with no channels and no `r` route hints, so the SSP answers `NO_PATH_FOUND` |
-| lightning | 404 — registered **plaintext-only**; SDK 4.0.0 has no plaintext lookup mode | yes |
+| lightning | 404 — registered **plaintext-only**; SDK 4.8.0 has no plaintext lookup mode | yes |
 
 Fixture behavior was recorded against SDK 3.2.1; re-check it after any SDK upgrade.
 
@@ -126,18 +132,19 @@ Branta, i.e. one from a `btcpay` list instance.
 
 ## SDK provenance and dependencies
 
-Official Branta 4.0.0 source is vendored from reviewed commit
-`6292bbd0c6a720e5c9273a4f4e8b827097db6e5e` (tag `v4.0.0`), with version requirement
-`=4.0.0`. Two documented adapters are applied, both hash-pinned in
+Official Branta 4.8.0 source is vendored from reviewed commit
+`661f5935d4b5b7bc55ae58b646a2c3b37b9f594e` (tag `v4.8.0`), with version requirement
+`=4.8.0`. Two documented adapters are applied, both hash-pinned in
 `vendor/branta/UPSTREAM_SHA256.json` and enforced by the `vendor_integrity` test:
 the manifest reuses reqwest `0.12.18` with `rustls-tls` (a resolution fix; see
 below for the runtime TLS backend), and `src/v2/client.rs` disables redirects and
 caps lookup response bodies. No other SDK source was changed.
 See [provenance](../vendor/branta/TENSHU_PROVENANCE.md).
 
-4.0.0 returns one of `match`, `unknown`, `tampered` or `incomplete` from `verify`.
-COINCUBE Desktop maps `match` with a bound destination to an identity, `tampered` to a block,
-and everything else to silence. Descriptions now come only from encrypted payment
+4.8.0 returns one of `match`, `unknown`, `tampered` or `incomplete` from `verify`.
+COINCUBE Desktop checks the typed `matched_destinations` in a `match`. The SDK’s
+payment metadata supplies the identity card. A binding failure or `tampered`
+verdict blocks the payment. Descriptions now come only from encrypted payment
 metadata, so older registrations that stored a plaintext description show their
 platform without a description.
 
@@ -175,7 +182,7 @@ a timeout of the other variant. All logo errors are silent. SVG and other image 
 
 ## Validation
 
-Wrapper tests use a fake `LookupBackend`. SDK 4.0.0 keeps its HTTP client trait
+Wrapper tests use a fake `LookupBackend`. SDK 4.8.0 keeps its HTTP client trait
 private, so the real `verify` is exercised only on paths that finish before any
 request (conflicting on-chain addresses, plain and unbindable destinations). The
 vendored SDK's own unit suite runs offline against local mock servers with

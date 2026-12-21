@@ -2994,6 +2994,10 @@ mod native {
 }
 #[cfg(all(feature = "integration-tests", target_os = "macos"))]
 fn main() {
+    if cfg!(all(feature = "test-kdf", debug_assertions)) {
+        println!("{{\"ok\":false,\"code\":\"TEST_KDF_FORBIDDEN\"}}");
+        std::process::exit(2);
+    }
     std::panic::set_hook(Box::new(|_| {}));
     if std::env::args_os().skip(1).eq(["--gui-credential-v1"]) {
         let success = std::panic::catch_unwind(gui_credentials::run)

@@ -71,6 +71,214 @@ fn descriptor_entry<'a>(
         )
 }
 
+/// A note with a title sentence and its detail, for the phrase plus
+/// descriptor restore's refusals and warnings.
+fn titled_note<'a>(title: String, detail: String, refusal: bool) -> Element<'a, Message> {
+    let body = Column::new()
+        .spacing(4)
+        .push(p1_bold(title))
+        .push(p2_regular(detail).style(theme::text::secondary));
+    if refusal {
+        card::invalid(body).width(Length::Fill).into()
+    } else {
+        card::inset(
+            Row::new()
+                .spacing(10)
+                .push(icon::warning_icon().style(theme::text::warning))
+                .push(body),
+        )
+        .width(Length::Fill)
+        .into()
+    }
+}
+
+/// The accepted descriptor's summary: spending rules, every key with an
+/// honest "Signs here" / "Not on this device", and the first receive address.
+pub fn vault_key_review<'a>(
+    review: &crate::installer::phrase_descriptor::VaultKeyReview,
+) -> Element<'a, Message> {
+    use crate::installer::phrase_descriptor::VaultKeyReview;
+    let row = |label: String, value: String| {
+        Row::new()
+            .spacing(14)
+            .push(
+                p2_regular(label)
+                    .style(theme::text::secondary)
+                    .width(Length::Fixed(132.0)),
+            )
+            .push(p2_regular(value).width(Length::Fill))
+    };
+    let mut rules = Column::new().spacing(4).push(row(
+        localized_format!("Spending", "Gasto"),
+        review.spending_line(),
+    ));
+    for line in review.recovery_lines() {
+        rules = rules.push(row(localized_format!("Recovery", "Recuperación"), line));
+    }
+    rules = rules.push(row(
+        localized_format!("This device", "Este dispositivo"),
+        review.device_line(),
+    ));
+    let keys = review
+        .keys
+        .iter()
+        .fold(Column::new().spacing(8), |col, key| {
+            col.push(
+                Row::new()
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .push(
+                        p2_regular(format!("{} · {}", key.fingerprint, key.origin_path))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        Row::new()
+                            .spacing(6)
+                            .align_y(Alignment::Center)
+                            .push(if key.signs_here {
+                                icon::check_icon().style(theme::text::success)
+                            } else {
+                                icon::dash_circle_icon().style(theme::text::secondary)
+                            })
+                            .push(p2_regular(VaultKeyReview::badge(key)).style(
+                                if key.signs_here {
+                                    theme::text::success
+                                } else {
+                                    theme::text::secondary
+                                },
+                            )),
+                    ),
+            )
+        });
+    card::inset(
+        Column::new().spacing(12).push(rules).push(keys).push(
+            Column::new()
+                .spacing(4)
+                .push(
+                    p2_regular(localized_format!(
+                        "First receive address · index 0",
+                        "Primera dirección de recepción · índice 0"
+                    ))
+                    .style(theme::text::secondary),
+                )
+                .push(p2_regular(review.first_address.to_string())),
+        ),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn phrase_restore_descriptor<'a>(
+    progress: (usize, usize),
+    descriptor: &form::Value<String>,
+    file_name: Option<&str>,
+    file_error: Option<&String>,
+    refusal: Option<&crate::installer::phrase_descriptor::DescriptorRefusal>,
+    review: Option<&crate::installer::phrase_descriptor::VaultKeyReview>,
+    error: Option<&String>,
+) -> Element<'a, Message> {
+    use crate::installer::phrase_descriptor::VaultKeyReview;
+    let choose = button::secondary(None, localized_copy("Choose descriptor file…")).on_press(
+        Message::DefineDescriptor(message::DefineDescriptor::ChooseDescriptorFile),
+    );
+    let input: Element<'a, Message> = match file_name {
+        Some(name) => card::inset(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(
+                    Column::new()
+                        .width(Length::Fill)
+                        .push(p1_bold(name.to_owned()))
+                        .push(
+                            p2_regular(localized_format!(
+                                "Vault descriptor",
+                                "Descriptor del Vault"
+                            ))
+                            .style(theme::text::secondary),
+                        ),
+                )
+                .push(
+                    Row::new()
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(
+                            button::secondary(None, localized_copy("Choose another file"))
+                                .on_press(Message::DefineDescriptor(
+                                    message::DefineDescriptor::ChooseDescriptorFile,
+                                )),
+                        )
+                        .push(
+                            button::secondary(None, localized_copy("Paste descriptor instead"))
+                                .on_press(Message::DefineDescriptor(
+                                    message::DefineDescriptor::ClearDescriptorFile,
+                                )),
+                        ),
+                ),
+        )
+        .width(Length::Fill)
+        .into(),
+        None => Column::new()
+            .spacing(10)
+            .push(text(localized_copy("Vault descriptor")).bold())
+            .push(
+                form::Form::new_trimmed(
+                    localized_copy(
+                        "Paste the whole descriptor, including the checksum after the #",
+                    ),
+                    descriptor,
+                    |msg| {
+                        Message::DefineDescriptor(message::DefineDescriptor::ImportDescriptor(msg))
+                    },
+                )
+                .size(text::P1_SIZE)
+                .padding(10),
+            )
+            .push(p2_regular(localized_format!("or", "o")).style(theme::text::secondary))
+            .push(
+                Row::new()
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(choose)
+                    .push(
+                        p2_regular(localized_format!(
+                            "A .txt file exported from COINCUBE or another wallet",
+                            "Un archivo .txt exportado desde COINCUBE u otra cartera"
+                        ))
+                        .style(theme::text::secondary),
+                    ),
+            )
+            .into(),
+    };
+    let no_match = review.filter(|r| !r.holds_any()).map(|_| {
+        let (title, detail) = VaultKeyReview::no_match_warning();
+        titled_note(title, detail, false)
+    });
+    layout_with_actions(
+        progress,
+        "Vault descriptor",
+        Column::new()
+            .spacing(16)
+            .push(p2_regular(localized_format!(
+                "The Vault descriptor is public. It lists the Vault's keys and spending rules, not its secrets.",
+                "El descriptor del Vault es público. Enumera sus claves y reglas de gasto, no sus secretos."
+            )))
+            .push(input)
+            .push(file_error.map(|e| titled_note(e.clone(), String::new(), true)))
+            .push(refusal.map(|r| titled_note(r.title(), r.detail(), true)))
+            .push(no_match)
+            .push(review.map(vault_key_review))
+            .push(error.map(|e| card::error(localized_copy("Invalid descriptor"), e.to_owned()))),
+        true,
+        Some(Message::Previous),
+        button::primary(None, localized_copy("Continue"))
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press_maybe(review.is_some().then_some(Message::Next))
+            .into(),
+    )
+}
+
 pub fn import_descriptor<'a>(
     progress: (usize, usize),
     imported_descriptor: &form::Value<String>,
@@ -121,7 +329,7 @@ pub fn import_descriptor<'a>(
         None
     };
 
-    layout(
+    layout_with_actions(
         progress,
         localized_copy("Import a public wallet descriptor"),
         Column::new()
@@ -144,19 +352,14 @@ pub fn import_descriptor<'a>(
                 Settings > Node."),
                     )),
             )
-            .push(
-                if imported_descriptor.value.is_empty() || !imported_descriptor.valid {
-                    button::secondary(None, localized_copy("Next")).width(Length::Fixed(200.0))
-                } else {
-                    button::secondary(None, localized_copy("Next"))
-                        .width(Length::Fixed(200.0))
-                        .on_press(Message::Next)
-                },
-            )
             .push(error.map(|e| card::error(localized_copy("Invalid descriptor"), e.to_string())))
             .spacing(50),
         true,
         Some(Message::Previous),
+        button::secondary(None, localized_copy("Next"))
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press_maybe(valid.then_some(Message::Next))
+            .into(),
     )
 }
 
@@ -251,7 +454,7 @@ pub fn register_descriptor<'a>(
                     .spacing(10),
             ))
         };
-    layout(
+    layout_with_actions(
         progress,
         localized_copy("Register descriptor"),
         Column::new()
@@ -297,29 +500,25 @@ pub fn register_descriptor<'a>(
                     )
                     .width(Length::Fill),
             )
-            .push(
-                Column::new()
-                    .spacing(24)
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill)
-                    .push(created_desc.then_some(checkbox(done)
+            .push(created_desc.then(|| {
+                Container::new(
+                    checkbox(done)
                         .label(localized_copy("I have registered the descriptor on my device(s)"))
-                        .on_toggle(Message::UserActionDone)))
-                    .push(if !created_desc || (done && !processing) {
-                        button::secondary(None, localized_copy("Next"))
-                            .on_press(Message::Next)
-                            .width(Length::Fixed(200.0))
-                    } else {
-                        button::secondary(None, localized_copy("Next")).width(Length::Fixed(200.0))
-                    }),
-            )
+                        .on_toggle(Message::UserActionDone),
+                )
+                .center_x(Length::Fill)
+            }))
             .spacing(40),
         true,
         if !processing {
-        Some(Message::Previous)
+            Some(Message::Previous)
         } else {
             None
-        }
+        },
+        button::secondary(None, localized_copy("Next"))
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press_maybe((!created_desc || (done && !processing)).then_some(Message::Next))
+            .into(),
     )
 }
 
@@ -344,7 +543,7 @@ pub fn backup_descriptor<'a>(
         .on_press(Message::BackupDescriptor)
     };
 
-    layout(
+    layout_with_actions(
         progress,
         localized_copy("Back Up your wallet configuration (Descriptor)"),
         Column::new()
@@ -419,26 +618,24 @@ pub fn backup_descriptor<'a>(
                     .max_width(1500),
             )
             .push(
-                Column::new()
-                    .spacing(24)
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill)
-                    .push(
-                        checkbox(done)
-                            .label(localized_copy("I have backed up my descriptor"))
-                            .on_toggle(Message::UserActionDone),
-                    )
-                    .push(if done {
-                        button::primary(None, localized_copy("Next"))
-                            .on_press(Message::Next)
-                            .width(Length::Fixed(200.0))
-                    } else {
-                        button::secondary(None, localized_copy("Next")).width(Length::Fixed(200.0))
-                    }),
+                Container::new(
+                    checkbox(done)
+                        .label(localized_copy("I have backed up my descriptor"))
+                        .on_toggle(Message::UserActionDone),
+                )
+                .center_x(Length::Fill),
             )
             .spacing(40),
         true,
         Some(Message::Previous),
+        if done {
+            button::primary(None, localized_copy("Next"))
+                .on_press(Message::Next)
+                .width(FOOTER_BUTTON_WIDTH)
+        } else {
+            button::secondary(None, localized_copy("Next")).width(FOOTER_BUTTON_WIDTH)
+        }
+        .into(),
     )
 }
 
@@ -708,32 +905,39 @@ pub fn define_bitcoin_node<'a>(
             waiting_for_ping_result,
             is_running,
         ))
-        .push(actions([
+        .spacing(50);
+
+    let footer_actions = Row::new()
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .push(
             button::secondary(None, localized_copy("Check connection"))
                 .on_press_maybe(if can_try_ping && !waiting_for_ping_result {
                     Some(Message::DefineNode(DefineNode::Ping))
                 } else {
                     None
                 })
-                .width(Length::Fixed(200.0))
-                .into(),
-            if is_running.map(|res| res.is_ok()).unwrap_or(false) {
-                button::secondary(None, localized_copy("Next"))
-                    .on_press(Message::Next)
-                    .width(Length::Fixed(200.0))
-            } else {
-                button::secondary(None, localized_copy("Next")).width(Length::Fixed(200.0))
-            }
-            .into(),
-        ]))
-        .spacing(50);
+                .width(Length::Shrink),
+        )
+        .push(
+            button::secondary(None, localized_copy("Next"))
+                .on_press_maybe(
+                    is_running
+                        .map(|res| res.is_ok())
+                        .unwrap_or(false)
+                        .then_some(Message::Next),
+                )
+                .width(FOOTER_BUTTON_WIDTH),
+        )
+        .into();
 
-    layout(
+    layout_with_actions(
         progress,
         localized_copy("Set up connection to the Bitcoin node"),
         col,
         true,
         Some(Message::Previous),
+        footer_actions,
     )
 }
 
@@ -921,7 +1125,7 @@ pub fn define_coincube_connect<'a>(
     error: Option<&'a str>,
     allow_skip: bool,
 ) -> Element<'a, Message> {
-    let content: Element<'a, Message> = if !otp_sent {
+    let (content, footer_actions): (Element<'a, Message>, Element<'a, Message>) = if !otp_sent {
         let (action_label, toggle_label) = if is_signup {
             (
                 localized_copy("Create Account"),
@@ -934,7 +1138,7 @@ pub fn define_coincube_connect<'a>(
             )
         };
         // The pitch and its list read as one centred block over the form.
-        Column::new()
+        let content = Column::new()
             .spacing(20)
             .push(text(
                 localized_copy("Create a free COINCUBE | Connect account to unlock:"),
@@ -960,29 +1164,35 @@ pub fn define_coincube_connect<'a>(
             )
             .push(error.map(|e| text(coincube_ui::locale::notice(e.to_string())).style(theme::text::warning)))
             .push(
-                Column::new()
-                    .spacing(8)
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill)
-                    .push(
-                        button::secondary(None, action_label)
-                            .width(Length::Fixed(250.0))
-                            .on_press_maybe(if !processing && email.valid {
-                                Some(Message::CoincubeConnect(CoincubeConnectMsg::RequestOtp))
-                            } else {
-                                None
-                            }),
-                    )
-                    .push(
-                        button::transparent(None, toggle_label)
-                            .on_press(Message::CoincubeConnect(CoincubeConnectMsg::ToggleMode)),
-                    )
-                    .push(allow_skip.then(|| button::transparent(None, localized_copy("Skip for now"))
-                            .on_press(Message::CoincubeConnect(CoincubeConnectMsg::Skip)))),
+                Container::new(
+                    button::transparent(None, toggle_label)
+                        .width(Length::Shrink)
+                        .on_press(Message::CoincubeConnect(CoincubeConnectMsg::ToggleMode)),
+                )
+                .center_x(Length::Fill),
             )
-            .into()
+            .into();
+        let footer_actions = Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(allow_skip.then(|| {
+                button::transparent(None, localized_copy("Skip for now"))
+                    .width(Length::Shrink)
+                    .on_press(Message::CoincubeConnect(CoincubeConnectMsg::Skip))
+            }))
+            .push(
+                button::secondary(None, action_label)
+                    .width(footer_button_width(action_label))
+                    .on_press_maybe(if !processing && email.valid {
+                        Some(Message::CoincubeConnect(CoincubeConnectMsg::RequestOtp))
+                    } else {
+                        None
+                    }),
+            )
+            .into();
+        (content, footer_actions)
     } else {
-        Column::new()
+        let content = Column::new()
             .spacing(20)
             .push(
                 text(localized_format!(
@@ -1004,26 +1214,26 @@ pub fn define_coincube_connect<'a>(
             .push(error.map(|e| {
                 text(coincube_ui::locale::notice(e.to_string())).style(theme::text::warning)
             }))
-            .push(actions([button::secondary(
-                None,
-                localized_copy("Resend Code"),
-            )
-            .width(Length::Fixed(200.0))
+            .into();
+        let resend_label = localized_copy("Resend Code");
+        let footer_actions = button::secondary(None, resend_label)
+            .width(footer_button_width(resend_label))
             .on_press_maybe(if !processing {
                 Some(Message::CoincubeConnect(CoincubeConnectMsg::ResendOtp))
             } else {
                 None
             })
-            .into()]))
-            .into()
+            .into();
+        (content, footer_actions)
     };
 
-    layout(
+    layout_with_actions(
         progress,
         "COINCUBE | Connect",
         content,
         true,
         Some(Message::Previous),
+        footer_actions,
     )
 }
 
@@ -1365,35 +1575,70 @@ fn blake2b_node_choices<'a>(
     use crate::chain::ChainIdExt;
 
     let chain_name = chain.label();
-    let mut choices = Column::new().spacing(20).max_width(620);
-    if connect_authenticated || !local_available {
+    let show_connect = connect_authenticated || !local_available;
+    let mut choices = Column::new().spacing(20).width(Length::Fill);
+    if show_connect {
         choices = choices
-                    .push(text(localized_copy("Use COINCUBE | Connect")).bold())
-                    .push(text(localized_format!("Use the hosted {chain_name} node while a local node syncs, or use Connect alone.", "Usa el nodo alojado de {chain_name} mientras se sincroniza tu nodo local, o usa Connect por sí solo.")))
-                    .push(node_install_toggle(ui_instance, install_node, localized_copy("Also install a pruned node on my device")))
-                    .push(Action::new(format!("tenshu.installer.node.{}.blake2b-connect", ui_instance), p1_regular(localized_copy("Use Connect")), Message::FocusAction)
-                        .style(theme::button::primary)
-                        .on_press(Message::SelectBitcoindType(message::SelectBitcoindTypeMsg::ContinueWithConnect)));
+            .push(text(localized_copy("Use COINCUBE | Connect")).bold())
+            .push(text(localized_format!("Use the hosted {chain_name} node while a local node syncs, or use Connect alone.", "Usa el nodo alojado de {chain_name} mientras se sincroniza tu nodo local, o usa Connect por sí solo.")))
+            .push(node_install_toggle(ui_instance, install_node, localized_copy("Also install a pruned node on my device")));
     }
     if local_available {
         choices = choices
-                .push(text(localized_copy("Install a local pruned node")).bold())
-                .push(text(localized_format!("Run Bitcoin Knots for {chain_name} in an isolated data directory. No Connect account is required. Your node must finish syncing before the Vault can be created.", "Ejecuta Bitcoin Knots para {chain_name} en un directorio de datos aislado. No se requiere una cuenta Connect. Tu nodo debe terminar de sincronizarse antes de que puedas crear el Vault.")))
-                .push(Action::new(format!("tenshu.installer.node.{}.blake2b-local", ui_instance), p1_regular(localized_copy("Use a local node")), Message::FocusAction)
-                    .style(theme::button::secondary)
-                    .on_press(Message::SelectBitcoindType(message::SelectBitcoindTypeMsg::UseExternal(false))));
+            .push(text(localized_copy("Install a local pruned node")).bold())
+            .push(text(localized_format!("Run Bitcoin Knots for {chain_name} in an isolated data directory. No Connect account is required. Your node must finish syncing before the Vault can be created.", "Ejecuta Bitcoin Knots para {chain_name} en un directorio de datos aislado. No se requiere una cuenta Connect. Tu nodo debe terminar de sincronizarse antes de que puedas crear el Vault.")));
     }
-    let content = Container::new(choices).padding(30).center_x(Length::Fill);
-    layout(
+
+    let local_action = local_available.then(|| -> Element<'a, Message> {
+        let label = localized_copy("Use a local node");
+        button::secondary_action(
+            format!("tenshu.installer.node.{}.blake2b-local", ui_instance),
+            None,
+            label,
+            Message::FocusAction,
+        )
+        .width(footer_button_width(label))
+        .on_press(Message::SelectBitcoindType(
+            message::SelectBitcoindTypeMsg::UseExternal(false),
+        ))
+        .into()
+    });
+    let connect_action = show_connect.then(|| -> Element<'a, Message> {
+        let label = localized_copy("Use Connect");
+        button::primary_action(
+            format!("tenshu.installer.node.{}.blake2b-connect", ui_instance),
+            None,
+            label,
+            Message::FocusAction,
+        )
+        .width(footer_button_width(label))
+        .on_press(Message::SelectBitcoindType(
+            message::SelectBitcoindTypeMsg::ContinueWithConnect,
+        ))
+        .into()
+    });
+    let footer_actions: Element<'a, Message> = match (local_action, connect_action) {
+        (Some(local), Some(connect)) => Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(local)
+            .push(connect)
+            .into(),
+        (Some(action), None) | (None, Some(action)) => action,
+        (None, None) => unreachable!("at least one Blake2b node option is always shown"),
+    };
+
+    layout_with_actions(
         progress,
         if chain == crate::chain::ChainId::BitcoinBlake2b {
             localized_copy("Bitcoin Blake2b node management")
         } else {
             localized_copy("Bitcoin Blake2b Testnet4 node management")
         },
-        content,
+        choices,
         true,
         Some(Message::Previous),
+        footer_actions,
     )
 }
 
@@ -1451,22 +1696,7 @@ fn connect_node_choices<'a>(
         default_col
     };
 
-    let default_card = Container::new(
-        default_col
-            .push(text(node_description))
-            .push(actions([Action::new(
-                format!("tenshu.installer.node.{}.continue", ui_instance),
-                Container::new(p1_regular(localized_copy("Continue"))).center_x(Length::Fill),
-                Message::FocusAction,
-            )
-            .style(theme::button::primary)
-            .width(Length::Fixed(200.0))
-            .on_press(Message::SelectBitcoindType(
-                message::SelectBitcoindTypeMsg::ContinueWithConnect,
-            ))
-            .into()])),
-    )
-    .padding(30);
+    let default_card = default_col.push(text(node_description));
 
     let toggle_label = if show_advanced {
         localized_copy("▾  Advanced options")
@@ -1484,7 +1714,7 @@ fn connect_node_choices<'a>(
     ));
 
     let mut col = Column::new()
-        .spacing(30)
+        .spacing(24)
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .push(default_card)
@@ -1542,9 +1772,7 @@ pub fn select_bitcoind_type<'a>(
         );
     }
     let network = chain.bitcoin_network();
-    let content: Column<'a, Message> = if network == bitcoin::Network::Regtest
-        || !connect_authenticated
-    {
+    if network == bitcoin::Network::Regtest || !connect_authenticated {
         // A vertical choice list fits the compact installer viewport and
         // keeps each description next to the action it explains.
         let local_description = if network == bitcoin::Network::Regtest {
@@ -1560,7 +1788,7 @@ pub fn select_bitcoind_type<'a>(
                 disk_gb
             )
         };
-        Column::new()
+        let content = Column::new()
             .spacing(12)
             .width(Length::Fill)
             .push(node_option_card(
@@ -1578,25 +1806,43 @@ pub fn select_bitcoind_type<'a>(
                 localized_copy("Install a local pruned node"),
                 local_description,
                 message::SelectBitcoindTypeMsg::UseExternal(false),
-            ))
+            ));
+
+        layout(
+            progress,
+            localized_copy("Bitcoin node management"),
+            content,
+            true,
+            Some(Message::Previous),
+        )
     } else {
-        connect_node_choices(
+        let content = connect_node_choices(
             ui_instance,
             install_node,
             show_advanced,
             prune_default_mb,
             node_flavor,
             existing_flavor,
+        );
+        layout_with_actions(
+            progress,
+            localized_copy("Bitcoin node management"),
+            content,
+            true,
+            Some(Message::Previous),
+            button::primary_action(
+                format!("tenshu.installer.node.{}.continue", ui_instance),
+                None,
+                localized_copy("Continue"),
+                Message::FocusAction,
+            )
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press(Message::SelectBitcoindType(
+                message::SelectBitcoindTypeMsg::ContinueWithConnect,
+            ))
+            .into(),
         )
-    };
-
-    layout(
-        progress,
-        localized_copy("Bitcoin node management"),
-        content,
-        true,
-        Some(Message::Previous),
-    )
+    }
 }
 
 fn node_installation_feedback<'a>(
@@ -1747,16 +1993,7 @@ pub fn start_internal_bitcoind<'a>(
         }
         // e.g. resource validation that sent the user back here from confirm.
         col = col.push(error.map(|e| card::invalid(text(coincube_ui::locale::notice(e.clone())))));
-        col = col.push(actions([button::secondary(
-            None,
-            localized_copy("Download & start"),
-        )
-        .width(Length::Fixed(220.0))
-        .on_press(Message::InternalBitcoind(
-            message::InternalBitcoindMsg::ConfirmFlavor,
-        ))
-        .into()]));
-        return layout(
+        return layout_with_actions(
             progress,
             if flavor == crate::node::bitcoind::NodeFlavor::KnotsBlake2b {
                 localized_copy("Start a pruned Bitcoin Blake2b node")
@@ -1768,10 +2005,16 @@ pub fn start_internal_bitcoind<'a>(
             Some(message::Message::InternalBitcoind(
                 message::InternalBitcoindMsg::Previous,
             )),
+            button::secondary(None, localized_copy("Download & start"))
+                .width(Length::Shrink)
+                .on_press(Message::InternalBitcoind(
+                    message::InternalBitcoindMsg::ConfirmFlavor,
+                ))
+                .into(),
         );
     }
 
-    layout(
+    layout_with_actions(
         progress,
         if flavor == crate::node::bitcoind::NodeFlavor::KnotsBlake2b {
             localized_copy("Start a pruned Bitcoin Blake2b node")
@@ -1817,25 +2060,64 @@ pub fn start_internal_bitcoind<'a>(
             )))
             .push(node_start_feedback(started, install_state, exe_path))
             .spacing(50)
-            .push(error.map(|e| card::invalid(text(coincube_ui::locale::notice(e.clone())))))
-            .push(actions([button::secondary(None, localized_copy("Next"))
-                .width(Length::Fixed(200.0))
-                .on_press_maybe(if let Some(Ok(_)) = started {
-                    Some(Message::Next)
-                } else {
-                    None
-                })
-                .into()])),
+            .push(error.map(|e| card::invalid(text(coincube_ui::locale::notice(e.clone()))))),
         true,
         Some(message::Message::InternalBitcoind(
             message::InternalBitcoindMsg::Previous,
         )),
+        button::secondary(None, localized_copy("Next"))
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press_maybe(if let Some(Ok(_)) = started {
+                Some(Message::Next)
+            } else {
+                None
+            })
+            .into(),
     )
 }
 
 /// A Recovery Kit or phone restore's Done: a plain check mark,
 /// "[Cube] is restored" and one line. Open Cube is the frame's footer.
-pub fn restored<'a>(cube_name: &str, warning: Option<&'a String>) -> Element<'a, Message> {
+pub fn restored<'a>(
+    cube_name: &str,
+    warning: Option<&'a String>,
+    phrase_review: Option<&crate::installer::phrase_descriptor::VaultKeyReview>,
+) -> Element<'a, Message> {
+    // Phrase plus descriptor restore: repeat what this device can sign, and
+    // that Connect played no part.
+    let summary = phrase_review.map(|review| {
+        let row = |label: String, value: String| {
+            Row::new()
+                .spacing(14)
+                .push(
+                    p2_regular(label)
+                        .style(theme::text::secondary)
+                        .width(Length::Fixed(132.0)),
+                )
+                .push(p2_regular(value).width(Length::Fill))
+        };
+        card::inset(
+            Column::new()
+                .spacing(6)
+                .push(row(
+                    localized_format!("Vault", "Vault"),
+                    review.spending_line(),
+                ))
+                .push(row(
+                    localized_format!("This device", "Este dispositivo"),
+                    review.device_line(),
+                ))
+                .push(row(
+                    localized_format!("Address 0", "Dirección 0"),
+                    review.first_address.to_string(),
+                ))
+                .push(row(
+                    localized_format!("Connect", "Connect"),
+                    localized_format!("Not used", "No se usó"),
+                )),
+        )
+        .width(Length::Fill)
+    });
     Column::new()
         .spacing(16)
         .width(Length::Fill)
@@ -1850,6 +2132,7 @@ pub fn restored<'a>(cube_name: &str, warning: Option<&'a String>) -> Element<'a,
             text::p1_regular(CopyText::ItsWalletsAreBackOnThisComputerOpenIt.get())
                 .style(theme::text::secondary),
         )
+        .push(summary)
         .push(warning.map(|e| card::invalid(text::text(coincube_ui::locale::notice(e.clone())))))
         .into()
 }
@@ -1857,8 +2140,10 @@ pub fn restored<'a>(cube_name: &str, warning: Option<&'a String>) -> Element<'a,
 pub fn claim_setup_install<'a>(
     progress: (usize, usize),
     generating: bool,
+    installed: bool,
     warning: Option<&'a String>,
 ) -> Element<'a, Message> {
+    let retry_save = installed && !generating && warning.is_some();
     layout(
         progress,
         localized_copy("Bitcoin Blake2b copy"),
@@ -1869,9 +2154,14 @@ pub fn claim_setup_install<'a>(
                 localized_copy("Your Bitcoin Blake2b copy is ready. Its coins aren't split yet: you can split them from either Cube's Coin control.")
             }))
             .push(warning.map(|e| card::invalid(text(coincube_ui::locale::notice(e.clone())))))
+            .push(retry_save.then(|| {
+                button::primary(None, localized_copy("Retry"))
+                    .on_press(Message::RetryCubeSave)
+                    .width(FOOTER_BUTTON_WIDTH)
+            }))
             .push(p1_regular(localized_copy("Creating the copy didn't move or split any coins."))),
         true,
-        (!generating && warning.is_some()).then_some(Message::Previous),
+        (!generating && warning.is_some() && !installed).then_some(Message::Previous),
     )
 }
 
@@ -1892,6 +2182,24 @@ pub fn install<'a>(
     )
 }
 
+pub fn install_final<'a>(
+    progress: (usize, usize),
+    generating: bool,
+    installed: bool,
+    warning: Option<&'a String>,
+    connect_vault_caption: Option<String>,
+) -> Element<'a, Message> {
+    install_titled_inner(
+        "Finalize installation",
+        progress,
+        generating,
+        installed && warning.is_none(),
+        installed && !generating && warning.is_some(),
+        warning,
+        connect_vault_caption,
+    )
+}
+
 /// [`install`] under another title, for a step that waits on something
 /// other than the final write.
 pub fn install_titled<'a>(
@@ -1902,7 +2210,27 @@ pub fn install_titled<'a>(
     warning: Option<&'a String>,
     connect_vault_caption: Option<String>,
 ) -> Element<'a, Message> {
-    let prev_msg = if !generating && warning.is_some() {
+    install_titled_inner(
+        title,
+        progress,
+        generating,
+        installed,
+        false,
+        warning,
+        connect_vault_caption,
+    )
+}
+
+fn install_titled_inner<'a>(
+    title: &'static str,
+    progress: (usize, usize),
+    generating: bool,
+    installed: bool,
+    retry_cube_save: bool,
+    warning: Option<&'a String>,
+    connect_vault_caption: Option<String>,
+) -> Element<'a, Message> {
+    let prev_msg = if !generating && warning.is_some() && !retry_cube_save {
         Some(Message::Previous)
     } else {
         None
@@ -1914,6 +2242,12 @@ pub fn install_titled<'a>(
             .push(warning.map(|e| card::invalid(text(coincube_ui::locale::notice(e.clone())))))
             .push(if generating {
                 Container::new(text(localized_copy("Installing...")))
+            } else if retry_cube_save {
+                Container::new(
+                    button::primary(None, localized_copy("Retry"))
+                        .on_press(Message::RetryCubeSave)
+                        .width(FOOTER_BUTTON_WIDTH),
+                )
             } else if installed {
                 Container::new(
                     Row::new()
@@ -2214,7 +2548,7 @@ pub fn hw_list_view<'a>(
 }
 
 pub fn backup_mnemonic<'a>(progress: (usize, usize)) -> Element<'a, Message> {
-    layout(
+    layout_with_actions(
         progress,
         "Reminder: Back Up Your Master Seed",
         Column::new()
@@ -2223,13 +2557,13 @@ pub fn backup_mnemonic<'a>(progress: (usize, usize)) -> Element<'a, Message> {
                     .width(Length::Fill)
                     .align_x(alignment::Horizontal::Center),
             )
-            .push(actions([button::secondary(None, localized_copy("Next"))
-                .on_press(Message::Next)
-                .width(Length::Fixed(200.0))
-                .into()]))
             .spacing(40),
         true,
         Some(Message::Previous),
+        button::secondary(None, localized_copy("Next"))
+            .on_press(Message::Next)
+            .width(FOOTER_BUTTON_WIDTH)
+            .into(),
     )
 }
 
@@ -2241,11 +2575,111 @@ pub fn recover_mnemonic<'a>(
     recover: bool,
     error: Option<&'a String>,
 ) -> Element<'a, Message> {
-    layout(
+    recovery_phrase(
         progress,
-        "Import Mnemonic",
+        words,
+        current,
+        suggestions,
+        recover,
+        error,
+        false,
+        None,
+        false,
+    )
+}
+
+pub fn required_recovery_phrase<'a>(
+    progress: (usize, usize),
+    words: &'a [(String, bool); 12],
+    current: usize,
+    suggestions: &'a [String],
+    error: Option<&'a String>,
+    can_retry_error: bool,
+    existing_cube: Option<&'a crate::installer::step::recovery_kit_file_restore::ExistingCube>,
+) -> Element<'a, Message> {
+    recovery_phrase(
+        progress,
+        words,
+        current,
+        suggestions,
+        true,
+        error,
+        can_retry_error,
+        existing_cube,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recovery_phrase<'a>(
+    progress: (usize, usize),
+    words: &'a [(String, bool); 12],
+    current: usize,
+    suggestions: &'a [String],
+    recover: bool,
+    error: Option<&'a String>,
+    can_retry_error: bool,
+    existing_cube: Option<&'a crate::installer::step::recovery_kit_file_restore::ExistingCube>,
+    required: bool,
+) -> Element<'a, Message> {
+    let footer_actions: Element<'a, Message> = if !recover {
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(
+                button::secondary(None, localized_copy("Skip"))
+                    .on_press(Message::Skip)
+                    .width(FOOTER_BUTTON_WIDTH),
+            )
+            .push(
+                button::secondary(None, localized_copy("Import mnemonic"))
+                    .on_press(Message::ImportMnemonic(true))
+                    .width(Length::Shrink),
+            )
+            .into()
+    } else if let Some(cube) = existing_cube {
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(
+                button::primary(None, localized_copy("Open it"))
+                    .on_press(Message::OpenExistingCube(cube.id.clone()))
+                    .width(FOOTER_BUTTON_WIDTH),
+            )
+            .into()
+    } else {
+        Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push((!required).then(|| {
+                button::secondary(None, CopyText::Cancel.get())
+                    .on_press(Message::ImportMnemonic(false))
+                    .width(FOOTER_BUTTON_WIDTH)
+            }))
+            .push(
+                button::secondary(None, localized_copy("Next"))
+                    .on_press_maybe(
+                        (!words.iter().any(|(_, valid)| !valid)
+                            && (error.is_none() || can_retry_error))
+                            .then_some(Message::Next),
+                    )
+                    .width(FOOTER_BUTTON_WIDTH),
+            )
+            .into()
+    };
+
+    layout_with_actions(
+        progress,
+        if required { "Recovery phrase" } else { "Import Mnemonic" },
         Column::new()
-            .push(text(localized_copy(prompt::RECOVER_MNEMONIC_HELP)))
+            .push(text(if required {
+                localized_format!(
+                    "Enter the 12 words of the Cube's recovery phrase. Next you'll add its Vault descriptor.",
+                    "Introduce las 12 palabras de la frase de recuperación del Cube. Después añadirás su descriptor del Vault."
+                )
+            } else {
+                localized_copy(prompt::RECOVER_MNEMONIC_HELP).to_owned()
+            }))
             .push(if recover {
                 Some(
                     Column::new()
@@ -2297,6 +2731,13 @@ pub fn recover_mnemonic<'a>(
                             },
                         ))
                         .push(Space::new().height(Length::Fixed(50.0)))
+                        .push(existing_cube.map(|cube| {
+                            card::outlined(p1_bold(localized_format!(
+                                "\"{}\" is already on this device.",
+                                "\"{}\" ya está en este dispositivo.",
+                                cube.name
+                            )))
+                        }))
                         .push(error.map(|e| {
                             card::invalid(
                                 text(coincube_ui::locale::notice(e.clone()))
@@ -2307,41 +2748,10 @@ pub fn recover_mnemonic<'a>(
             } else {
                 None
             })
-            .push(if !recover {
-                Row::new()
-                    .spacing(10)
-                    .push(
-                        button::secondary(None, localized_copy("Import mnemonic"))
-                            .on_press(Message::ImportMnemonic(true))
-                            .width(Length::Fixed(200.0)),
-                    )
-                    .push(
-                        button::secondary(None, localized_copy("Skip"))
-                            .on_press(Message::Skip)
-                            .width(Length::Fixed(200.0)),
-                    )
-            } else {
-                Row::new()
-                    .spacing(10)
-                    .push(
-                        button::secondary(None, CopyText::Cancel.get())
-                            .on_press(Message::ImportMnemonic(false))
-                            .width(Length::Fixed(200.0)),
-                    )
-                    .push(
-                        if words.iter().any(|(_, valid)| !valid) || error.is_some() {
-                            button::secondary(None, localized_copy("Next"))
-                                .width(Length::Fixed(200.0))
-                        } else {
-                            button::secondary(None, localized_copy("Next"))
-                                .on_press(Message::Next)
-                                .width(Length::Fixed(200.0))
-                        },
-                    )
-            })
             .spacing(50),
         true,
-        Some(Message::Previous),
+        (!required).then_some(Message::Previous),
+        footer_actions,
     )
 }
 
@@ -2370,7 +2780,7 @@ pub fn restore_pin_setup<'a>(
         })
     });
 
-    layout(
+    layout_with_actions(
         progress,
         "Create a PIN to secure your Cube",
         Column::new()
@@ -2392,14 +2802,47 @@ pub fn restore_pin_setup<'a>(
                     .push(p1_bold(localized_copy("Confirm PIN:")))
                     .push(confirm_view)
                     .push(error.map(|e| p2_regular(localized_copy(e)).style(theme::text::error))),
-            )
-            .push(
-                button::secondary(None, localized_copy("Next"))
-                    .width(Length::Fixed(200.0))
-                    .on_press_maybe(ready.then_some(submit)),
             ),
         true,
         Some(Message::Previous),
+        button::secondary(None, localized_copy("Next"))
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press_maybe(ready.then_some(submit))
+            .into(),
+    )
+}
+
+pub fn restored_cube_name<'a>(
+    progress: (usize, usize),
+    name: &form::Value<String>,
+) -> Element<'a, Message> {
+    layout_with_actions(
+        progress,
+        "Name the Cube",
+        Column::new()
+            .spacing(16)
+            .push(p2_regular(localized_format!(
+                "Name this Cube. Only you see the name, on this device.",
+                "Ponle un nombre a este Cube. Solo tú lo ves, en este dispositivo."
+            )))
+            .push(form::Form::new(
+                localized_copy("Cube name"),
+                name,
+                Message::WalletAliasEdited,
+            ))
+            .push(
+                p2_regular(localized_format!(
+                    "You can change it later in Settings. The Vault keeps the name “Vault”.",
+                    "Puedes cambiarlo más tarde en Ajustes. El Vault conserva el nombre «Vault»."
+                ))
+                .style(theme::text::secondary),
+            ),
+        true,
+        Some(Message::Previous),
+        button::primary(None, localized_copy("Restore"))
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press_maybe(name.valid.then_some(Message::Next))
+            .into(),
     )
 }
 
@@ -2407,7 +2850,7 @@ pub fn wallet_alias<'a>(
     progress: (usize, usize),
     wallet_alias: &form::Value<String>,
 ) -> Element<'a, Message> {
-    layout(
+    layout_with_actions(
         progress,
         "Give your wallet an alias",
         Column::new()
@@ -2432,17 +2875,13 @@ pub fn wallet_alias<'a>(
                         .style(theme::text::secondary),
                     ),
             )
-            .push(actions([button::secondary(None, localized_copy("Next"))
-                .width(Length::Fixed(200.0))
-                .on_press_maybe(if wallet_alias.valid {
-                    Some(Message::Next)
-                } else {
-                    None
-                })
-                .into()]))
             .spacing(40),
         true,
         Some(Message::Previous),
+        button::secondary(None, localized_copy("Next"))
+            .width(FOOTER_BUTTON_WIDTH)
+            .on_press_maybe(wallet_alias.valid.then_some(Message::Next))
+            .into(),
     )
 }
 
@@ -2526,6 +2965,7 @@ pub(super) fn layout_start<'a>(
     title: &'static str,
     content: impl Into<Element<'a, Message>>,
     previous_message: Option<Message>,
+    actions: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     titled_layout(
         progress,
@@ -2535,8 +2975,25 @@ pub(super) fn layout_start<'a>(
         content,
         true,
         previous_message,
-        None,
+        actions,
     )
+}
+
+const FOOTER_BUTTON_WIDTH: f32 = 112.0;
+
+/// The widest a framed step's column gets. The Create Vault frame caps its
+/// heading and step at the same width so they share one centred column, while
+/// the stepper takes its own centred row across the frame.
+pub(super) const FRAMED_STEP_MAX_WIDTH: f32 = 800.0;
+
+/// Footer buttons match Back's width for short labels and grow to fit longer
+/// labels (or translations) without wrapping onto a second line.
+pub(super) fn footer_button_width(label: &str) -> Length {
+    if label.chars().count() <= 10 {
+        Length::Fixed(FOOTER_BUTTON_WIDTH)
+    } else {
+        Length::Shrink
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2556,7 +3013,7 @@ fn titled_layout<'a>(
         // and path list leave it.
         let back = previous_message.map(|message| {
             button::secondary(Some(icon::previous_icon()), CopyText::Back.get())
-                .width(Length::Shrink)
+                .width(Length::Fixed(FOOTER_BUTTON_WIDTH))
                 .on_press(message)
         });
         // The frame already heads the page with the path's title. The step's
@@ -2564,7 +3021,7 @@ fn titled_layout<'a>(
         // step's actions.
         return Column::new()
             .spacing(24)
-            .max_width(800)
+            .max_width(FRAMED_STEP_MAX_WIDTH)
             .push(email.map(|email| {
                 p2_regular(localized_format!(
                     "Signed in as {email}",
@@ -2641,19 +3098,6 @@ fn titled_layout<'a>(
     .into()
 }
 
-/// A step's closing actions: one centred row under the content.
-pub(super) fn actions<'a>(
-    buttons: impl IntoIterator<Item = Element<'a, Message>>,
-) -> Element<'a, Message> {
-    Container::new(
-        Row::with_children(buttons)
-            .spacing(12)
-            .align_y(Alignment::Center),
-    )
-    .center_x(Length::Fill)
-    .into()
-}
-
 fn restore_phase_heading(
     scope: crate::installer::step::RestoreScope,
     phase: &crate::installer::step::recovery_kit_restore::RestorePhase,
@@ -2687,6 +3131,15 @@ fn restore_phase_heading(
                     selected.name
                 ),
             ),
+            RestorePhase::Exists { selected, .. } => (
+                "STEP 3 OF 3",
+                "Already on this device",
+                localized_format!(
+                    "Recovery Kit for \"{}\" is open.",
+                    "El Kit de recuperación de \"{}\" está abierto.",
+                    selected.name
+                ),
+            ),
             RestorePhase::Error { .. } => (
                 "NEEDS ATTENTION",
                 "Recovery needs attention",
@@ -2704,7 +3157,8 @@ fn restore_stepper<'a>(
         RestorePhase::LoadingCubes | RestorePhase::CubePicker { .. } => 2,
         RestorePhase::PasswordEntry { .. }
         | RestorePhase::Decrypting { .. }
-        | RestorePhase::Ready { .. } => 3,
+        | RestorePhase::Ready { .. }
+        | RestorePhase::Exists { .. } => 3,
         RestorePhase::Error { .. } => 0,
     };
     let stages = ["1  Sign in", "2  Choose Cube", "3  Open Kit"];
@@ -2894,7 +3348,7 @@ fn restore_cube_picker<'a>(
     email: &form::Value<String>,
     cubes: &[crate::installer::step::recovery_kit_restore::RestoreCubeCandidate],
     selected: &Option<u64>,
-) -> Column<'a, Message> {
+) -> (Column<'a, Message>, Element<'a, Message>) {
     use crate::installer::message::RecoveryKitRestoreMsg;
 
     use crate::chain::ChainId;
@@ -2934,20 +3388,20 @@ fn restore_cube_picker<'a>(
             col = col.push(btn);
         }
     }
-    content = content.push(col).push(
-        button::primary_action(
-            format!("tenshu.installer.restore.{ui_instance}.next"),
-            None,
-            localized_copy("Next"),
-            Message::FocusAction,
-        )
-        .on_press_maybe(
-            selected.map(|_| Message::RecoveryKitRestore(RecoveryKitRestoreMsg::ConfirmCube)),
-        )
-        .width(Length::Fixed(220.0)),
-    );
+    content = content.push(col);
+    let action = button::primary_action(
+        format!("tenshu.installer.restore.{ui_instance}.next"),
+        None,
+        localized_copy("Next"),
+        Message::FocusAction,
+    )
+    .on_press_maybe(
+        selected.map(|_| Message::RecoveryKitRestore(RecoveryKitRestoreMsg::ConfirmCube)),
+    )
+    .width(FOOTER_BUTTON_WIDTH)
+    .into();
 
-    content
+    (content, action)
 }
 
 fn restore_email_panel<'a>(
@@ -2955,46 +3409,46 @@ fn restore_email_panel<'a>(
     ui_instance: u64,
     email: &'a form::Value<String>,
     processing: bool,
-) -> Column<'a, Message> {
+) -> (Column<'a, Message>, Element<'a, Message>) {
     use crate::installer::message::RecoveryKitRestoreMsg;
 
-    content =
-        content
-            .push(text::text(localized_copy(
-                "Sign in to your Connect account to fetch your Cube Recovery Kit.",
-            )))
-            .push(
-                form::Form::new_trimmed("you@example.com", email, |v| {
-                    Message::RecoveryKitRestore(RecoveryKitRestoreMsg::EmailEdited(v))
-                })
-                .warning(localized_copy("Email is invalid"))
-                .size(16)
-                .padding(10),
-            )
-            .push({
-                let btn = button::primary_action(
-                    format!("tenshu.installer.restore.{ui_instance}.send-code"),
-                    None,
-                    localized_copy("Send code"),
-                    Message::FocusAction,
-                )
-                .width(Length::Fixed(220.0))
-                .padding([10, 20]);
-                btn.on_press_maybe((email.valid && !processing).then_some(
-                    Message::RecoveryKitRestore(RecoveryKitRestoreMsg::RequestOtp),
-                ))
-            });
+    content = content
+        .push(text::text(localized_copy(
+            "Sign in to your Connect account to fetch your Cube Recovery Kit.",
+        )))
+        .push(
+            form::Form::new_trimmed("you@example.com", email, |v| {
+                Message::RecoveryKitRestore(RecoveryKitRestoreMsg::EmailEdited(v))
+            })
+            .warning(localized_copy("Email is invalid"))
+            .size(16)
+            .padding(10),
+        );
+    let send_label = localized_copy("Send code");
+    let action = button::primary_action(
+        format!("tenshu.installer.restore.{ui_instance}.send-code"),
+        None,
+        send_label,
+        Message::FocusAction,
+    )
+    .width(footer_button_width(send_label))
+    .on_press_maybe(
+        (email.valid && !processing).then_some(Message::RecoveryKitRestore(
+            RecoveryKitRestoreMsg::RequestOtp,
+        )),
+    )
+    .into();
 
-    content
+    (content, action)
 }
 
 fn restore_password_panel<'a>(
     mut content: Column<'a, Message>,
     ui_instance: u64,
     selected: &crate::installer::step::recovery_kit_restore::RestoreCubeCandidate,
-    password: &'a str,
+    password_input: &'a str,
     processing: bool,
-) -> Column<'a, Message> {
+) -> (Column<'a, Message>, Element<'a, Message>) {
     use crate::installer::message::RecoveryKitRestoreMsg;
 
     content = content
@@ -3004,7 +3458,7 @@ fn restore_password_panel<'a>(
             selected.name
         )))
         .push(
-            TextInput::new(CopyText::RecoveryPassword.get(), password)
+            TextInput::new(CopyText::RecoveryPassword.get(), password_input)
                 .id(format!(
                     "tenshu.installer.restore.{ui_instance}.password-input"
                 ))
@@ -3020,28 +3474,26 @@ fn restore_password_panel<'a>(
                     ))
                 })
                 .secure(true)
-                .on_submit_maybe((!password.is_empty() && !processing).then_some(
+                .on_submit_maybe((!password_input.is_empty() && !processing).then_some(
                     Message::RecoveryKitRestore(RecoveryKitRestoreMsg::SubmitPassword),
                 ))
                 .size(16)
                 .padding(12)
                 .width(Length::Fixed(400.0)),
-        )
-        .push({
-            let btn = button::primary_action(
-                format!("tenshu.installer.restore.{ui_instance}.restore"),
-                None,
-                localized_copy("Restore"),
-                Message::FocusAction,
-            )
-            .width(Length::Fixed(220.0))
-            .padding([10, 20]);
-            btn.on_press_maybe((!password.is_empty() && !processing).then_some(
-                Message::RecoveryKitRestore(RecoveryKitRestoreMsg::SubmitPassword),
-            ))
-        });
+        );
+    let action = button::primary_action(
+        format!("tenshu.installer.restore.{ui_instance}.restore"),
+        None,
+        localized_copy("Restore"),
+        Message::FocusAction,
+    )
+    .width(FOOTER_BUTTON_WIDTH)
+    .on_press_maybe((!password_input.is_empty() && !processing).then_some(
+        Message::RecoveryKitRestore(RecoveryKitRestoreMsg::SubmitPassword),
+    ))
+    .into();
 
-    content
+    (content, action)
 }
 
 /// The Recovery Kit journey keeps each existing authentication, selection and
@@ -3055,12 +3507,12 @@ pub fn recovery_kit_restore<'a>(
     phase: &'a crate::installer::step::recovery_kit_restore::RestorePhase,
     email: &'a form::Value<String>,
     otp: &'a form::Value<String>,
-    password: &'a str,
+    password_input: &'a str,
     processing: bool,
     error: Option<&'a str>,
 ) -> Element<'a, Message> {
     use crate::installer::message::RecoveryKitRestoreMsg;
-    use crate::installer::step::recovery_kit_restore::RestorePhase;
+    use crate::installer::step::recovery_kit_restore::{CubeHere, RestorePhase};
 
     let title = match scope {
         crate::installer::step::RestoreScope::Full => {
@@ -3102,9 +3554,13 @@ pub fn recovery_kit_restore<'a>(
         ));
     }
 
+    let mut primary_action: Option<Element<'a, Message>> = None;
     match phase {
         RestorePhase::Email => {
-            content = restore_email_panel(content, ui_instance, email, processing);
+            let (next_content, action) =
+                restore_email_panel(content, ui_instance, email, processing);
+            content = next_content;
+            primary_action = Some(action);
         }
         RestorePhase::OtpEntry => {
             content = content
@@ -3134,11 +3590,16 @@ pub fn recovery_kit_restore<'a>(
             )));
         }
         RestorePhase::CubePicker { cubes, selected } => {
-            content =
+            let (next_content, action) =
                 restore_cube_picker(content, ui_instance, scope, network, email, cubes, selected);
+            content = next_content;
+            primary_action = Some(action);
         }
         RestorePhase::PasswordEntry { selected, .. } => {
-            content = restore_password_panel(content, ui_instance, selected, password, processing);
+            let (next_content, action) =
+                restore_password_panel(content, ui_instance, selected, password_input, processing);
+            content = next_content;
+            primary_action = Some(action);
         }
         RestorePhase::Decrypting { .. } => {
             // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
@@ -3163,18 +3624,56 @@ pub fn recovery_kit_restore<'a>(
                         .push(p2_regular(localized_copy(
                             "Cube and network match this Recovery Kit.",
                         ))),
-                ))
-                .push(
-                    button::primary_action(
-                        format!("tenshu.installer.restore.{ui_instance}.ready-next"),
-                        None,
-                        localized_copy("Next"),
-                        Message::FocusAction,
-                    )
-                    .on_press(Message::Next)
-                    .width(Length::Fixed(220.0))
-                    .padding([10, 20]),
-                );
+                ));
+            primary_action = Some(
+                button::primary_action(
+                    format!("tenshu.installer.restore.{ui_instance}.ready-next"),
+                    None,
+                    localized_copy("Next"),
+                    Message::FocusAction,
+                )
+                .on_press(Message::Next)
+                .width(FOOTER_BUTTON_WIDTH)
+                .into(),
+            );
+        }
+        // The kit's Cube is already here: the kit file restore's note and
+        // its "Open it", which hands the Cube back to the Launcher.
+        RestorePhase::Exists {
+            cube: CubeHere::Listed(cube),
+            ..
+        } => {
+            content = content
+                // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
+                .push(card::outlined(p1_bold(localized_format!(
+                    "\"{}\" is already on this device.",
+                    "\"{}\" ya está en este dispositivo.",
+                    cube.name
+                ))));
+            primary_action = Some(
+                button::primary_action(
+                    format!("tenshu.installer.restore.{ui_instance}.open-existing"),
+                    None,
+                    localized_copy("Open it"),
+                    Message::FocusAction,
+                )
+                .on_press(Message::OpenExistingCube(cube.id.clone()))
+                .width(FOOTER_BUTTON_WIDTH)
+                .into(),
+            );
+        }
+        // Another Connect account's Cube: the Launcher hides it from this
+        // one, so the refusal names nothing and offers nothing to open.
+        RestorePhase::Exists {
+            cube: CubeHere::Hidden,
+            ..
+        } => {
+            content = content
+                // Drawn on the page and inside the panel-filled restore sheet: keeps its outline (R4).
+                .push(card::outlined(p1_bold(localized_format!(
+                    "This Cube is already on this device under another Connect account. Nothing was restored.",
+                    "Este Cube ya está en este dispositivo con otra cuenta de Connect. No se restauró nada."
+                ))));
         }
         RestorePhase::Error { message } => {
             content = content
@@ -3187,26 +3686,27 @@ pub fn recovery_kit_restore<'a>(
                             text::text(coincube_ui::locale::notice(message.clone()))
                                 .style(theme::text::warning),
                         ),
+                ));
+            let retry_label = coincube_ui::locale::copy("Try again");
+            primary_action = Some(
+                button::secondary_action(
+                    format!("tenshu.installer.restore.{ui_instance}.retry"),
+                    None,
+                    retry_label,
+                    Message::FocusAction,
+                )
+                .on_press(Message::RecoveryKitRestore(
+                    RecoveryKitRestoreMsg::RetryFromStart,
                 ))
-                .push(
-                    button::secondary_action(
-                        format!("tenshu.installer.restore.{ui_instance}.retry"),
-                        None,
-                        coincube_ui::locale::copy("Try again"),
-                        Message::FocusAction,
-                    )
-                    .on_press(Message::RecoveryKitRestore(
-                        RecoveryKitRestoreMsg::RetryFromStart,
-                    ))
-                    .width(Length::Fixed(220.0))
-                    .padding([10, 20]),
-                );
+                .width(footer_button_width(retry_label))
+                .into(),
+            );
         }
     }
 
     // Skip button — only for DescriptorOnly scopes.
-    if matches!(scope, crate::installer::step::RestoreScope::DescriptorOnly) {
-        content = content.push(
+    let skip_action = matches!(scope, crate::installer::step::RestoreScope::DescriptorOnly).then(
+        || -> Element<'a, Message> {
             button::secondary_action(
                 format!("tenshu.installer.restore.{ui_instance}.skip"),
                 None,
@@ -3214,10 +3714,23 @@ pub fn recovery_kit_restore<'a>(
                 Message::FocusAction,
             )
             .on_press(Message::RecoveryKitRestore(RecoveryKitRestoreMsg::Skip))
-            .width(Length::Fixed(220.0))
-            .padding([10, 20]),
-        );
-    }
+            .width(Length::Shrink)
+            .into()
+        },
+    );
+
+    let footer_actions: Option<Element<'a, Message>> = match (skip_action, primary_action) {
+        (Some(skip), Some(primary)) => Some(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(skip)
+                .push(primary)
+                .into(),
+        ),
+        (Some(action), None) | (None, Some(action)) => Some(action),
+        (None, None) => None,
+    };
 
     // This screen already shows progress through its own restore phases.
     // The generic installer count describes later PIN/node steps as well.
@@ -3231,6 +3744,7 @@ pub fn recovery_kit_restore<'a>(
         // A full restore opens its Import or restore path, whose path list
         // and Close leave it; a descriptor-only restore steps back.
         (!matches!(scope, crate::installer::step::RestoreScope::Full)).then_some(Message::Previous),
+        footer_actions,
     )
 }
 
@@ -4803,6 +5317,99 @@ mod node_management_chain_tests {
         );
     }
 
+    /// A Cube here that another Connect account owns stops the restore, but
+    /// its name is not shown and there is no Open it; one listed for this
+    /// account is named and offered to open.
+    #[tokio::test]
+    async fn an_existing_cube_is_named_and_opened_only_when_listed() {
+        use crate::home::restore_frame::rendered_labels;
+        use crate::installer::step::{
+            recovery_kit_file_restore::ExistingCube,
+            recovery_kit_restore::{CubeHere, RestorePhase},
+            RestoreScope,
+        };
+
+        async fn view(phase: RestorePhase) -> (Vec<String>, Vec<Message>) {
+            let email = form::Value::default();
+            let otp = form::Value::default();
+            // These phases show no password field; nothing is typed.
+            let no_password = String::new();
+            let shown = rendered_labels(recovery_kit_restore(
+                (1, 8),
+                42,
+                RestoreScope::Full,
+                "mainnet",
+                &phase,
+                &email,
+                &otp,
+                &no_password,
+                false,
+                None,
+            ))
+            .await;
+            let open = activate_node_action(
+                recovery_kit_restore(
+                    (1, 8),
+                    42,
+                    RestoreScope::Full,
+                    "mainnet",
+                    &phase,
+                    &email,
+                    &otp,
+                    &no_password,
+                    false,
+                    None,
+                ),
+                "tenshu.installer.restore.42.open-existing",
+                keyboard::Key::Named(keyboard::key::Named::Enter),
+                false,
+            );
+            (shown, open)
+        }
+        let existing = ExistingCube {
+            id: "their-cube".into(),
+            name: "Their Cube".into(),
+        };
+
+        let (shown, open) = view(RestorePhase::Exists {
+            selected: restore_candidate(),
+            cube: CubeHere::Hidden,
+        })
+        .await;
+        assert!(
+            shown.iter().any(|l| l
+                == "This Cube is already on this device under another Connect account. Nothing was restored."),
+            "{:?}",
+            shown
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|l| l.contains("Their Cube") || l == "Open it"),
+            "{:?}",
+            shown
+        );
+        assert!(open.is_empty());
+
+        let (shown, open) = view(RestorePhase::Exists {
+            selected: restore_candidate(),
+            cube: CubeHere::Listed(existing),
+        })
+        .await;
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "\"Their Cube\" is already on this device."),
+            "{:?}",
+            shown
+        );
+        assert!(
+            matches!(open.as_slice(), [Message::OpenExistingCube(id)] if id == "their-cube"),
+            "{:?}",
+            open
+        );
+    }
+
     #[test]
     fn recovery_failed_row_retry_is_the_only_action_and_disables_while_checking() {
         use crate::installer::message::RecoveryKitRestoreMsg;
@@ -5357,6 +5964,594 @@ mod node_management_chain_tests {
                     .iter()
                     .any(|s| s.contains("not available in this version")));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn framed_wizard_footer_buttons_align_horizontally_with_matching_height() {
+        use coincube_core::miniscript::bitcoin::{
+            bip32::{ChainCode, Xpub},
+            secp256k1::PublicKey,
+            NetworkKind,
+        };
+        use coincube_ui::locale::{render_in, Language};
+
+        for bytes in coincube_ui::font::load() {
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap()
+                .load_font(bytes);
+        }
+        let renderer = <iced::Renderer as Headless>::new(
+            coincube_ui::font::REGULAR,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .await
+        .expect("software renderer");
+
+        let xpub1 = Xpub {
+            network: NetworkKind::Test,
+            depth: 3,
+            parent_fingerprint: [1, 2, 3, 4].into(),
+            child_number: bitcoin::bip32::ChildNumber::Hardened { index: 0 },
+            public_key: PublicKey::from_str(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .unwrap(),
+            chain_code: ChainCode::from([7; 32]),
+        };
+        let xpub2 = Xpub {
+            chain_code: ChainCode::from([9; 32]),
+            ..xpub1
+        };
+        let descriptor = CoincubeDescriptor::from_str(&format!(
+            "wsh(andor(pk([01020304/48'/1'/0'/2']{}/<0;1>/*),older(144),pk([05060708/48'/1'/0'/2']{}/<0;1>/*)))",
+            xpub1, xpub2
+        ))
+        .unwrap();
+        let keys = HashMap::new();
+        let valid_email = restore_email();
+        let otp = form::Value::default();
+        let alias = form::Value {
+            value: "My Vault".to_owned(),
+            valid: true,
+            warning: None,
+        };
+        let prune = form::Value {
+            value: "15000".to_owned(),
+            valid: true,
+            warning: None,
+        };
+        let mempool = form::Value::default();
+        let imported_desc = form::Value {
+            value: descriptor.to_string(),
+            valid: true,
+            warning: None,
+        };
+        let words: [(String, bool); 12] = std::array::from_fn(|_| ("abandon".to_owned(), true));
+        let candidate = restore_candidate();
+        let picker_phase = RestorePhase::CubePicker {
+            cubes: vec![candidate.clone()],
+            selected: Some(candidate.id),
+        };
+        let password_phase = RestorePhase::PasswordEntry {
+            selected: candidate.clone(),
+            attempts: 0,
+        };
+        let ready_phase = RestorePhase::Ready {
+            selected: candidate.clone(),
+            seed: None,
+            descriptor: None,
+        };
+        let existing_phase = RestorePhase::Exists {
+            selected: candidate.clone(),
+            cube: crate::installer::step::recovery_kit_restore::CubeHere::Listed(
+                crate::installer::step::recovery_kit_file_restore::ExistingCube {
+                    id: "existing-cube".to_owned(),
+                    name: "Everyday".to_owned(),
+                },
+            ),
+        };
+        let error_phase = RestorePhase::Error {
+            message: "Something failed".to_owned(),
+        };
+        let claim = crate::installer::ClaimOverview {
+            source_name: "Everyday".to_owned(),
+            passkey: false,
+        };
+        let dir = crate::dir::CoincubeDirectory::new(std::env::temp_dir());
+        let hws = crate::hw::HardwareWallets::new(dir, bitcoin::Network::Bitcoin);
+
+        let assert_footer = |name: &str,
+                             language: Language,
+                             mut element: Element<'_, Message>,
+                             has_multi_action_row: bool| {
+            let limits = layout::Limits::new(Size::ZERO, Size::new(800.0, 900.0));
+            let mut tree = Tree::new(element.as_widget());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let root = Layout::new(&node);
+            let footer = root.children().last().expect("step footer");
+            let footer_bounds = footer.bounds();
+            let children: Vec<_> = footer.children().collect();
+            assert!(
+                children.len() >= 3,
+                "{} ({:?}): expected [Back, Space, Actions] in footer, got {} children",
+                name,
+                language,
+                children.len()
+            );
+            let back = children.first().expect("Back button").bounds();
+            let action_slot = children.last().expect("right action slot");
+            let action_slot_bounds = action_slot.bounds();
+
+            assert!(
+                (back.x - footer_bounds.x).abs() < 0.5,
+                "{} ({:?}): Back not left-aligned: back={:?} footer={:?}",
+                name,
+                language,
+                back,
+                footer_bounds
+            );
+            assert!(
+                (back.width - FOOTER_BUTTON_WIDTH).abs() < 0.5,
+                "{} ({:?}): Back width != FOOTER_BUTTON_WIDTH: back={:?}",
+                name,
+                language,
+                back
+            );
+            assert!(
+                ((action_slot_bounds.x + action_slot_bounds.width)
+                    - (footer_bounds.x + footer_bounds.width))
+                    .abs()
+                    < 0.5,
+                "{} ({:?}): actions not right-aligned: actions={:?} footer={:?}",
+                name,
+                language,
+                action_slot_bounds,
+                footer_bounds
+            );
+
+            let primary_bounds = if has_multi_action_row {
+                let row_buttons: Vec<_> = action_slot.children().collect();
+                assert!(
+                    row_buttons.len() >= 2,
+                    "{} ({:?}): expected multi-button action row, got {}",
+                    name,
+                    language,
+                    row_buttons.len()
+                );
+                for btn in &row_buttons {
+                    let b = btn.bounds();
+                    assert!(
+                        (b.y - back.y).abs() < 0.5,
+                        "{} ({:?}): footer button y mismatch: btn={:?} back={:?}",
+                        name,
+                        language,
+                        b,
+                        back
+                    );
+                    assert!(
+                        (b.height - back.height).abs() < 0.5,
+                        "{} ({:?}): footer button height mismatch: btn={:?} back={:?}",
+                        name,
+                        language,
+                        b,
+                        back
+                    );
+                }
+                row_buttons.last().unwrap().bounds()
+            } else {
+                assert!(
+                    (action_slot_bounds.y - back.y).abs() < 0.5,
+                    "{} ({:?}): action y mismatch: action={:?} back={:?}",
+                    name,
+                    language,
+                    action_slot_bounds,
+                    back
+                );
+                assert!(
+                    (action_slot_bounds.height - back.height).abs() < 0.5,
+                    "{} ({:?}): action height mismatch: action={:?} back={:?}",
+                    name,
+                    language,
+                    action_slot_bounds,
+                    back
+                );
+                action_slot_bounds
+            };
+
+            assert!(
+                primary_bounds.width >= back.width - 0.5,
+                "{} ({:?}): primary button narrower than Back: primary={:?} back={:?}",
+                name,
+                language,
+                primary_bounds,
+                back
+            );
+        };
+
+        for language in [Language::English, Language::Spanish] {
+            render_in(language, || {
+                let _frame = FramedGuard::enter("Create Vault");
+
+                assert_footer("backup_mnemonic", language, backup_mnemonic((4, 7)), false);
+                assert_footer(
+                    "backup_descriptor_pending",
+                    language,
+                    backup_descriptor((4, 7), &descriptor, &keys, None, false),
+                    false,
+                );
+                assert_footer(
+                    "backup_descriptor_done",
+                    language,
+                    backup_descriptor((4, 7), &descriptor, &keys, None, true),
+                    false,
+                );
+                assert_footer(
+                    "register_descriptor",
+                    language,
+                    register_descriptor(
+                        (4, 7),
+                        &descriptor,
+                        &[],
+                        &HashSet::new(),
+                        None,
+                        false,
+                        None,
+                        true,
+                        true,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "define_coincube_connect_signup",
+                    language,
+                    define_coincube_connect(
+                        (5, 7),
+                        &valid_email,
+                        &otp,
+                        false,
+                        true,
+                        false,
+                        None,
+                        true,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "define_coincube_connect_signin",
+                    language,
+                    define_coincube_connect(
+                        (5, 7),
+                        &valid_email,
+                        &otp,
+                        false,
+                        false,
+                        false,
+                        None,
+                        true,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "define_coincube_connect_no_skip",
+                    language,
+                    define_coincube_connect(
+                        (5, 7),
+                        &valid_email,
+                        &otp,
+                        false,
+                        false,
+                        false,
+                        None,
+                        false,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "define_coincube_connect_otp",
+                    language,
+                    define_coincube_connect(
+                        (5, 7),
+                        &valid_email,
+                        &otp,
+                        true,
+                        false,
+                        false,
+                        None,
+                        true,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "select_bitcoind_type_connect",
+                    language,
+                    select_bitcoind_type(
+                        (5, 7),
+                        42,
+                        ChainId::Bitcoin,
+                        true,
+                        false,
+                        15_000,
+                        true,
+                        NodeFlavor::Knots,
+                        None,
+                        true,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "select_bitcoind_type_blake2b_both",
+                    language,
+                    select_bitcoind_type(
+                        (5, 7),
+                        42,
+                        ChainId::BitcoinBlake2b,
+                        true,
+                        false,
+                        15_000,
+                        true,
+                        NodeFlavor::KnotsBlake2b,
+                        None,
+                        true,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "select_bitcoind_type_blake2b_connect_only",
+                    language,
+                    select_bitcoind_type(
+                        (5, 7),
+                        42,
+                        ChainId::BitcoinBlake2b,
+                        true,
+                        false,
+                        15_000,
+                        true,
+                        NodeFlavor::KnotsBlake2b,
+                        None,
+                        false,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "select_bitcoind_type_blake2b_local_only",
+                    language,
+                    select_bitcoind_type(
+                        (5, 7),
+                        42,
+                        ChainId::BitcoinBlake2b,
+                        true,
+                        false,
+                        15_000,
+                        false,
+                        NodeFlavor::KnotsBlake2b,
+                        None,
+                        true,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "start_internal_bitcoind_confirm",
+                    language,
+                    start_internal_bitcoind(
+                        (5, 7),
+                        42,
+                        NodeFlavor::Knots,
+                        None,
+                        false,
+                        false,
+                        &prune,
+                        &mempool,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "start_internal_bitcoind_next",
+                    language,
+                    start_internal_bitcoind(
+                        (5, 7),
+                        42,
+                        NodeFlavor::Knots,
+                        None,
+                        true,
+                        false,
+                        &prune,
+                        &mempool,
+                        None,
+                        Some(&Ok(())),
+                        None,
+                        None,
+                        None,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "define_bitcoin_node",
+                    language,
+                    define_bitcoin_node(
+                        (5, 7),
+                        [NodeType::Esplora, NodeType::Bitcoind].iter().copied(),
+                        NodeType::Esplora,
+                        Space::new().into(),
+                        Some(&Ok(())),
+                        true,
+                        false,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "wallet_alias",
+                    language,
+                    wallet_alias((6, 7), &alias),
+                    false,
+                );
+                assert_footer(
+                    "import_descriptor",
+                    language,
+                    import_descriptor((1, 5), &imported_desc, false, false, None),
+                    false,
+                );
+                assert_footer(
+                    "recover_mnemonic_choice",
+                    language,
+                    recover_mnemonic((2, 5), &words, 0, &[], false, None),
+                    true,
+                );
+                assert_footer(
+                    "recover_mnemonic_entry",
+                    language,
+                    recover_mnemonic((2, 5), &words, 0, &[], true, None),
+                    true,
+                );
+                assert_footer(
+                    "restore_pin_setup",
+                    language,
+                    restore_pin_setup(
+                        (2, 6),
+                        Space::new().height(40).into(),
+                        Space::new().height(40).into(),
+                        None,
+                        true,
+                    ),
+                    false,
+                );
+                let empty_input = String::new();
+                let sample_input = "layout-sample";
+                assert_footer(
+                    "recovery_kit_restore_email",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &RestorePhase::Email,
+                        &valid_email,
+                        &otp,
+                        &empty_input,
+                        false,
+                        None,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "recovery_kit_restore_otp_skip_only",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &RestorePhase::OtpEntry,
+                        &valid_email,
+                        &otp,
+                        &empty_input,
+                        false,
+                        None,
+                    ),
+                    false,
+                );
+                assert_footer(
+                    "recovery_kit_restore_picker",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &picker_phase,
+                        &valid_email,
+                        &otp,
+                        &empty_input,
+                        false,
+                        None,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "recovery_kit_restore_password",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &password_phase,
+                        &valid_email,
+                        &otp,
+                        sample_input,
+                        false,
+                        None,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "recovery_kit_restore_ready",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &ready_phase,
+                        &valid_email,
+                        &otp,
+                        &empty_input,
+                        false,
+                        None,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "recovery_kit_restore_exists_listed",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &existing_phase,
+                        &valid_email,
+                        &otp,
+                        &empty_input,
+                        false,
+                        None,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "recovery_kit_restore_error",
+                    language,
+                    recovery_kit_restore(
+                        (0, 0),
+                        42,
+                        RestoreScope::DescriptorOnly,
+                        "mainnet",
+                        &error_phase,
+                        &valid_email,
+                        &otp,
+                        &empty_input,
+                        false,
+                        None,
+                    ),
+                    true,
+                );
+                assert_footer(
+                    "claim_overview",
+                    language,
+                    crate::installer::step::Step::view(&claim, &hws, (1, 7)),
+                    false,
+                );
+            });
         }
     }
 }

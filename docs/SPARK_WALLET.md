@@ -51,12 +51,34 @@ So, for each platform, CI builds the bridge under the same `minimal` profile as 
 | Windows | the MSI's `bin` directory, next to `coincube.exe` |
 | Linux | inside `coincube-desktop-<version>-<target>.tar.gz`, next to `coincube` |
 
+The [Breez API key](#breez-api-key) file ships the same way, and is just as easy to lose:
+
+| Platform | Location |
+|---|---|
+| macOS | `COINCUBE.app/Contents/Resources/breez-api-key`, placed before `rcodesign sign` so the signature seals it. Not `Contents/MacOS/`: that is a nested-code location, where a data file gets its signature in extended attributes that copying and archiving can drop (Apple TN2206) |
+| Windows | the MSI's `bin` directory, next to `coincube.exe` (`main.wxs` component `breezApiKey`) |
+| Linux | inside the tarball, next to `coincube` |
+
+Release and nightly packages both ship it. Each package is checked by `contrib/check_release_key_file.py`: the file is present and holds the key, the key is not the `DUMMY_BREEZ_API_KEY` placeholder, and no other file in the package contains it (`Verify Breez key file is bundled (macOS)`, the Windows `Write Breez API key file` and `Verify Spark bridge is in the MSI` steps, and the Linux `Package Linux archive` step, in both `releases.yml` and `nightly.yml`).
+
 Two consequences worth knowing before editing a workflow or a `.wxs`:
 
 - **The filename is load-bearing and the directory is load-bearing.** `resolve_bridge_path()` joins the literal `coincube-spark-bridge` (`.exe` on Windows) onto `current_exe().parent()`. The macOS main binary is renamed to `Coincube` in the bundle; the bridge must *not* be renamed to match, and must not be moved to `Contents/Resources/` or `Contents/Frameworks/`.
 - **Nothing else in the pipeline notices when it goes missing.** `codesign`, notarization and `spctl` all pass on a bundle with no bridge in it. The only thing standing between that regression and a user is the explicit contents assertion in each workflow (`Verify Spark bridge is bundled…`, `Verify Spark bridge is in the MSI`, and the `tar tzf` check on Linux). Each of them also runs the packaged bridge through a `shutdown` round trip, which needs no API key, no mnemonic and no network.
 
 The bridge carries no entitlements of its own: `rcodesign` signs it as nested code, and the entitlements XML applies to the main executable only. Nothing it does needs one — `BREEZ_API_KEY` reaches the bridge in the JSON-RPC `Init` message, not the environment.
+
+### Breez API key
+
+The gui looks the Breez API key up **at run time** (`coincube-gui/src/app/breez_spark/config.rs`, `resolve_api_key`) and passes it to the bridge in `Init`. The first non-empty value wins:
+
+1. `BREEZ_API_KEY` in the gui's process environment.
+2. A file named `breez-api-key` beside the gui executable, or, when the executable is a macOS bundle's `Contents/MacOS/Coincube`, in `Contents/Resources/breez-api-key`. Its whole content is the key; surrounding whitespace is ignored.
+3. `BREEZ_API_KEY` at **compile time** (`option_env!`, fed from the build environment or `.env`). This is transitional: every release and nightly package (Linux, macOS and Windows) is built without a key and ships the file, but a binary someone builds with the key in its build environment still works. Debug and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, so `cargo test` and the documented test commands work without a key.
+
+An empty value counts as unset at every step. A release build that finds no key reports Spark as not configured (`SparkClientError::Config`) and never starts the bridge.
+
+The point of the file is that a release binary contains no key, so two builds of the same commit can match. **A package that is missing the file ships a Spark wallet that cannot start** — the same failure class as the missing-bridge regression above, and just as invisible to codesign, notarization and the bridge's own `shutdown` check, which needs no key. Any package that relies on the file therefore needs an explicit assertion that the file is present and non-empty, and that no packaged binary contains the key.
 
 ### Seed handoff (Phase 3 compromise)
 
@@ -68,7 +90,7 @@ A cleaner alternative — Breez Spark's `ExternalSigner` trait, which lets the S
 
 1. **Create a cube** the usual way.
 2. **The Spark wallet is provisioned automatically.** Spark and the Cube's other seed-derived features share a single MasterSigner (`CubeSettings::master_signer_fingerprint`). New cubes set this at creation time; existing cubes are migrated on first unlock (legacy field names are mapped via serde aliases). No separate "Spark signer" setup step is needed.
-3. **Set `BREEZ_API_KEY`** in the environment (or `.env`). The Breez API key is passed to the bridge in its `Init` message.
+3. **Provide the Breez API key**: set `BREEZ_API_KEY` in the environment (or `.env` in a debug build), or put it in a `breez-api-key` file beside the executable. See [Breez API key](#breez-api-key) for the lookup order. The key is passed to the bridge in its `Init` message.
 4. **Restart the cube.** The first launch spawns the bridge subprocess, runs `init`, and unlocks the Spark wallet for the session.
 
 When you open the cube, the sidebar shows **Spark**. Spark hosts Overview, Send, Receive, Transactions, and Settings panels.

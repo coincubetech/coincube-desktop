@@ -34,6 +34,10 @@ pub struct PinEntry {
     fork_task: Option<iced::task::Handle>,
     connect_provider: String,
     connect_expected_user: Option<u32>,
+    /// The App this unlock opens takes `connect_client` as its session: the
+    /// Launcher's was adopted (a restore's, or another tab's), and the App
+    /// would otherwise restore the keychain's, which may be another account.
+    carries_connect_session: bool,
     // Store what to do after successful PIN entry
     pub on_success: PinEntrySuccess,
     /// This device's enrolled Connect duress account id, captured at
@@ -377,6 +381,7 @@ impl PinEntry {
             fork_task: None,
             connect_provider,
             connect_expected_user: None,
+            carries_connect_session: false,
             on_success,
             duress_account_id,
             loading_quote,
@@ -443,6 +448,15 @@ impl PinEntry {
     /// Capture the opening Home's provider even while its account check is pending.
     pub(crate) fn set_connect_provider(&mut self, provider: &str) {
         self.connect_provider = provider.to_owned();
+    }
+
+    /// See `carries_connect_session`.
+    pub(crate) fn carry_connect_session(&mut self) {
+        self.carries_connect_session = true;
+    }
+
+    pub(crate) fn carries_connect_session(&self) -> bool {
+        self.carries_connect_session
     }
 
     /// A candidate is not admission: cancel any old unlock and require a new

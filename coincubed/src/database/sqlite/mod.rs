@@ -1530,6 +1530,121 @@ impl SqliteConn {
             .optional()
     }
 
+    /// Read the exposure ledger, wallet sync timestamps, imported history flag,
+    /// and coins inside one deferred SQLite read transaction so concurrent
+    /// poller/broadcast commits cannot produce a mixed snapshot.
+    pub fn exposure_snapshot(
+        &mut self,
+    ) -> Result<crate::database::ExposureSnapshot, rusqlite::Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let scan = tx
+            .query_row(
+                "SELECT ledger_started_at, backfill_complete, backfill_unresolved \
+                 FROM exposure_scan WHERE id = 1",
+                [],
+                |row| {
+                    Ok(ExposureScan {
+                        ledger_started_at: row.get(0)?,
+                        backfill_complete: row.get(1)?,
+                        backfill_unresolved: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        let (rescan_timestamp, last_poll_timestamp, wallet_kind): (
+            Option<u32>,
+            Option<u32>,
+            String,
+        ) = tx.query_row(
+            "SELECT rescan_timestamp, last_poll_timestamp, wallet_kind FROM wallets LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let imported_history = if wallet_kind == "imported" {
+            tx.query_row(
+                "SELECT import_birthday, import_initial_lookahead,
+                        COALESCE((SELECT target FROM import_discovery WHERE id = 1), import_initial_lookahead),
+                        import_receive_scanned, import_change_scanned,
+                        import_history_complete
+                 FROM wallets WHERE wallet_kind = 'imported' AND id = 1",
+                [],
+                |row| {
+                    Ok(ImportedHistory {
+                        birthday: row.get(0)?,
+                        initial_lookahead: row.get(1)?,
+                        discovery_target: row.get(2)?,
+                        receive_scanned: row.get(3)?,
+                        change_scanned: row.get(4)?,
+                        history_complete: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let exposed_scripts = db_tx_query(
+            &tx,
+            "SELECT script_pubkey, derivation_index, is_change, first_exposed_txid, \
+             exposure_source, exposed_at FROM exposed_scripts ORDER BY id",
+            rusqlite::params![],
+            |row| {
+                let script: Vec<u8> = row.get(0)?;
+                let index: u32 = row.get(1)?;
+                let txid: Vec<u8> = row.get(3)?;
+                let source: String = row.get(4)?;
+                Ok(ExposedScript {
+                    script_pubkey: bitcoin::ScriptBuf::from_bytes(script),
+                    derivation_index: bip32::ChildNumber::from(index),
+                    is_change: row.get(2)?,
+                    first_exposed_txid: encode::deserialize(&txid)
+                        .expect("We only store valid txids"),
+                    source: ExposureSource::from_db_str(&source)
+                        .expect("The CHECK constraint only allows known sources"),
+                    exposed_at: row.get(5)?,
+                })
+            },
+        )?;
+        let exposed_pubkeys = db_tx_query(
+            &tx,
+            "SELECT xonly_pubkey, first_exposed_txid FROM exposed_pubkeys",
+            rusqlite::params![],
+            |row| {
+                let pubkey: Vec<u8> = row.get(0)?;
+                let txid: Vec<u8> = row.get(1)?;
+                Ok((
+                    pubkey
+                        .try_into()
+                        .expect("The CHECK constraint only allows 32 bytes"),
+                    encode::deserialize(&txid).expect("We only store valid txids"),
+                ))
+            },
+        )?
+        .into_iter()
+        .collect();
+        let coins = db_tx_query(&tx, "SELECT * FROM coins", rusqlite::params![], |row| {
+            row.try_into()
+        })?
+        .into_iter()
+        .map(|c: DbCoin| {
+            let coin: crate::database::Coin = c.into();
+            (coin.outpoint, coin)
+        })
+        .collect();
+        tx.commit()?;
+        Ok(crate::database::ExposureSnapshot {
+            scan,
+            rescan_timestamp,
+            last_poll_timestamp,
+            imported_history,
+            exposed_scripts,
+            exposed_pubkeys,
+            coins,
+        })
+    }
+
     pub fn delete_spend(&mut self, txid: &bitcoin::Txid) {
         db_exec(&mut self.conn, |db_tx| {
             db_tx.execute(
@@ -6098,6 +6213,178 @@ CREATE TABLE labels (
             assert_eq!(count("exposed_scripts"), 1);
             assert_eq!(count("exposed_pubkeys"), 2);
             drop(conn);
+            fs::remove_dir_all(tmp_dir).unwrap();
+        }
+
+        /// PR #438 Inline #10: a v10 evicted mempool spend retained in
+        /// `transactions` is still recovered during migration even after
+        /// `unspend_coins` cleared `coins.spend_txid`.
+        #[test]
+        fn exposed_scripts_backfill_recovers_evicted_saved_spend() {
+            let desc = dummy_options().main_descriptor;
+            let descs = branches(&desc);
+            let secp = secp256k1::Secp256k1::verification_only();
+            let (tmp_dir, db_path) = v10_db(&desc);
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let script = derive_coin_script(&descs, 4.into(), false, &secp)
+                .unwrap()
+                .script_pubkey;
+            let deposit_tx = paying(script.clone(), 25_000, 1);
+            let evicted_coin = coin_of(&deposit_tx, 4, false);
+            let mut spend_tx = paying(ScriptBuf::new_op_return([9]), 1_000, 2);
+            spend_tx.input[0].previous_output = evicted_coin.outpoint;
+            let spend_txid = spend_tx.compute_txid();
+            conn.new_txs(&[deposit_tx, spend_tx]);
+            conn.new_unspent_coins(&[evicted_coin]);
+            conn.spend_coins(&[(evicted_coin.outpoint, spend_txid)]);
+            // Simulate mempool eviction in v10: clears spend_txid while keeping `transactions` row.
+            conn.unspend_coins(&[evicted_coin.outpoint]);
+            assert!(conn.coins(&[], &[])[0].spend_txid.is_none());
+            drop(conn);
+            drop(db);
+
+            maybe_apply_migration(&db_path, &[]).unwrap();
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let rows = conn.exposed_scripts().unwrap();
+            assert_eq!(rows.len(), 1, "{:?}", rows);
+            assert_eq!(rows[0].script_pubkey, script);
+            assert_eq!(rows[0].first_exposed_txid, spend_txid);
+            assert_eq!(rows[0].source, ExposureSource::BackfillSpent);
+            assert_eq!(conn.exposed_pubkeys().unwrap().len(), 2);
+            drop(conn);
+            fs::remove_dir_all(tmp_dir).unwrap();
+        }
+
+        /// PR #438 Inline #11 & #12: backfill picks the earliest spend by
+        /// spend block height/time rather than deposit order, and keeps that
+        /// earliest txid in `exposed_pubkeys` (first-wins).
+        #[test]
+        fn exposed_scripts_backfill_orders_by_spend_not_deposit() {
+            const VAULT: &str = "wsh(andor(pk([aabbccdd]tpubDEN9WSToTyy9ZQfaYqSKfmVqmq1VVLNtYfj3Vkqh67et57eJ5sTKZQBkHqSwPUsoSskJeaYnPttHe2VrkCsKA27kUaN9SDc5zhqeLzKa1rr/<0;1>/*),older(10000),pk([aabbccdd]tpubD8LYfn6njiA2inCoxwM7EuN3cuLVcaHAwLYeups13dpevd3nHLRdK9NdQksWXrhLQVxcUZRpnp5CkJ1FhE61WRAsHxDNAkvGkoQkAeWDYjV/<0;1>/*)))#dw4ulnrs";
+            let desc = CoincubeDescriptor::from_str(VAULT).unwrap();
+            let descs = branches(&desc);
+            let secp = secp256k1::Secp256k1::verification_only();
+            let (tmp_dir, db_path) = v10_db(&desc);
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let s0 = derive_coin_script(&descs, 0.into(), false, &secp)
+                .unwrap()
+                .script_pubkey;
+
+            // Earlier deposit (id 1) spent LATER (height 200);
+            // later deposit (id 2) on the same script spent EARLIER (height 100).
+            let tx_d0 = paying(s0.clone(), 10_000, 1);
+            let c0 = coin_of(&tx_d0, 0, false);
+            let tx_d1 = paying(s0.clone(), 20_000, 2);
+            let c1 = coin_of(&tx_d1, 0, false);
+
+            let mut spend_later = paying(ScriptBuf::new_op_return([4]), 1_000, 4);
+            spend_later.input[0].previous_output = c0.outpoint;
+            let later_txid = spend_later.compute_txid();
+            let mut spend_earlier = paying(ScriptBuf::new_op_return([5]), 1_000, 5);
+            spend_earlier.input[0].previous_output = c1.outpoint;
+            let earlier_txid = spend_earlier.compute_txid();
+
+            conn.new_txs(&[tx_d0, tx_d1, spend_later, spend_earlier]);
+            conn.new_unspent_coins(&[c0, c1]);
+            conn.spend_coins(&[(c0.outpoint, later_txid), (c1.outpoint, earlier_txid)]);
+            conn.confirm_spend(&[
+                (c0.outpoint, later_txid, 200, 1_700_000_200),
+                (c1.outpoint, earlier_txid, 100, 1_700_000_100),
+            ]);
+            drop(conn);
+            drop(db);
+
+            maybe_apply_migration(&db_path, &[]).unwrap();
+            let db = SqliteDb::new(db_path.clone(), None, &secp).unwrap();
+            let mut conn = db.connection().unwrap();
+            let rows = conn.exposed_scripts().unwrap();
+            let row = rows.iter().find(|r| r.script_pubkey == s0).unwrap();
+            assert_eq!(
+                row.first_exposed_txid, earlier_txid,
+                "script must record the earliest spend by height/time, not deposit order"
+            );
+            // The shared pubkey rows themselves keep the earliest disclosure txid too.
+            let pubkeys = conn.exposed_pubkeys().unwrap();
+            assert_eq!(pubkeys.len(), 2);
+            assert!(
+                pubkeys.values().all(|t| *t == earlier_txid),
+                "every disclosed pubkey must keep the earliest spend txid: {:?}",
+                pubkeys
+            );
+            drop(conn);
+            fs::remove_dir_all(tmp_dir).unwrap();
+        }
+
+        /// PR #438 Inline #8: a complete v10 imported wallet passes startup
+        /// claim preflight and can then migrate to v11.
+        #[test]
+        fn v10_imported_wallet_passes_claim_preflight() {
+            use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+            use coincube_core::wallet_descriptor::ImportedWalletDescriptor;
+            let secp = secp256k1::Secp256k1::new();
+            let master = Xpriv::new_master(bitcoin::Network::Bitcoin, &[42; 32]).unwrap();
+            let account = master
+                .derive_priv(&secp, &DerivationPath::from_str("m/84h/0h/0h").unwrap())
+                .unwrap();
+            let key = format!(
+                "[{}/84h/0h/0h]{}/",
+                master.fingerprint(&secp),
+                Xpub::from_priv(&secp, &account)
+            );
+            let imported = ImportedWalletDescriptor::parse(
+                &format!("wpkh({key}0/*)"),
+                Some(&format!("wpkh({key}1/*)")),
+                ChainId::Bitcoin,
+            )
+            .unwrap();
+            let tmp_dir = tmp_dir();
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let db_path = tmp_dir.join("coincubed.sqlite3");
+            create_imported_db(&db_path, ChainId::Bitcoin, &imported, 840_000, 20).unwrap();
+            // Simulate a v10 imported database before the v11 exposure tables existed.
+            rusqlite::Connection::open(&db_path)
+                .unwrap()
+                .execute_batch(
+                    "UPDATE version SET version = 10;
+                     UPDATE wallets SET import_receive_scanned = 20, import_change_scanned = 20,
+                         import_history_complete = 1 WHERE id = 1;
+                     DROP TABLE exposed_scripts;
+                     DROP TABLE exposed_pubkeys;
+                     DROP TABLE exposure_scan;",
+                )
+                .unwrap();
+
+            let state = super::super::preflight::read_imported_claim_state(
+                &db_path,
+                ChainId::Bitcoin,
+                &imported,
+                840_000,
+                20,
+            )
+            .expect("v10 imported wallet must pass read-only claim preflight");
+            assert!(state.history_complete);
+            assert_eq!(state.receive_scanned, 20);
+
+            // Version 9 stays rejected by imported claim preflight.
+            rusqlite::Connection::open(&db_path)
+                .unwrap()
+                .execute("UPDATE version SET version = 9", [])
+                .unwrap();
+            assert!(matches!(
+                super::super::preflight::read_imported_claim_state(
+                    &db_path,
+                    ChainId::Bitcoin,
+                    &imported,
+                    840_000,
+                    20,
+                ),
+                Err(super::super::preflight::PreflightError::UnsupportedVersion(
+                    9
+                ))
+            ));
             fs::remove_dir_all(tmp_dir).unwrap();
         }
     }

@@ -696,7 +696,14 @@ fn inspect(kit: &VaultKit, h: &Harness, scenario: &str, light: bool) -> capture:
     let connect_able = h.ctx().connect_able();
     capture::inspect_full_window(
         scenario,
-        kit.view(&h.cube.name, h.cube.network, h.tier, connect_able, light),
+        kit.view(
+            &h.cube.name,
+            None,
+            h.cube.network,
+            h.tier,
+            connect_able,
+            light,
+        ),
         (1024, 768),
         appearance,
         theme,

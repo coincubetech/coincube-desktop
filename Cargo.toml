@@ -4,7 +4,6 @@ members = [
     "fuzz",
     "coincube-mcp",
     "coincube-core",
-    "coincube-keychain-ffi",
     "coincubed",
     "coincube-gui",
     "coincube-ui",
@@ -19,11 +18,19 @@ members = [
 # isolated dep graph and lets it run beside the gui via stdin/stdout IPC.
 # (This exclusion first existed because of breez-sdk-liquid, since removed.)
 # See coincube-spark-bridge/Cargo.toml for its own [workspace] block.
-exclude = ["coincube-spark-bridge", "vendor/branta"]
+#
+# coincube-keychain-ffi is not a member either. It is the phone signing
+# library COINCUBE Mobile builds from a pinned commit of this repo, and its only
+# dependency is coincube-core. As a member, building it resolved this whole
+# workspace's Cargo.lock, so the phone build had to download every git
+# dependency the desktop app uses, and broke whenever one of them vanished
+# upstream. With its own [workspace] and Cargo.lock it resolves only
+# coincube-core's graph, at the same versions this lockfile holds.
+# See coincube-keychain-ffi/Cargo.toml.
+exclude = ["coincube-spark-bridge", "coincube-keychain-ffi", "vendor/branta"]
 default-members = [
     "coincube-mcp",
     "coincube-core",
-    "coincube-keychain-ffi",
     "coincubed",
     "coincube-gui",
     "coincube-ui",
