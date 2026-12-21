@@ -2526,6 +2526,83 @@ mod recovery_kit_tests {
         assert_eq!(status.encryption_scheme, "aes-256-gcm");
     }
 
+    /// CDSK-79 D7: the proposed `minEnvelopeVersion` field. A v1 kit asks for
+    /// a re-seal; a v2 or newer one, an absent field (today's API) and a
+    /// malformed value do not, and a malformed value never fails the status.
+    #[tokio::test]
+    async fn get_recovery_kit_status_reads_min_envelope_version() {
+        let cases: [(serde_json::Value, Option<u8>, bool); 6] = [
+            (json!(1), Some(1), true),
+            (json!(2), Some(2), false),
+            (json!(3), Some(3), false),
+            (json!(null), None, false),
+            (json!(300), None, false),
+            (json!("1"), None, false),
+        ];
+        for (raw, expected, reseal) in cases {
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.method(MockMethod::GET)
+                    .path("/api/v1/connect/cubes/42/recovery-kit/status");
+                then.status(200).json_body(json!({
+                    "success": true,
+                    "data": {
+                        "hasRecoveryKit": true,
+                        "hasEncryptedSeed": true,
+                        "hasEncryptedWalletDescriptor": true,
+                        "encryptionScheme": "aes-256-gcm",
+                        "minEnvelopeVersion": raw,
+                    }
+                }));
+            });
+            let status = CoincubeClient::for_test(server.base_url())
+                .get_recovery_kit_status(42)
+                .await
+                .unwrap_or_else(|e| panic!("{} must not fail the status: {}", raw, e));
+            assert_eq!(status.min_envelope_version, expected, "{}", raw);
+            assert_eq!(status.needs_reseal(), reseal, "{}", raw);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_recovery_kit_status_without_min_envelope_version_never_nudges() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(MockMethod::GET)
+                .path("/api/v1/connect/cubes/42/recovery-kit/status");
+            then.status(200).json_body(json!({
+                "success": true,
+                "data": {
+                    "hasRecoveryKit": true,
+                    "hasEncryptedSeed": true,
+                    "hasEncryptedWalletDescriptor": false,
+                    "encryptionScheme": "aes-256-gcm"
+                }
+            }));
+        });
+        let status = CoincubeClient::for_test(server.base_url())
+            .get_recovery_kit_status(42)
+            .await
+            .expect("an API without the field still answers");
+        assert_eq!(status.min_envelope_version, None);
+        assert!(!status.needs_reseal());
+    }
+
+    #[test]
+    fn needs_reseal_ignores_a_version_without_a_password_kit() {
+        // Only the phone copy exists: there is no password kit to re-seal,
+        // whatever the field says.
+        let status: crate::services::coincube::RecoveryKitStatus = serde_json::from_value(json!({
+            "hasRecoveryKit": false,
+            "hasEncryptedSeed": false,
+            "hasEncryptedWalletDescriptor": false,
+            "encryptionScheme": "",
+            "minEnvelopeVersion": 1
+        }))
+        .unwrap();
+        assert!(!status.needs_reseal());
+    }
+
     #[tokio::test]
     async fn get_recovery_kit_status_404_maps_to_not_found() {
         let server = MockServer::start();

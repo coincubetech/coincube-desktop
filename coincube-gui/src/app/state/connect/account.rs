@@ -11920,6 +11920,7 @@ mod duress_enroll_tests {
         envelope_kinds: &[&str],
     ) -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit: pw_seed || pw_descriptor || !envelope_kinds.is_empty(),
             has_encrypted_seed: pw_seed,
             has_encrypted_wallet_descriptor: pw_descriptor,

@@ -138,6 +138,7 @@ impl KitStatusProbe {
 
 fn empty_kit_status() -> RecoveryKitStatus {
     RecoveryKitStatus {
+        min_envelope_version: None,
         has_recovery_kit: false,
         has_encrypted_seed: false,
         has_encrypted_wallet_descriptor: false,
@@ -1541,6 +1542,7 @@ pub(crate) mod tests {
             name: name.to_string(),
             network: "mainnet".to_string(),
             status: KitStatusProbe::Loaded(RecoveryKitStatus {
+                min_envelope_version: None,
                 has_recovery_kit: has_kit,
                 has_encrypted_seed: has_kit,
                 has_encrypted_wallet_descriptor: has_kit,
@@ -2480,6 +2482,7 @@ pub(crate) mod tests {
             name: name.to_string(),
             network: "mainnet".to_string(),
             status: KitStatusProbe::Loaded(RecoveryKitStatus {
+                min_envelope_version: None,
                 has_recovery_kit: has_seed || has_descriptor,
                 has_encrypted_seed: has_seed,
                 has_encrypted_wallet_descriptor: has_descriptor,

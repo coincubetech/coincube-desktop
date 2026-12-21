@@ -2721,6 +2721,7 @@ mod tests {
         owner: Option<OwnerSelfRecoverySummary>,
     ) -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit: seed || descriptor,
             has_encrypted_seed: seed,
             has_encrypted_wallet_descriptor: descriptor,
@@ -2803,6 +2804,7 @@ mod tests {
             BackupContents::Nothing
         );
         let bare = RecoveryKitStatus {
+            min_envelope_version: None,
             owner_self: Some(OwnerSelfRecoverySummary {
                 has_recipient: true,
                 tier: "full_cube".into(),

@@ -25,7 +25,9 @@ pub mod password;
 pub mod plaintext;
 pub mod restore;
 
-pub use envelope::{decrypt, encrypt, KdfParams, ENVELOPE_VERSION, KDF_ID_ARGON2ID_V1};
+pub use envelope::{
+    decrypt, encrypt, KdfParams, ENVELOPE_VERSION, ENVELOPE_VERSION_V2, KDF_ID_ARGON2ID_V1,
+};
 pub use error::RecoveryError;
 pub use imported::{
     imported_descriptor_blob_fingerprint, ImportedDescriptorBlob, ImportedDescriptorBlobWallet,
