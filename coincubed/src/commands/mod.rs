@@ -1012,6 +1012,7 @@ impl DaemonControl {
     // Peek fresh change in memory without writing to the database. Any exposed
     // indices skipped here are committed atomically alongside the chosen index
     // via `commit_change_from` only after fee validation passes (PR #438 Inline #3).
+    #[cfg(test)]
     fn next_change_addr(
         &self,
         db_conn: &mut Box<dyn DatabaseConnection>,
