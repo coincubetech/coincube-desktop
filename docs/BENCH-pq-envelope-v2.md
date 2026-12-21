@@ -85,8 +85,8 @@ The lifecycle cases are checked against a small reference state model in
 prose. Where it leaves something open, the fixture makes a choice and says so
 in `conventions`: the rotation record is `message || old signature || new
 signature`, a persisted reader state is `{ revision, blob hash }` or `{ last
-sequence, cached blob hash, cached result }`, and error names without a `QH_`
-prefix are harness labels.
+sequence, cached blob hash, cached context hash, cached result }`, and error
+names without a `QH_` prefix are harness labels.
 
 Limits of the vectors, also recorded in the file under `known_gaps`:
 
@@ -110,7 +110,9 @@ Limits of the vectors, also recorded in the file under `known_gaps`:
   McEliece `FixedWeight` & `SHAKE256(0x01 || e || ct)`, performs full
   cross-language SEAL & OPEN (HKDF-SHA-512, raw secp256k1 ECDH, AAD,
   AES-256-GCM, SLH-DSA) of all 4 positive envelopes, checks negative
-  rejections, and checks the persisted rail cache context digest.
+  rejections (tampered ciphertext body, GCM tag, AAD byte, SLH-DSA signature,
+  and mismatched `purpose`, `request_id`, and `scheme_id` in header/context/AAD),
+  and checks the persisted rail cache context digest (`cached_context_sha512`).
   API (Go) and Mobile (Dart/FFI) implementations still have to run these
   vectors before freezing wire bytes across all three repositories.
 - The seed recovery artifact format is outside the spec, so
@@ -336,14 +338,19 @@ for every custody envelope rather than once per enrollment.
    the recorded deltas and encapsulation seeds or error vectors, (b) re-run the
    harness against them. If they are added to this crate, they must be optional
    dependencies enabled only by `pq-kat`, and section 4 must be repeated.
-2. **Confirm the Classic McEliece answers independently.** Until step 1(a)
-   succeeds, treat the McEliece bytes in the vector file as provisional. A
-   disagreement there is a defect in `tests/pq_kat/mceliece.rs`, not in the
-   library.
+2. **Confirm `parties.*.kem` and envelope `kem` with a vetted external library.**
+   `pq_kat_mceliece_matches_pqclean_nistkat_digests` already confirms all three
+   benchmarked parameter sets (`mceliece348864f`, `mceliece6960119f`,
+   `mceliece8192128`) match pinned PQClean `SUPERCOP-20221025` `count = 0`
+   `nistkat-sha256` digests bit-for-bit. Step 1(a) remains to independently
+   reproduce the specific `parties.*.kem` and envelope `kem` outputs from an
+   audited constant-time library before freezing bytes.
 3. **Measure Mobile hardware.** Spec section 9 asks for the slowest supported
    Mobile device. Nothing here measures one.
-4. **Run the vectors in another language.** Cross-language open and seal is an
-   API and Mobile owner task; the file is written to be consumed for it.
+4. **Run the vectors in Go (API) and Dart/FFI (Mobile).** Python + OpenSSL
+   cross-language verification is in place (`contrib/pq_kat/verify_interop.py`);
+   the API and Mobile owners still need to open and seal these vectors in their
+   own runtimes before freezing wire bytes across all three repositories.
 5. **Decide between the non-`f` and `f` parameter sets** (section 2.4).
 
 ## 4. Default dependency graph review

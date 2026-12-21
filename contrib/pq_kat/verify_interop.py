@@ -754,6 +754,13 @@ def verify_all(kat_path: Path) -> None:
             assert opened == plaintext, f"{name}: opened plaintext mismatch"
 
             # Negative rejection checks on the independent reader.
+            bad_body = bytearray(ct)
+            bad_body[0] ^= 0x01
+            try:
+                aes256_gcm_open(key, nonce, bytes(bad_body), aad)
+                raise AssertionError(f"{name}: tampered ciphertext body was accepted")
+            except ValueError:
+                pass
             bad_ct = bytearray(ct)
             bad_ct[-1] ^= 0x01
             try:
@@ -768,6 +775,38 @@ def verify_all(kat_path: Path) -> None:
                 raise AssertionError(f"{name}: tampered AAD was accepted")
             except ValueError:
                 pass
+            # Mismatched purpose, request_id, and scheme_id in header/context/AAD.
+            wrong_purpose = 0x12 if purpose == 0x10 else (0x10 if scheme_id == SCHEME_SIGNING else (0x02 if purpose == 0x01 else 0x01))
+            wrong_scheme = SCHEME_CUSTODY if scheme_id == SCHEME_SIGNING else SCHEME_SIGNING
+            wrong_req = b"req-qa-other" if scheme_id == SCHEME_SIGNING or purpose == 0x04 else b"unexpected"
+            for label_case, alt_scheme, alt_purpose, alt_req in [
+                ("purpose", scheme_id, wrong_purpose, env["request_id"].encode("ascii")),
+                ("request_id", scheme_id, purpose, wrong_req),
+                ("scheme_id", wrong_scheme, purpose, env["request_id"].encode("ascii")),
+            ]:
+                alt_e = encode_header(
+                    alt_scheme,
+                    network,
+                    cube_id,
+                    alt_purpose,
+                    sender["subject_id"].encode("ascii"),
+                    recip["subject_id"].encode("ascii"),
+                    unhex(sender["binding"]["binding_id"]),
+                    unhex(recip["binding"]["binding_id"]),
+                    recip["key_epoch"],
+                    unhex(env["object_id"]),
+                    env["revision"],
+                    unhex(env["previous_envelope_hash"]),
+                    alt_req,
+                    env["message_sequence"],
+                    t,
+                )
+                alt_aad = label(aad_lbl) + alt_e + m + ct_len_bytes
+                try:
+                    aes256_gcm_open(key, nonce, ct, alt_aad)
+                    raise AssertionError(f"{name}: mismatched {label_case} was accepted")
+                except ValueError:
+                    pass
             bad_sig = bytearray(slh_sig)
             bad_sig[0] ^= 0x01
             assert not slh_keys[sender_name].verify(
@@ -823,6 +862,30 @@ def verify_all(kat_path: Path) -> None:
         assert hx(expected_ctx) == restart_step["state"]["cached_context_sha512"], (
             "cached_context_sha512 mismatch"
         )
+        for bad_label, alt_purpose, alt_req in [
+            ("purpose", 0x12, rr["request_id"].encode("ascii")),
+            ("request_id", int(rr["purpose"], 16), b"req-qa-other"),
+        ]:
+            alt_ctx = rail_context_digest(
+                SCHEME_SIGNING,
+                network,
+                cube_id,
+                alt_purpose,
+                desktop["subject_id"].encode("ascii"),
+                unhex(desktop["binding"]["binding_id"]),
+                desktop["role"],
+                unhex(desktop["slh"]["public_key"]),
+                signer["subject_id"].encode("ascii"),
+                unhex(signer["binding"]["binding_id"]),
+                signer["role"],
+                signer["key_epoch"],
+                unhex(doc["negotiation"][rr["negotiation"]]["t"]),
+                alt_req,
+                unhex(psk_doc["psk_id"]),
+                psk_doc["psk_epoch"],
+                psk,
+            )
+            assert alt_ctx != expected_ctx, f"rail cache context did not change for {bad_label}"
         print("PASS  lifecycle SLH records + persisted rail cache context digest")
 
     print("OK: independent Python + OpenSSL interop verification passed")
