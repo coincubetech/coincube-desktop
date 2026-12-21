@@ -1618,6 +1618,7 @@ fn recovery_kit_card<'a>(
 
     // Drift overrides the "complete" state: the action becomes "Update now"
     // and the detail names the stale method(s) (per-method drift, PR 3).
+    let reseal = kit_needs_reseal(status, loading, stale);
     let (detail, primary_label, primary_mode) = kit_detail_action(
         loading,
         stale,
@@ -1625,6 +1626,7 @@ fn recovery_kit_card<'a>(
         &drift,
         imported_state_unknown,
         has_kit,
+        reseal,
         state,
     );
 
@@ -1635,6 +1637,13 @@ fn recovery_kit_card<'a>(
     if drift.any() {
         row = row.line(
             text(localized_copy(drift_warning_line(&drift)))
+                .size(12)
+                .style(coincube_ui::theme::text::warning),
+        );
+    }
+    if reseal {
+        row = row.line(
+            text(CopyText::KitOlderProtectionWarning.get())
                 .size(12)
                 .style(coincube_ui::theme::text::warning),
         );
@@ -2101,6 +2110,15 @@ fn kit_status_word(
     }
 }
 
+/// Whether the card should nudge the owner to re-create a password kit that
+/// Connect reports was sealed under the v1 envelope header (CDSK-79 D7). Only
+/// on a current answer: a stale or loading status cannot start a change, so it
+/// must not ask for one.
+fn kit_needs_reseal(status: Option<&RecoveryKitStatus>, loading: bool, stale: bool) -> bool {
+    !loading && !stale && status.is_some_and(RecoveryKitStatus::needs_reseal)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn kit_detail_action(
     loading: bool,
     stale: bool,
@@ -2108,6 +2126,7 @@ fn kit_detail_action(
     drift: &DescriptorDrift,
     imported_state_unknown: bool,
     has_kit: bool,
+    reseal: bool,
     state: CardState,
 ) -> (Option<String>, &'static str, RecoveryKitMode) {
     let CardState {
@@ -2138,6 +2157,16 @@ fn kit_detail_action(
         )
     } else if status.is_none() || !has_kit {
         (None, primary_label, primary_mode)
+    } else if reseal && primary_mode == RecoveryKitMode::Rotate && primary_label == "Update" {
+        // A complete kit sealed under the old header. Every mode re-seals
+        // every half the Cube holds at the current cost, so a gap's own
+        // action (Add seed / Add descriptor) already upgrades it; only the
+        // plain "Update" is renamed to say what it is for.
+        (
+            Some(subtitle),
+            CopyText::KitRecreate.get(),
+            RecoveryKitMode::Rotate,
+        )
     } else {
         (Some(subtitle), primary_label, primary_mode)
     }
@@ -2799,6 +2828,7 @@ mod tests {
         owner: Option<OwnerSelfRecoverySummary>,
     ) -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit: seed || descriptor,
             has_encrypted_seed: seed,
             has_encrypted_wallet_descriptor: descriptor,
@@ -2821,6 +2851,113 @@ mod tests {
     /// Convenience: card state for a mnemonic-with-vault cube.
     fn mnemonic_vault_state(st: &RecoveryKitStatus) -> CardState {
         recovery_kit_card_state(&backup_overview(Some(st)), true, false, true)
+    }
+
+    // ---- v1 envelope header: nudge to re-create (CDSK-79 D7) ----
+
+    fn with_version(mut st: RecoveryKitStatus, v: Option<u8>) -> RecoveryKitStatus {
+        st.min_envelope_version = v;
+        st
+    }
+
+    /// The label and mode the card's action gets for `st` on a Vault Cube.
+    fn reseal_action(
+        st: &RecoveryKitStatus,
+        loading: bool,
+        stale: bool,
+        drift: DescriptorDrift,
+    ) -> (bool, &'static str, RecoveryKitMode) {
+        let reseal = kit_needs_reseal(Some(st), loading, stale);
+        let (_, label, mode) = kit_detail_action(
+            loading,
+            stale,
+            Some(st),
+            &drift,
+            false,
+            true,
+            reseal,
+            mnemonic_vault_state(st),
+        );
+        (reseal, label, mode)
+    }
+
+    #[test]
+    fn a_complete_v1_kit_offers_to_recreate_it() {
+        let st = with_version(
+            status(true, true, Some("2026-01-01T00:00:00Z"), None),
+            Some(1),
+        );
+        let (reseal, label, mode) = reseal_action(&st, false, false, DescriptorDrift::default());
+        assert!(reseal);
+        assert_eq!(label, "Re-create kit");
+        assert_eq!(mode, RecoveryKitMode::Rotate);
+    }
+
+    #[test]
+    fn a_v2_kit_or_an_unknown_version_keeps_the_plain_update() {
+        for v in [Some(2), Some(3), None] {
+            let st = with_version(status(true, true, None, None), v);
+            let (reseal, label, mode) =
+                reseal_action(&st, false, false, DescriptorDrift::default());
+            assert!(!reseal, "{:?}", v);
+            assert_eq!(label, "Update", "{:?}", v);
+            assert_eq!(mode, RecoveryKitMode::Rotate, "{:?}", v);
+        }
+    }
+
+    #[test]
+    fn a_stale_or_loading_status_does_not_nudge() {
+        let st = with_version(status(true, true, None, None), Some(1));
+        assert!(!kit_needs_reseal(Some(&st), true, false));
+        assert!(!kit_needs_reseal(Some(&st), false, true));
+        assert!(!kit_needs_reseal(None, false, false));
+    }
+
+    #[test]
+    fn a_v1_kit_with_a_gap_keeps_the_gap_action() {
+        // Seed only on a Vault Cube. "Add Wallet Descriptor" re-seals the seed
+        // as well (every mode re-encrypts every half), so it already upgrades
+        // the kit; the warning line is shown, the action is not renamed.
+        let st = with_version(status(true, false, None, None), Some(1));
+        let (reseal, label, mode) = reseal_action(&st, false, false, DescriptorDrift::default());
+        assert!(reseal);
+        assert_eq!(label, "Add Wallet Descriptor");
+        assert_eq!(mode, RecoveryKitMode::AddDescriptor);
+    }
+
+    #[test]
+    fn a_complete_v1_password_kit_with_a_phone_gap_keeps_finish_backing_up() {
+        let st = with_version(
+            status(true, true, None, Some(owner(&["seed"], None))),
+            Some(1),
+        );
+        let (reseal, label, mode) = reseal_action(&st, false, false, DescriptorDrift::default());
+        assert!(reseal);
+        assert_eq!(label, "Finish backing up");
+        assert_eq!(mode, RecoveryKitMode::Rotate);
+    }
+
+    #[test]
+    fn drift_outranks_the_recreate_label() {
+        let st = with_version(status(true, true, None, None), Some(1));
+        let drift = DescriptorDrift {
+            password: true,
+            keychain: false,
+        };
+        let (reseal, label, mode) = reseal_action(&st, false, false, drift);
+        assert!(reseal);
+        assert_eq!(label, "Update now");
+        assert_eq!(mode, RecoveryKitMode::Rotate);
+    }
+
+    #[test]
+    fn recreate_copy_has_spanish() {
+        use coincube_ui::locale::{render_in, Language};
+        for t in [CopyText::KitRecreate, CopyText::KitOlderProtectionWarning] {
+            let en = render_in(Language::English, || t.get());
+            let es = render_in(Language::Spanish, || t.get());
+            assert_ne!(en, es);
+        }
     }
 
     // ---- what's *in* the backup, not just which method protects it ----
@@ -2881,6 +3018,7 @@ mod tests {
             BackupContents::Nothing
         );
         let bare = RecoveryKitStatus {
+            min_envelope_version: None,
             owner_self: Some(OwnerSelfRecoverySummary {
                 has_recipient: true,
                 tier: "full_cube".into(),

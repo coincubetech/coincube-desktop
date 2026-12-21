@@ -3781,6 +3781,7 @@ mod tests {
         has_encrypted_wallet_descriptor: bool,
     ) -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit,
             has_encrypted_seed,
             has_encrypted_wallet_descriptor,
@@ -4960,6 +4961,7 @@ mod node_management_chain_tests {
             network: "mainnet".into(),
             status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
                 crate::services::coincube::RecoveryKitStatus {
+                    min_envelope_version: None,
                     has_recovery_kit: true,
                     has_encrypted_seed: true,
                     has_encrypted_wallet_descriptor: true,
@@ -5189,6 +5191,7 @@ mod node_management_chain_tests {
             network: "mainnet".into(),
             status: crate::installer::step::recovery_kit_restore::KitStatusProbe::Loaded(
                 crate::services::coincube::RecoveryKitStatus {
+                    min_envelope_version: None,
                     has_recovery_kit: true,
                     has_encrypted_seed: true,
                     has_encrypted_wallet_descriptor: true,

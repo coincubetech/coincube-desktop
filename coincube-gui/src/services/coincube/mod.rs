@@ -3416,6 +3416,45 @@ pub struct RecoveryKitStatus {
     /// ciphertext). `None` when the Cube has never used the envelope path.
     #[serde(default)]
     pub owner_self: Option<OwnerSelfRecoverySummary>,
+    /// Lowest envelope header version among the password kit's halves
+    /// (`services::recovery::envelope`: `1` is Argon2id at about 19 MiB,
+    /// `2` is the seed-file cost of 256 MiB). The server reads it from the
+    /// first byte of each stored envelope, which is plaintext, so the field
+    /// reveals nothing the ciphertext does not.
+    ///
+    /// Proposed field `minEnvelopeVersion` (CDSK-79 D7). `None` when the API
+    /// does not send it yet, sends something that is not a small number, or
+    /// there is no password kit. `None` never nudges.
+    #[serde(default, deserialize_with = "lenient_envelope_version")]
+    pub min_envelope_version: Option<u8>,
+}
+
+impl RecoveryKitStatus {
+    /// Whether the password kit on Connect has a half sealed under a header
+    /// older than the one this client writes, so the card should offer to
+    /// re-create it (CDSK-79 D7). Re-sealing needs the recovery password,
+    /// which the app never keeps, so this can only prompt.
+    ///
+    /// A version newer than this client knows is left alone.
+    pub fn needs_reseal(&self) -> bool {
+        (self.has_encrypted_seed || self.has_encrypted_wallet_descriptor)
+            && self
+                .min_envelope_version
+                .is_some_and(|v| v < crate::services::recovery::ENVELOPE_VERSION_V2)
+    }
+}
+
+/// Reads `minEnvelopeVersion` without letting a bad value fail the whole
+/// status: anything but an integer in `0..=255` becomes `None`.
+fn lenient_envelope_version<'de, D>(d: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| (v <= u64::from(u8::MAX)).then_some(v as u8)))
 }
 
 /// Presence/tier summary of the owner-keychain recovery mode, mirrored from the

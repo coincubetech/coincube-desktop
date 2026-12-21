@@ -1388,6 +1388,7 @@ fn apply_kit_status(
             // 404 — no kit on the server; render card in
             // "Create" state.
             rk.status = Some(RecoveryKitStatus {
+                min_envelope_version: None,
                 has_recovery_kit: false,
                 has_encrypted_seed: false,
                 has_encrypted_wallet_descriptor: false,
@@ -4431,6 +4432,7 @@ mod tests {
 
     fn status_complete() -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit: true,
             has_encrypted_seed: true,
             has_encrypted_wallet_descriptor: true,
@@ -4443,6 +4445,7 @@ mod tests {
 
     fn status_seed_only() -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit: true,
             has_encrypted_seed: true,
             has_encrypted_wallet_descriptor: false,
@@ -4455,6 +4458,7 @@ mod tests {
 
     fn status_absent() -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit: false,
             has_encrypted_seed: false,
             has_encrypted_wallet_descriptor: false,
@@ -4995,6 +4999,7 @@ mod tests {
 
     fn status_nothing() -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             has_recovery_kit: false,
             has_encrypted_seed: false,
             has_encrypted_wallet_descriptor: false,
@@ -6134,6 +6139,7 @@ mod tests {
 
     fn status_both_modes() -> RecoveryKitStatus {
         RecoveryKitStatus {
+            min_envelope_version: None,
             owner_self: Some(OwnerSelfRecoverySummary {
                 has_recipient: true,
                 tier: "full_cube".into(),
@@ -6204,6 +6210,95 @@ mod tests {
         let path = DerivationPath::from_str("m/48'/0'/0'/2'").unwrap();
         let account = master.derive_priv(&secp, &path).unwrap();
         Xpub::from_priv(&secp, &account).to_string()
+    }
+
+    /// CDSK-79 D7: re-creating a kit that Connect reports as v1 goes through
+    /// the ordinary upload, which must replace **both** halves with version-2
+    /// envelopes at the seed-file cost, bound to the Cube, and openable with
+    /// the password the owner entered. Nothing of the old kit is read.
+    #[tokio::test]
+    async fn recreating_a_v1_kit_uploads_v2_envelopes_for_both_halves() {
+        use base64::Engine;
+        use std::sync::{Mutex, OnceLock};
+
+        static BODY: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+        BODY.get_or_init(|| Mutex::new(None));
+
+        let server = MockServer::start();
+        let put = server.mock(|when, then| {
+            when.method(MockMethod::PUT)
+                .path("/api/v1/connect/cubes/42/recovery-kit")
+                .matches(|req| {
+                    *BODY.get().unwrap().lock().unwrap() = req.body.clone();
+                    true
+                });
+            then.status(200).json_body(json!({
+                "success": true,
+                "data": {
+                    "id": 5,
+                    "cubeId": 42,
+                    "encryptedCubeSeed": "S",
+                    "encryptedWalletDescriptor": "D",
+                    "encryptionScheme": "aes-256-gcm",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-12-21T00:00:00Z"
+                }
+            }));
+        });
+
+        let password = Zeroizing::new("correct horse battery staple 2026".to_string());
+        let outcome = encrypt_and_upload_wallet(
+            CoincubeClient::for_test(server.base_url()),
+            42,
+            mnemonic_some(),
+            descriptor_some().map(|mut blob| {
+                blob.cube.network = "mainnet".into();
+                RecoveredWalletBlob::Vault(blob)
+            }),
+            None,
+            SeedBlobCube {
+                network: "mainnet".into(),
+                ..phone_seal_cube_meta()
+            },
+            password.clone(),
+        )
+        .await
+        .expect("re-creating the kit should upload");
+        put.assert();
+        assert!(outcome.now_has_seed && outcome.now_has_descriptor);
+
+        let body = BODY
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .take()
+            .expect("PUT body");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for field in ["encryptedCubeSeed", "encryptedWalletDescriptor"] {
+            let envelope = body[field]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} sent", field));
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(envelope)
+                .unwrap();
+            assert_eq!(raw[0], recovery::ENVELOPE_VERSION_V2, "{} header", field);
+            assert_eq!(raw[1], recovery::KDF_ID_ARGON2ID_V1, "{} kdf", field);
+            assert_eq!(
+                u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]),
+                KdfParams::SEED.memory_kib,
+                "{} memory",
+                field
+            );
+            assert_eq!(
+                (raw[6], raw[7]),
+                (KdfParams::SEED.t_cost, KdfParams::SEED.p_cost),
+                "{} t/p",
+                field
+            );
+            recovery::decrypt(envelope, &password, "42")
+                .unwrap_or_else(|e| panic!("{} opens with the entered password: {}", field, e));
+        }
     }
 
     /// End-to-end regression for PR #354: a Full-Cube phone key can protect a
@@ -6846,6 +6941,7 @@ mod connect_slot_tests {
             created_at: None,
             updated_at: None,
             owner_self: None,
+            min_envelope_version: None,
         }
     }
 
@@ -6858,6 +6954,7 @@ mod connect_slot_tests {
             created_at: Some("2026-12-01T00:00:00Z".into()),
             updated_at: Some("2026-12-01T00:00:00Z".into()),
             owner_self: None,
+            min_envelope_version: None,
         }
     }
 

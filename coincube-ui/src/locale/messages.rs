@@ -238,6 +238,9 @@ catalog! {
     KitBadgeFull => ("Full", "Completo"),
     KitBadgePartial => ("Partial", "Parcial"),
     KitBadgeNone => ("No kit", "Sin kit"),
+    // A Connect kit sealed under the v1 envelope header (CDSK-79 D7).
+    KitOlderProtectionWarning => ("⚠ This Recovery Kit uses an older, weaker password protection. Re-create it to upgrade: enter your recovery password again, or choose a new one.", "⚠ Este Kit de recuperación usa una protección con contraseña más antigua y débil. Vuelve a crearlo para mejorarla: escribe otra vez tu contraseña de recuperación o elige una nueva."),
+    KitRecreate => ("Re-create kit", "Volver a crear el kit"),
     KitBadgeNotChecked => ("Not checked", "Sin comprobar"),
     KitBadgeSettingsTip => ("Full: the kit holds the master seed and the Vault descriptor. Partial: it holds the master seed only.", "Completo: el kit contiene la semilla maestra y el descriptor del Vault. Parcial: contiene solo la semilla maestra."),
     KitBadgeLauncherTip => ("Full: master seed and Vault descriptor. Partial: master seed only. No kit: nothing to restore this Cube from yet.", "Completo: semilla maestra y descriptor del Vault. Parcial: solo la semilla maestra. Sin kit: aún no hay nada con qué restaurar este Cube."),
