@@ -620,7 +620,7 @@ impl DefineSpend {
                         daemon
                             .create_recovery(address, &inputs, feerate_vb, Some(timelock))
                             .await
-                            .map(|psbt| (psbt, vec![]))
+                            .map(|res| (res.psbt, res.warnings))
                             .map_err(Error::from)
                     } else {
                         daemon
@@ -1076,10 +1076,9 @@ impl DefineSpend {
                     daemon
                         .create_recovery(max_address.clone(), &outpoints, feerate_vb, Some(reco_tl))
                         .await
-                        // Map the PSBT to `CreateSpendResult`. We only need the PSBT below.
-                        .map(|psbt| CreateSpendResult::Success {
-                            psbt,
-                            warnings: vec![],
+                        .map(|res| CreateSpendResult::Success {
+                            psbt: res.psbt,
+                            warnings: res.warnings,
                         })
                         .map_err(|e| e.into())
                 } else if fold_remainder {
@@ -4662,5 +4661,92 @@ mod tests {
             assert!(!fiat.valid, "{:?}", chain);
             assert_eq!(fiat.warning, Some(warning), "{chain:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn recovery_prepare_and_redraft_propagate_daemon_warnings() {
+        use coincubed::commands::CreateRecoveryResult;
+        use iced::futures::StreamExt;
+        use serde_json::json;
+
+        let warning =
+            "Some remaining coins on the same exposed script will stay vulnerable.".to_string();
+        let mut state = branta_form();
+        state.recovery_timelock = Some(10);
+        state.send_max_to_recipient = Some(0);
+        state.recipients[0].is_recovery = true;
+        state.recipients[0].update(
+            Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
+            BitcoinDisplayUnit::Sats,
+            view::CreateSpendMessage::RecipientEdited(0, "address", MAINNET_ADDR.into()),
+        );
+        state.recipients[0].update(
+            Network::Bitcoin,
+            crate::chain::ChainId::Bitcoin,
+            BitcoinDisplayUnit::Sats,
+            view::CreateSpendMessage::RecipientEdited(0, "amount", "49000".into()),
+        );
+        let recipient = state.recipients[0].destination().unwrap();
+        let outpoint = state.coins[0].0.outpoint;
+        let mut psbt = prepared_outputs(&[49_000]);
+        psbt.unsigned_tx.output[0].script_pubkey =
+            recipient.clone().assume_checked().script_pubkey();
+        let response = serde_json::to_value(CreateRecoveryResult {
+            psbt,
+            warnings: vec![warning.clone()],
+        })
+        .unwrap();
+        let req = json!({
+            "method": "createrecovery",
+            "params": {
+                "address": recipient,
+                "outpoints": [outpoint],
+                "feerate": 2,
+                "timelock": 10,
+            }
+        });
+        let daemon = Arc::new(crate::daemon::client::Coincubed::new(
+            crate::utils::mock::Daemon::new(vec![
+                (Some(req.clone()), Ok(response.clone())),
+                (Some(req), Ok(response)),
+            ])
+            .run(),
+        ));
+
+        let mut redraft_stream =
+            iced_runtime::task::into_stream(state.run_redraft(daemon.clone(), 1)).unwrap();
+        let Some(iced_runtime::Action::Output(Message::RedraftResult {
+            result: Ok(CreateSpendResult::Success { warnings, .. }),
+            ..
+        })) = redraft_stream.next().await
+        else {
+            panic!("expected successful recovery redraft");
+        };
+        assert_eq!(warnings, vec![warning.clone()]);
+
+        state.draft_pending = false;
+        state.check_valid();
+        let mut prepare_stream =
+            iced_runtime::task::into_stream(state.prepare_spend(daemon.clone())).unwrap();
+        let Some(iced_runtime::Action::Output(Message::VaultSpendPrepared {
+            generation,
+            result: Ok((psbt, warnings)),
+            identities,
+        })) = prepare_stream.next().await
+        else {
+            panic!("expected prepared recovery spend");
+        };
+        assert_eq!(warnings, vec![warning.clone()]);
+        let _ = state.update(
+            daemon,
+            &Cache::default(),
+            Message::VaultSpendPrepared {
+                generation,
+                result: Ok((psbt, warnings)),
+                identities,
+            },
+        );
+        assert_eq!(state.generated.as_ref().unwrap().1, vec![warning]);
     }
 }

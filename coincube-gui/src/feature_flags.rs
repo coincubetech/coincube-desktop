@@ -167,8 +167,8 @@ pub const RECOVER_VAULT_ENABLED: bool = is_truthy(option_env!("COINCUBE_ENABLE_R
 
 /// Enable quantum-hardening UX and spend behaviors in QA builds only.
 /// Defaults to false; existing Vault import, restore and spending remain available.
-pub const QUANTUM_HARDENING_ENABLED: bool =
-    is_truthy(option_env!("COINCUBE_ENABLE_QUANTUM_HARDENING"));
+/// Re-exported from `coincube-core` so GUI, daemon and core always agree.
+pub const QUANTUM_HARDENING_ENABLED: bool = coincube_core::spend::QUANTUM_HARDENING_ENABLED;
 
 /// Developer override for Cube → Settings → AI access (local MCP).
 ///

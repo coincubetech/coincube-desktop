@@ -12,7 +12,7 @@
 //! history is known to be complete, it is [`ExposureStatus::IncompleteHistory`], never a clean
 //! "nothing exposed".
 
-use crate::database::{Coin, DatabaseConnection};
+use crate::database::{Coin, DatabaseConnection, ExposureSnapshot};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -248,11 +248,11 @@ pub fn record_exposures(
     secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
 ) -> Result<(), String> {
     let known_scripts: HashSet<ScriptBuf> = db_conn
-        .exposed_scripts()
+        .exposed_scripts()?
         .into_iter()
         .map(|row| row.script_pubkey)
         .collect();
-    let mut known_pubkeys = db_conn.exposed_pubkeys();
+    let mut known_pubkeys = db_conn.exposed_pubkeys()?;
     let new: Vec<ScriptExposure> = exposures
         .into_iter()
         .filter(|exposure| {
@@ -269,81 +269,85 @@ pub fn record_exposures(
             .iter()
             .any(|pk| !known_pubkeys.contains_key(pk))
     });
-    if !new.is_empty() {
-        db_conn.record_exposures(&new)?;
-        for exposure in &new {
-            for pk in &exposure.pubkeys {
-                known_pubkeys
-                    .entry(*pk)
-                    .or_insert(exposure.first_exposed_txid);
+    // Fold newly disclosed keys in memory before writing anything so direct
+    // disclosures and overlapping sibling-script rows commit atomically in
+    // one database transaction. A write failure therefore leaves no partial
+    // key rows that would prevent propagation on retry (Inline #13 / Arch #3).
+    for exposure in &new {
+        for pk in &exposure.pubkeys {
+            known_pubkeys
+                .entry(*pk)
+                .or_insert(exposure.first_exposed_txid);
+        }
+    }
+    let mut to_write = new;
+    if !known_pubkeys.is_empty() {
+        // Overlap propagation. A newly disclosed key can be in any script we know; otherwise only
+        // the new deposits need checking against the keys disclosed before.
+        let mut candidates: Vec<Coin> = extra_coins.to_vec();
+        if discloses_new_keys {
+            candidates.extend(db_conn.coins(&[], &[]).into_values());
+        }
+        if !candidates.is_empty() {
+            let mut ledgered: HashSet<ScriptBuf> = known_scripts;
+            ledgered.extend(
+                to_write
+                    .iter()
+                    .map(|exposure| exposure.script_pubkey.clone()),
+            );
+            let mut seen = HashSet::new();
+            let mut shared = Vec::new();
+            for coin in candidates {
+                if !seen.insert((coin.derivation_index, coin.is_change)) {
+                    continue;
+                }
+                // A coin the descriptor cannot derive (for example a hardened index) is not one of the
+                // wallet's scripts, so it cannot share their keys as far as we can tell. Skipping it keeps
+                // one bad coin from refusing every broadcast and stopping the poller; the status stays
+                // fail-closed because `exposure_status` refuses to compute while such a coin is unspent.
+                let derived =
+                    match derive_coin_script(descs, coin.derivation_index, coin.is_change, secp) {
+                        Ok(derived) => derived,
+                        Err(e) => {
+                            log::warn!(
+                                "Skipping coin {} in the shared public-key check: {}",
+                                coin.outpoint,
+                                e
+                            );
+                            continue;
+                        }
+                    };
+                if ledgered.contains(&derived.script_pubkey) {
+                    continue;
+                }
+                if let Some(txid) = derived
+                    .pubkeys
+                    .iter()
+                    .find_map(|pk| known_pubkeys.get(pk).copied())
+                {
+                    ledgered.insert(derived.script_pubkey.clone());
+                    shared.push(ScriptExposure {
+                        script_pubkey: derived.script_pubkey,
+                        derivation_index: coin.derivation_index,
+                        is_change: coin.is_change,
+                        first_exposed_txid: txid,
+                        source: ExposureSource::SharedPubkey,
+                        // Recorded already in `to_write` or the ledger; repeating them adds nothing.
+                        pubkeys: Vec::new(),
+                    });
+                }
             }
+            to_write.extend(shared);
         }
     }
-    if known_pubkeys.is_empty() {
-        return Ok(());
-    }
-
-    // Overlap propagation. A newly disclosed key can be in any script we know; otherwise only
-    // the new deposits need checking against the keys disclosed before.
-    let mut candidates: Vec<Coin> = extra_coins.to_vec();
-    if discloses_new_keys {
-        candidates.extend(db_conn.coins(&[], &[]).into_values());
-    }
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let mut ledgered: HashSet<ScriptBuf> = known_scripts;
-    ledgered.extend(new.iter().map(|exposure| exposure.script_pubkey.clone()));
-    let mut seen = HashSet::new();
-    let mut shared = Vec::new();
-    for coin in candidates {
-        if !seen.insert((coin.derivation_index, coin.is_change)) {
-            continue;
-        }
-        // A coin the descriptor cannot derive (for example a hardened index) is not one of the
-        // wallet's scripts, so it cannot share their keys as far as we can tell. Skipping it keeps
-        // one bad coin from refusing every broadcast and stopping the poller; the status stays
-        // fail-closed because `exposure_status` refuses to compute while such a coin is unspent.
-        let derived = match derive_coin_script(descs, coin.derivation_index, coin.is_change, secp) {
-            Ok(derived) => derived,
-            Err(e) => {
-                log::warn!(
-                    "Skipping coin {} in the shared public-key check: {}",
-                    coin.outpoint,
-                    e
-                );
-                continue;
-            }
-        };
-        if ledgered.contains(&derived.script_pubkey) {
-            continue;
-        }
-        if let Some(txid) = derived
-            .pubkeys
-            .iter()
-            .find_map(|pk| known_pubkeys.get(pk).copied())
-        {
-            ledgered.insert(derived.script_pubkey.clone());
-            shared.push(ScriptExposure {
-                script_pubkey: derived.script_pubkey,
-                derivation_index: coin.derivation_index,
-                is_change: coin.is_change,
-                first_exposed_txid: txid,
-                source: ExposureSource::SharedPubkey,
-                // Recorded already; repeating them here adds nothing.
-                pubkeys: Vec::new(),
-            });
-        }
-    }
-    if !shared.is_empty() {
-        db_conn.record_exposures(&shared)?;
+    if !to_write.is_empty() {
+        db_conn.record_exposures(&to_write)?;
     }
     Ok(())
 }
 
-/// Why the history behind the ledger is not known to be complete, if it is not.
-pub fn incomplete_history_reason(db_conn: &mut Box<dyn DatabaseConnection>) -> Option<String> {
-    match db_conn.exposure_scan() {
+fn incomplete_history_reason_from_snapshot(snapshot: &ExposureSnapshot) -> Option<String> {
+    match snapshot.scan {
         None => return Some("the exposure ledger is not available".into()),
         Some(scan) if !scan.backfill_complete => {
             return Some(format!(
@@ -353,19 +357,26 @@ pub fn incomplete_history_reason(db_conn: &mut Box<dyn DatabaseConnection>) -> O
         }
         Some(_) => {}
     }
-    let wallet = db_conn.wallet();
-    if wallet.rescan_timestamp.is_some() {
+    if snapshot.rescan_timestamp.is_some() {
         return Some("a rescan of the wallet's history is pending".into());
     }
-    if wallet.last_poll_timestamp.is_none() {
+    if snapshot.last_poll_timestamp.is_none() {
         return Some("the wallet has not completed a sync yet".into());
     }
-    if let Some(history) = db_conn.imported_history() {
+    if let Some(history) = &snapshot.imported_history {
         if !history.history_complete {
             return Some("the imported wallet's historical scan is incomplete".into());
         }
     }
     None
+}
+
+/// Why the history behind the ledger is not known to be complete, if it is not.
+pub fn incomplete_history_reason(db_conn: &mut Box<dyn DatabaseConnection>) -> Option<String> {
+    match db_conn.exposure_snapshot() {
+        Ok(snapshot) => incomplete_history_reason_from_snapshot(&snapshot),
+        Err(e) => Some(format!("reading the exposure ledger failed: {}", e)),
+    }
 }
 
 /// Compute the wallet's exposure status from the ledger.
@@ -378,22 +389,23 @@ pub fn exposure_status(
     descs: &[Descriptor<DescriptorPublicKey>],
     secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
 ) -> Result<ExposureStatus, String> {
-    if let Some(reason) = incomplete_history_reason(db_conn) {
+    let snapshot = db_conn.exposure_snapshot()?;
+    if let Some(reason) = incomplete_history_reason_from_snapshot(&snapshot) {
         log::debug!("Exposure status unavailable: {}", reason);
         return Ok(ExposureStatus::IncompleteHistory);
     }
-    let rows: HashMap<ScriptBuf, ExposedScript> = db_conn
-        .exposed_scripts()
+    let rows: HashMap<ScriptBuf, ExposedScript> = snapshot
+        .exposed_scripts
         .into_iter()
         .map(|row| (row.script_pubkey.clone(), row))
         .collect();
-    let pubkeys = db_conn.exposed_pubkeys();
+    let pubkeys = snapshot.exposed_pubkeys;
 
     let mut amount_sat: u64 = 0;
     let mut coin_count: u64 = 0;
     let mut scripts: BTreeMap<(bool, u32, ScriptBuf), ExposedScriptInfo> = BTreeMap::new();
-    let mut coins: Vec<Coin> = db_conn
-        .coins(&[], &[])
+    let mut coins: Vec<Coin> = snapshot
+        .coins
         .into_values()
         .filter(|coin| coin.spend_block.is_none())
         .collect();
@@ -604,7 +616,7 @@ mod tests {
         }
 
         fn rows(&self) -> Vec<ExposedScript> {
-            self.conn().exposed_scripts()
+            self.conn().exposed_scripts().unwrap()
         }
 
         fn status(&self) -> ExposureStatus {
@@ -659,7 +671,7 @@ mod tests {
         assert_eq!(marked.first_exposed_txid, tx.compute_txid());
         assert_eq!(marked.derivation_index, bip32::ChildNumber::from(3));
         assert!(marked.is_change);
-        let pubkeys = w.conn().exposed_pubkeys();
+        let pubkeys = w.conn().exposed_pubkeys().unwrap();
         assert!(shared.iter().all(|pk| pubkeys.contains_key(pk)));
 
         // The untouched coin on the overlapping script is at risk.
@@ -821,7 +833,7 @@ mod tests {
         let tx = w.spending(&[coin], 3);
         w.disclose(&[coin], &tx, ExposureSource::MempoolSpend);
         let rows = w.rows();
-        let pubkeys = w.conn().exposed_pubkeys();
+        let pubkeys = w.conn().exposed_pubkeys().unwrap();
         let status = w.status();
         assert_eq!(rows.len(), 2);
 
@@ -850,7 +862,7 @@ mod tests {
             secp,
         };
         assert_eq!(w.rows(), rows);
-        assert_eq!(w.conn().exposed_pubkeys(), pubkeys);
+        assert_eq!(w.conn().exposed_pubkeys().unwrap(), pubkeys);
         assert_eq!(w.status(), status);
         w.done();
     }
@@ -928,5 +940,77 @@ mod tests {
             );
         }
         assert_eq!(ExposureSource::from_db_str("other"), None);
+    }
+
+    /// PR #438 Inline #13 / Arch #3: direct disclosures and overlapping
+    /// sibling-script rows must be committed in one atomic database write.
+    /// A failed write must leave no partial pubkey rows so retry propagates
+    /// both direct and shared-pubkey scripts.
+    #[test]
+    fn record_exposures_is_atomic_across_direct_and_shared_scripts() {
+        let w = wallet(shared_key_branches());
+        let spent = w.deposit(0, false, 10_000, 1);
+        let sibling = w.deposit(3, true, 20_000, 2);
+        let tx = w.spending(&[spent], 3);
+        let exp = spend_exposure(
+            &w.descs,
+            &spent,
+            tx.compute_txid(),
+            ExposureSource::MempoolSpend,
+            &w.secp,
+        )
+        .unwrap();
+
+        // Fail when inserting the second script row (the overlapping sibling).
+        rusqlite::Connection::open(&w.db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_shared_row BEFORE INSERT ON exposed_scripts
+                 WHEN NEW.exposure_source = 'shared_pubkey'
+                 BEGIN SELECT RAISE(ABORT, 'simulated partial write'); END;",
+            )
+            .unwrap();
+
+        let err = record_exposures(&mut w.conn(), &w.descs, vec![exp.clone()], &[], &w.secp);
+        assert!(err.is_err());
+        assert!(w.rows().is_empty(), "direct row must roll back too");
+        assert!(
+            w.conn().exposed_pubkeys().unwrap().is_empty(),
+            "pubkey rows must roll back too"
+        );
+
+        rusqlite::Connection::open(&w.db_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_shared_row")
+            .unwrap();
+        record_exposures(&mut w.conn(), &w.descs, vec![exp], &[], &w.secp).unwrap();
+        let rows = w.rows();
+        assert_eq!(rows.len(), 2, "{:?}", rows);
+        assert!(rows
+            .iter()
+            .any(|row| row.script_pubkey == w.script(3, true).script_pubkey
+                && row.source == ExposureSource::SharedPubkey));
+        let mut conn = w.conn();
+        conn.spend_coins(&[(spent.outpoint, tx.compute_txid())]);
+        conn.confirm_spend(&[(spent.outpoint, tx.compute_txid(), 60, 1_700_000_000)]);
+        assert_eq!(
+            exposed_amount(&w.status()),
+            Some((sibling.amount.to_sat(), 1))
+        );
+        w.done();
+    }
+
+    /// PR #438 Additional #1 / Inline #14: ledger read failures return Err
+    /// instead of panicking or reporting Clean.
+    #[test]
+    fn exposure_status_propagates_ledger_read_error() {
+        let w = wallet(vault_branches());
+        rusqlite::Connection::open(&w.db_path)
+            .unwrap()
+            .execute_batch("DROP TABLE exposed_scripts;")
+            .unwrap();
+        let err = exposure_status(&mut w.conn(), &w.descs, &w.secp).unwrap_err();
+        assert!(err.contains("exposed_scripts"), "{}", err);
+        w.done();
     }
 }
