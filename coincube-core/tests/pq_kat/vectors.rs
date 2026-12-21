@@ -459,6 +459,15 @@ fn envelope_negatives(
     use env::Reject::*;
     let o = header_offsets(header);
     let ct_len_at = o.e_len + m_len;
+    // Another purpose the suite assigns: a descriptor where a PSBT is
+    // sealed and a request PSBT otherwise; a descriptor where an xpub is
+    // sealed and an xpub otherwise.
+    let other_purpose = match header.purpose {
+        0x10 => 0x12,
+        0x11 | 0x12 => 0x10,
+        0x01 => 0x02,
+        _ => 0x01,
+    };
     let n = |name: &str, splices: Vec<Value>, expected| {
         negative(
             &format!("{target}_{name}"),
@@ -511,6 +520,16 @@ fn envelope_negatives(
             "purpose_unassigned",
             vec![splice(o.purpose, 1, &[0x7f])],
             PurposeInvalid,
+        ),
+        // The intact, authentic envelope, read by a caller that expects
+        // another purpose of the same suite (section 5.2: PSBT/descriptor
+        // substitution fails authentication).
+        negative(
+            &format!("{target}_expected_purpose_other"),
+            target,
+            vec![],
+            json!({ "purpose": hex(&[other_purpose]) }),
+            AuthFailed,
         ),
         n(
             "network_code_unassigned",
@@ -2170,8 +2189,8 @@ pub fn build() -> Value {
             "bundle": "bundle = LP(b) || slh_sig || LP(ec_sig) || LP(kem_public_key); only its length and SHA-512 are stored.",
             "blob": "blob = unsigned_blob || slh_sig; only its length and SHA-512 are stored. Signed capability record CS = c || slh_sig.",
             "lifecycle_records": "recovery request = r || slh_sig, with slh_sig = SLH.Sign(requester, r). manifest = record || slh_sig, with slh_sig = SLH.Sign(owner, record). rotation = message || old_slh_sig || new_slh_sig, both over the message; the spec fixes the message, this concatenation is a fixture framing. Each record starts with its own label, so nothing is prepended before signing.",
-            "negative": "Each negative case names a target, applies its splices in order (at offset, delete N bytes, then insert), overrides the named verifier context fields, and must be rejected. Splices are never re-signed. Targets: an envelope blob by name; binding.<party> (the bundle); negotiation.<name> (the record chosen by context.record); recovery.request, manifest.<name> and rotation (the complete signed record); restore.<party> (regenerating that party's keys from context instead of its recorded derivation inputs).",
-            "expected": "expected is the class reported by the reference reader, whose check order is: size and encoding, scheme agreement, role/purpose, pinned context, SLH signature, replay, revision chain, AES-GCM (envelopes); presence, encoding, agreement, mutual support, pins, freshness, signatures (negotiations); encoding, roles, pinned context, signature, then state (lifecycle records). Another implementation must reject every case; its class may differ where it orders checks differently. QH_* names are from spec section 7.2, the rest are harness labels. Externally, AUTH_FAILED cases must stay indistinguishable.",
+            "negative": "Each negative case names a target, applies its splices in order (at offset, delete N bytes, then insert), overrides the named verifier context fields, and must be rejected. An envelope's context starts as the pinned state that opens it, including its own purpose as the one the caller expects; context.purpose makes the caller expect another one. Splices are never re-signed. Targets: an envelope blob by name; binding.<party> (the bundle); negotiation.<name> (the record chosen by context.record); recovery.request, manifest.<name> and rotation (the complete signed record); restore.<party> (regenerating that party's keys from context instead of its recorded derivation inputs).",
+            "expected": "expected is the class reported by the reference reader, whose check order is: size and encoding, scheme agreement, role/purpose, pinned context (network, cube, the purpose the caller expects, subjects, bindings, recipient epoch, request ID, T), SLH signature, replay, revision chain, AES-GCM (envelopes); presence, encoding, agreement, mutual support, pins, freshness, signatures (negotiations); encoding, roles, pinned context, signature, then state (lifecycle records). Another implementation must reject every case; its class may differ where it orders checks differently. QH_* names are from spec section 7.2, the rest are harness labels. Externally, AUTH_FAILED cases must stay indistinguishable.",
             "state": "accepted = { revision, blob } is the highest revision of a durable object a reader has persisted, named by envelope. A higher revision must be accepted.revision + 1 and carry H(accepted blob) as previous_envelope_hash (else CHAIN_INVALID); the accepted blob itself may be read or committed again; a lower revision is ROLLBACK unless the read is explicitly historical.",
         },
         "known_gaps": [

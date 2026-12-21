@@ -201,6 +201,7 @@ fn open_inputs(doc: &Value, name: &str, recipient: Option<&str>) -> (Vec<u8>, Op
         outer_scheme_id,
         network: bytes(doc, "/inputs/network"),
         cube_id: number(doc, "/inputs/cube_id"),
+        purpose: u8::from_be_bytes(array(doc, &format!("{base}/purpose"))),
         sender_subject_id: text(doc, &format!("/parties/{sender}/subject_id")).into(),
         sender_binding_id: pinned_binding(doc, sender).1,
         sender_role: party_number(sender, "role") as u8,
@@ -389,6 +390,7 @@ fn run_envelope_negative(doc: &Value, case: &Value) -> Result<(), Reject> {
     for (key, value) in overrides(case, &["recipient"]) {
         match (key, &mut ctx.secrets) {
             ("outer_scheme_id", _) => ctx.outer_scheme_id = u32::from_be_bytes(value_bytes(value)),
+            ("purpose", _) => ctx.purpose = u8::from_be_bytes(value_bytes(value)),
             ("last_sequence", _) => ctx.last_sequence = value_u64(value),
             ("sender_role", _) => ctx.sender_role = value_u64(value) as u8,
             ("recipient_role", _) => ctx.recipient_role = value_u64(value) as u8,
@@ -1035,6 +1037,21 @@ fn pq_kat_negative_vectors_are_rejected() {
             Err(text(case, "/expected")),
             "negative vector {name}"
         );
+    }
+    // Every envelope is refused, intact, by a caller expecting another
+    // purpose (section 5.2), and that refusal is an authentication failure.
+    for target in ["rail_request", "custody_xpub", "recovery_return"] {
+        let name = format!("{target}_expected_purpose_other");
+        let case = cases
+            .iter()
+            .find(|case| text(case, "/name") == name)
+            .unwrap_or_else(|| panic!("no negative vector {}", name));
+        assert_eq!(at(case, "/splices").as_array().map(Vec::len), Some(0));
+        assert_ne!(
+            text(case, "/context/purpose"),
+            text(&doc, &format!("/{target}/purpose"))
+        );
+        assert_eq!(text(case, "/expected"), Reject::AuthFailed.code());
     }
     // Every lifecycle record and state rule has negative coverage.
     for prefix in [

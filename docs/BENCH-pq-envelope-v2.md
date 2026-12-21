@@ -40,7 +40,7 @@ cargo test -p coincube-core --features pq-kat pq_kat
 
 That command reads the file as a consumer would. It regenerates each
 `mceliece8192128` key pair from its recorded delta, verifies every positive and
-lifecycle vector, and requires each of the 258 negative vectors, 17 REST shape
+lifecycle vector, and requires each of the 261 negative vectors, 17 REST shape
 cases and 18 flag cases to give its recorded result. It takes about half a
 minute unoptimized. To also rebuild the whole file from the fixed synthetic
 inputs (23 deterministic SLH-DSA signatures, four McEliece key generations) and
@@ -68,7 +68,7 @@ cargo test -p coincube-core --features pq-kat --release pq_kat -- --include-igno
 | Rollback: flags off keep reads and stop writes; an older revision or manifest chain is refused (7.1, 7.2, 8) | `lifecycle.flag_rollback`, `negative` |
 | Historical restore from the seed and the public backup (3.2, 6.1, 8) | `lifecycle.historical_restore`, `negative` (`restore_*`) |
 | REST v2 shape rules (2.1) | `rest.cases` |
-| Rejections: scheme, purpose, role, lengths, IDs, pins, replay, forged or absent capabilities, mixed fields, wrong KEM key, chain and state | `negative` |
+| Rejections: scheme, purpose, a purpose other than the one the caller expects (5.2), role, lengths, IDs, pins, replay, forged or absent capabilities, mixed fields, wrong KEM key, chain and state | `negative` |
 
 How the McEliece values can be reproduced by another implementation: the file
 gives each 32-byte `delta`, how many seeds the specification's retry sequence

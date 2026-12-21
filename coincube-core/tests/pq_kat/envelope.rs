@@ -1013,6 +1013,10 @@ pub struct OpenContext {
     pub outer_scheme_id: u32,
     pub network: Vec<u8>,
     pub cube_id: u64,
+    /// The one purpose the caller expects at this point of its flow (a
+    /// request PSBT, a response, a descriptor, ...). An authentic envelope of
+    /// any other purpose is a substitution and fails authentication.
+    pub purpose: u8,
     pub sender_subject_id: Vec<u8>,
     pub sender_binding_id: Hash,
     pub sender_role: u8,
@@ -1085,6 +1089,7 @@ pub fn open(blob: &[u8], ctx: &OpenContext) -> Result<Vec<u8>, Reject> {
 
     let pinned = header.network == ctx.network
         && header.cube_id == ctx.cube_id
+        && header.purpose == ctx.purpose
         && header.sender_subject_id == ctx.sender_subject_id
         && header.recipient_subject_id == ctx.recipient_subject_id
         && header.sender_binding_id == ctx.sender_binding_id

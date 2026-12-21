@@ -3,10 +3,10 @@
     "blob": "blob = unsigned_blob || slh_sig; only its length and SHA-512 are stored. Signed capability record CS = c || slh_sig.",
     "bundle": "bundle = LP(b) || slh_sig || LP(ec_sig) || LP(kem_public_key); only its length and SHA-512 are stored.",
     "encoding": "Byte strings are lowercase hex. Integers are JSON numbers. Subject and request IDs are ASCII text.",
-    "expected": "expected is the class reported by the reference reader, whose check order is: size and encoding, scheme agreement, role/purpose, pinned context, SLH signature, replay, revision chain, AES-GCM (envelopes); presence, encoding, agreement, mutual support, pins, freshness, signatures (negotiations); encoding, roles, pinned context, signature, then state (lifecycle records). Another implementation must reject every case; its class may differ where it orders checks differently. QH_* names are from spec section 7.2, the rest are harness labels. Externally, AUTH_FAILED cases must stay indistinguishable.",
+    "expected": "expected is the class reported by the reference reader, whose check order is: size and encoding, scheme agreement, role/purpose, pinned context (network, cube, the purpose the caller expects, subjects, bindings, recipient epoch, request ID, T), SLH signature, replay, revision chain, AES-GCM (envelopes); presence, encoding, agreement, mutual support, pins, freshness, signatures (negotiations); encoding, roles, pinned context, signature, then state (lifecycle records). Another implementation must reject every case; its class may differ where it orders checks differently. QH_* names are from spec section 7.2, the rest are harness labels. Externally, AUTH_FAILED cases must stay indistinguishable.",
     "lifecycle_records": "recovery request = r || slh_sig, with slh_sig = SLH.Sign(requester, r). manifest = record || slh_sig, with slh_sig = SLH.Sign(owner, record). rotation = message || old_slh_sig || new_slh_sig, both over the message; the spec fixes the message, this concatenation is a fixture framing. Each record starts with its own label, so nothing is prepended before signing.",
     "mceliece": "Classic McEliece mceliece8192128, specification of 2022-10-23 (ciphertext = syndrome, 208 bytes). (public_key, secret_key) = SeededKeyGen(kem.delta) with the specification's own retry sequence: kem.keygen_attempts counts the seeds tried and kem.accepted_delta is the seed stored in the secret key. Keys are too large to store: the file gives their lengths and SHA-256, and public_key_hash is the binding's H(L(\"coincube-pq-kem-public-v2\") || public_key). A custody envelope's kem.error_vector is FixedWeight() reading random bytes from SHAKE256(kem.encaps_seed) (256 bytes per attempt, 16-bit little-endian values masked to 13 bits); ciphertext = Encode(error_vector, public_key) and shared_secret = SHAKE256(0x01 || error_vector || ciphertext, 32). An implementation that cannot seed its encapsulation can start from error_vector.",
-    "negative": "Each negative case names a target, applies its splices in order (at offset, delete N bytes, then insert), overrides the named verifier context fields, and must be rejected. Splices are never re-signed. Targets: an envelope blob by name; binding.<party> (the bundle); negotiation.<name> (the record chosen by context.record); recovery.request, manifest.<name> and rotation (the complete signed record); restore.<party> (regenerating that party's keys from context instead of its recorded derivation inputs).",
+    "negative": "Each negative case names a target, applies its splices in order (at offset, delete N bytes, then insert), overrides the named verifier context fields, and must be rejected. An envelope's context starts as the pinned state that opens it, including its own purpose as the one the caller expects; context.purpose makes the caller expect another one. Splices are never re-signed. Targets: an envelope blob by name; binding.<party> (the bundle); negotiation.<name> (the record chosen by context.record); recovery.request, manifest.<name> and rotation (the complete signed record); restore.<party> (regenerating that party's keys from context instead of its recorded derivation inputs).",
     "slh_dsa": "Pure SLH-DSA-SHA2-256s (FIPS 205), empty context, deterministic (addrnd = PK.seed). Device keys come from slh_keygen_internal(sk_seed, sk_prf, pk_seed).",
     "state": "accepted = { revision, blob } is the highest revision of a durable object a reader has persisted, named by envelope. A higher revision must be accepted.revision + 1 and carry H(accepted blob) as previous_envelope_hash (else CHAIN_INVALID); the accepted blob itself may be read or committed again; a lower revision is ROLLBACK unless the read is explicitly historical."
   },
@@ -606,6 +606,15 @@
       "target": "rail_request"
     },
     {
+      "context": {
+        "purpose": "12"
+      },
+      "expected": "AUTH_FAILED",
+      "name": "rail_request_expected_purpose_other",
+      "splices": [],
+      "target": "rail_request"
+    },
+    {
       "context": {},
       "expected": "MALFORMED",
       "name": "rail_request_network_code_unassigned",
@@ -1160,6 +1169,15 @@
           "offset": 82
         }
       ],
+      "target": "custody_xpub"
+    },
+    {
+      "context": {
+        "purpose": "02"
+      },
+      "expected": "AUTH_FAILED",
+      "name": "custody_xpub_expected_purpose_other",
+      "splices": [],
       "target": "custody_xpub"
     },
     {
@@ -1784,6 +1802,15 @@
           "offset": 82
         }
       ],
+      "target": "recovery_return"
+    },
+    {
+      "context": {
+        "purpose": "01"
+      },
+      "expected": "AUTH_FAILED",
+      "name": "recovery_return_expected_purpose_other",
+      "splices": [],
       "target": "recovery_return"
     },
     {
