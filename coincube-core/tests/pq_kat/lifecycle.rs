@@ -483,20 +483,66 @@ pub enum Received {
     Cached(Vec<u8>),
 }
 
+/// Digest of every caller-validated `OpenContext` field that must match
+/// before a cached rail result can be returned on exact retransmission.
+pub fn rail_context_digest(ctx: &env::OpenContext) -> Hash {
+    let mut parts: Vec<u8> = Vec::new();
+    parts.extend_from_slice(&env::label("coincube-pq-rail-cache-ctx-v2"));
+    parts.extend_from_slice(&ctx.outer_scheme_id.to_be_bytes());
+    parts.extend_from_slice(&env::lp(&ctx.network));
+    parts.extend_from_slice(&ctx.cube_id.to_be_bytes());
+    parts.push(ctx.purpose);
+    parts.extend_from_slice(&env::lp(&ctx.sender_subject_id));
+    parts.extend_from_slice(&ctx.sender_binding_id);
+    parts.push(ctx.sender_role);
+    parts.extend_from_slice(&ctx.sender_slh_public_key);
+    parts.extend_from_slice(&env::lp(&ctx.recipient_subject_id));
+    parts.extend_from_slice(&ctx.recipient_binding_id);
+    parts.push(ctx.recipient_role);
+    parts.extend_from_slice(&ctx.recipient_key_epoch.to_be_bytes());
+    parts.extend_from_slice(&ctx.t);
+    parts.extend_from_slice(&env::lp(&ctx.request_id));
+    match &ctx.secrets {
+        env::OpenSecrets::Rail {
+            psk_id,
+            psk_epoch,
+            psk,
+        } => {
+            parts.push(1);
+            parts.extend_from_slice(psk_id);
+            parts.extend_from_slice(&psk_epoch.to_be_bytes());
+            parts.extend_from_slice(psk);
+        }
+        env::OpenSecrets::Custody {
+            secp_secret_key,
+            kem_secret_key,
+        } => {
+            parts.push(2);
+            parts.extend_from_slice(secp_secret_key);
+            parts.extend_from_slice(&env::lp(kem_secret_key));
+        }
+    }
+    h(&[&parts])
+}
+
 /// One direction of a signing rail as its receiver persists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RailReceiver {
     /// Highest accepted message sequence. Never reset by a restart.
     pub last_sequence: u64,
-    /// `H(blob)` and the result of the last accepted message.
-    pub cache: Option<(Hash, Vec<u8>)>,
+    /// `(H(blob), H(context), result)` of the last accepted message.
+    pub cache: Option<(Hash, Hash, Vec<u8>)>,
 }
 
 impl RailReceiver {
     pub fn receive(&mut self, blob: &[u8], ctx: &env::OpenContext) -> Result<Received, Reject> {
         let blob_hash = h(&[blob]);
-        if let Some((cached_hash, plaintext)) = &self.cache {
+        let ctx_hash = rail_context_digest(ctx);
+        if let Some((cached_hash, cached_ctx, plaintext)) = &self.cache {
             if *cached_hash == blob_hash {
+                if *cached_ctx != ctx_hash {
+                    return Err(Reject::AuthFailed);
+                }
                 return Ok(Received::Cached(plaintext.clone()));
             }
         }
@@ -506,7 +552,7 @@ impl RailReceiver {
         };
         let plaintext = env::open(blob, &ctx)?;
         self.last_sequence = blob_header(blob)?.message_sequence;
-        self.cache = Some((blob_hash, plaintext.clone()));
+        self.cache = Some((blob_hash, ctx_hash, plaintext.clone()));
         Ok(Received::Fresh(plaintext))
     }
 }

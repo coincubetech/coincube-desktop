@@ -209,6 +209,10 @@ struct Sample {
 /// Runs `op` once and reports its latency, peak heap growth and peak stack
 /// depth. Thread creation and stack painting are outside the timed region.
 fn measure<R: Send>(op: impl FnOnce() -> R + Send) -> (R, Sample) {
+    static MEASURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = MEASURE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let ((out, elapsed, heap), stack) = painted_stack::run(move || {
         let baseline = LIVE.load(Ordering::Relaxed);
         PEAK.store(baseline, Ordering::Relaxed);

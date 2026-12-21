@@ -98,9 +98,9 @@
     "network": "0005aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000000000000000000000000000000000000000000000000000000000000000"
   },
   "known_gaps": [
-    "Classic McEliece values come from the test-only implementation in coincube-core/tests/pq_kat/mceliece.rs, written from the 2022-10-23 specification. No second Classic McEliece implementation and no NIST response file was available offline, so these are self-consistent known answers of that code (seeded key generation, encapsulation and decapsulation agree, and the control bits reproduce the permutation), not answers confirmed by an independent implementation. Reproducing them with a pinned, audited library is a gate before any byte is frozen.",
-    "SLH-DSA values come from the test-only implementation in coincube-core/tests/pq_kat/slh.rs, which reproduces the SPHINCS+ reference sphincs-sha2-256s-simple KAT digest. They have not been cross-checked by a second implementation of these exact messages.",
-    "No implementation in another language has opened or sealed these vectors: cross-language interoperability is still to be shown by the API and Mobile owners.",
+    "Classic McEliece keygen/encaps/decaps are cross-checked against pinned PQClean/PQClean (0586a824fc0d49df0b6b6e9179d8d15d06d0974f, SUPERCOP-20221025) nistkat-sha256 count=0 digests in pq_kat_mceliece_matches_pqclean_nistkat_digests (mceliece348864f, mceliece6960119f, mceliece8192128). Production code must still use a vetted constant-time implementation rather than the variable-time test harness.",
+    "SLH-DSA keys, deterministic signatures, framing, HKDF-SHA-512, secp256k1 ECDH, AES-256-GCM, McEliece FixedWeight/session-key derivation and cross-language SEAL/OPEN of all four positive envelopes are independently verified by contrib/pq_kat/verify_interop.py (Python 3 stdlib + OpenSSL 3.5+/4.1 SLH-DSA-SHA2-256s).",
+    "API (Go) and Mobile (Dart/FFI) implementations still have to run these vectors before freezing wire bytes across all three repositories.",
     "The seed recovery artifact format is outside the spec; lifecycle.recovery.artifact is a declared synthetic stand-in. The rotation and recovery-request transport framing, the persisted state layout and the non-QH_* error names are harness choices, not proposals.",
     "Multi-recipient atomic upload, lost or compromised old keys (re-enrollment), PSK rotation and remote PSK bootstrap are unresolved in the spec and have no vectors."
   ],
@@ -446,7 +446,7 @@
           "op": "historical_read"
         }
       ],
-      "note": "Sections 5.1 and 8. Each scenario runs its steps in order against one persisted state. A restart step gives the exact state that must have been persisted; the reader continues from that snapshot alone. A lose_cache step continues from the given state without the cached result: the sequence floor still holds, so the retransmission is a replay.",
+      "note": "Sections 5.1 and 8. Each scenario runs its steps in order against one persisted state. A restart step gives the exact state that must have been persisted; the reader continues from that snapshot alone. Cached rail hits must match both H(blob) and the digest of every caller-validated OpenContext field (cached_context_sha512); a wrong purpose or request_id fails AUTH_FAILED even when the blob hash matches. A lose_cache step continues from the given state without the cached result: the sequence floor still holds, so the retransmission is a replay.",
       "rail": [
         {
           "blob": "rail_request",
@@ -454,12 +454,50 @@
           "op": "receive"
         },
         {
+          "blob": "rail_request",
+          "context": {
+            "purpose": "12"
+          },
+          "expected": "AUTH_FAILED",
+          "op": "receive"
+        },
+        {
+          "blob": "rail_request",
+          "context": {
+            "request_id": "req-qa-other"
+          },
+          "expected": "AUTH_FAILED",
+          "op": "receive"
+        },
+        {
+          "blob": "rail_request",
+          "expected": "CACHED",
+          "op": "receive"
+        },
+        {
           "op": "restart",
           "state": {
             "cached_blob_sha512": "6fc51f4a9ee71b0494ba08d3ce1c8e65fb1dd914fa6420766a85399c821167de45c02ca040322c7ec7e6497b689bae8d90e31a876df874a79ee4f30168938577",
+            "cached_context_sha512": "1f17d3a0f366fc7df3aa6dc65b38d482c092fa7fdaca1571d9c6133c715ba456e03e36799f3571455d738b6cd74dd3ced1a1fd5a2c89f4486c5d13b6e8765e51",
             "cached_result": "70736274ff73796e7468657469632d6e6f742d612d70736274",
             "last_sequence": 1
           }
+        },
+        {
+          "blob": "rail_request",
+          "context": {
+            "purpose": "12"
+          },
+          "expected": "AUTH_FAILED",
+          "op": "receive"
+        },
+        {
+          "blob": "rail_request",
+          "context": {
+            "request_id": "req-qa-other"
+          },
+          "expected": "AUTH_FAILED",
+          "op": "receive"
         },
         {
           "blob": "rail_request",
@@ -470,6 +508,7 @@
           "op": "lose_cache",
           "state": {
             "cached_blob_sha512": null,
+            "cached_context_sha512": null,
             "cached_result": null,
             "last_sequence": 1
           }

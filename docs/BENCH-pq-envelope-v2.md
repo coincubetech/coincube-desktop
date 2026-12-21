@@ -90,23 +90,29 @@ prefix are harness labels.
 
 Limits of the vectors, also recorded in the file under `known_gaps`:
 
-- **Classic McEliece values are self-consistent, not independently
-  confirmed.** They come from `coincube-core/tests/pq_kat/mceliece.rs`, written
-  from the 2022-10-23 specification. Key generation, encapsulation and
-  decapsulation agree, sizes match the specification, and the generated
-  control bits are checked to reproduce the permutation. A mistake that is
-  consistent across all three operations (a bit order, a field convention)
-  would not be caught. Reproducing these values with a pinned, audited library
-  is a gate before any byte is frozen.
-- SLH-DSA values come from the test-only implementation in
-  `coincube-core/tests/pq_kat/slh.rs`. That code reproduces the SPHINCS+
-  reference `sphincs-sha2-256s-simple` response digest
-  (`f935d6af…2176b`, the value the RustCrypto `slh-dsa` 0.1.0 test
-  `test_kat_sha2_256s` pins). No second implementation has checked the
-  envelope messages themselves.
-- No implementation in another language has opened or sealed these vectors.
-  The file is the interchange format for that; the API and Mobile owners still
-  have to run it.
+- **Classic McEliece is cross-checked against pinned PQClean NIST KAT digests.**
+  `coincube-core/tests/pq_kat.rs` (`pq_kat_mceliece_matches_pqclean_nistkat_digests`)
+  reproduces `count = 0` of the pinned `PQClean/PQClean`
+  (`0586a824fc0d49df0b6b6e9179d8d15d06d0974f`, `SUPERCOP-20221025`)
+  `nistkat-sha256` digests for all three benchmarked sets:
+  - `mceliece348864f`: `9b17b21becc1d3acf9df0a6d87875790259c075abeb50f97ea254c8d29395a41`
+  - `mceliece6960119f`: `9a586a40d1af4819efb3f7343a05c260bd27d7e5d450945fee0ace5593761c3b`
+  - `mceliece8192128`: `cbe9b802465df7a7b3a59a08d3bd3ea603b6277532c15f89418b8d0d6508ee24`
+  Production code must still use a vetted constant-time implementation rather
+  than the variable-time test harness.
+- **Independent cross-language SLH-DSA & envelope interop is verified.**
+  `contrib/pq_kat/verify_interop.py` (Python 3 stdlib + OpenSSL 3.5+/4.1 CLI
+  `SLH-DSA-SHA2-256s`, zero extra Python or Cargo dependencies) independently
+  derives all 6 parties' SLH-DSA keys, verifies/re-signs every deterministic
+  signature (bindings, capabilities, envelopes, recovery request, manifests,
+  rotation), recomputes custody derivation, `binding_id`, low-s secp256k1
+  ECDSA, negotiation transcript `T`, pairwise PSK & confirmations, Classic
+  McEliece `FixedWeight` & `SHAKE256(0x01 || e || ct)`, performs full
+  cross-language SEAL & OPEN (HKDF-SHA-512, raw secp256k1 ECDH, AAD,
+  AES-256-GCM, SLH-DSA) of all 4 positive envelopes, checks negative
+  rejections, and checks the persisted rail cache context digest.
+  API (Go) and Mobile (Dart/FFI) implementations still have to run these
+  vectors before freezing wire bytes across all three repositories.
 - The seed recovery artifact format is outside the spec, so
   `lifecycle.recovery.artifact` is a declared synthetic stand-in.
 - Multi-recipient atomic upload, lost or compromised old keys, PSK rotation and
@@ -350,7 +356,7 @@ was added.
   `Cargo.lock` is unchanged by CDSK-78.
 - `cargo tree -p coincube-core -e normal --offline --locked --prefix none`
   prints the same 111 lines with and without `--features pq-kat` (both outputs
-  have SHA-256 `536df799…08de1e5`).
+  have SHA-256 `efa7abe1…ae7ea45b`).
 - No `cfg(feature = "pq-kat")` exists under any `src/` directory. The feature
   gates only `coincube-core/tests/pq_kat.rs` and `tests/pq_bench.rs`, which are
   integration-test targets and are never linked into the library. The string
@@ -371,6 +377,23 @@ was added.
   reader or writer exists outside the test targets.
 
 ## 5. Startup receipts
+
+**Review repair, run e30f8f13 (antigravity).** Agent: antigravity; role:
+implementer; task: CDSK-78 (PR #445); date: 2026-12-21.
+Loaded in full from committed `origin/main` at
+`tirith-tech/agent-ops@4010ff4e6a75ff6861ea4b2f8d82ce5f3a24bd6d`: `AGENTS.md`,
+`README.md`, `companies/coincube.json`, `contracts/task.md`,
+`docs/task-routing.md`, `workflows/delivery.md`, `workflows/pr-review-repair.md`,
+and `workflows/batched-ci.md`. Also loaded workspace `AGENTS.md`, brain
+`MEMORY.md`, `USER.md`, `AGENTS.md`, `PROJECTS.md`,
+`projects/coincube-desktop/PROJECT.md`, and this repository's `AGENTS.md` and
+`CLAUDE.md`. Addressed Run 1314 F1 (full `OpenContext` binding on
+`RailReceiver::cache` + cached/post-restart mismatch vectors), Run 1314 F2
+(pinned PQClean McEliece `nistkat-sha256` verification + standalone
+`contrib/pq_kat/verify_interop.py` Python/OpenSSL cross-language SEAL/OPEN
+verifier), Run 1301 F3 (`MEASURE_LOCK` around global allocator counters in
+`pq_bench.rs`), and Run 1314 F3 (this receipt and updated verification status),
+plus synced with `origin/feature/quantum-hardening`.
 
 **Review repair, run r1301.** Agent: Claude; role: implementer (repair);
 task: CDSK-78; date: 2026-12-21. Same branch, starting head

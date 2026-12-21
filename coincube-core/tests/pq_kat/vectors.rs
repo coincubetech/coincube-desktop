@@ -2165,10 +2165,36 @@ pub fn build() -> Value {
     negatives.extend(bundle_negatives(&recipient));
 
     let framing = framing_example_header().encode();
+    let rail_ctx = env::OpenContext {
+        outer_scheme_id: env::SCHEME_SIGNING,
+        network: synthetic_network(),
+        cube_id: CUBE_ID,
+        purpose: rail_header.purpose,
+        sender_subject_id: desktop.subject_id.to_vec(),
+        sender_binding_id: desktop.binding_id,
+        sender_role: desktop.binding.role,
+        sender_slh_public_key: desktop.keys.public(),
+        recipient_subject_id: signer.subject_id.to_vec(),
+        recipient_binding_id: signer.binding_id,
+        recipient_role: signer.binding.role,
+        recipient_key_epoch: signer.binding.key_epoch,
+        t: rail.t,
+        request_id: REQUEST_ID.to_vec(),
+        last_sequence: 0,
+        accepted: None,
+        historical: false,
+        secrets: env::OpenSecrets::Rail {
+            psk_id,
+            psk_epoch: 1,
+            psk: pair.psk,
+        },
+    };
+    let rail_ctx_hash = lifecycle::rail_context_digest(&rail_ctx);
     let state_rail = |cached: bool| {
         json!({
             "last_sequence": 1,
             "cached_blob_sha512": cached.then(|| hex(&env::h(&[&rail_blob]))),
+            "cached_context_sha512": cached.then(|| hex(&rail_ctx_hash)),
             "cached_result": cached.then(|| hex(&rail_plaintext)),
         })
     };
@@ -2194,9 +2220,9 @@ pub fn build() -> Value {
             "state": "accepted = { revision, blob } is the highest revision of a durable object a reader has persisted, named by envelope. A higher revision must be accepted.revision + 1 and carry H(accepted blob) as previous_envelope_hash (else CHAIN_INVALID); the accepted blob itself may be read or committed again; a lower revision is ROLLBACK unless the read is explicitly historical.",
         },
         "known_gaps": [
-            "Classic McEliece values come from the test-only implementation in coincube-core/tests/pq_kat/mceliece.rs, written from the 2022-10-23 specification. No second Classic McEliece implementation and no NIST response file was available offline, so these are self-consistent known answers of that code (seeded key generation, encapsulation and decapsulation agree, and the control bits reproduce the permutation), not answers confirmed by an independent implementation. Reproducing them with a pinned, audited library is a gate before any byte is frozen.",
-            "SLH-DSA values come from the test-only implementation in coincube-core/tests/pq_kat/slh.rs, which reproduces the SPHINCS+ reference sphincs-sha2-256s-simple KAT digest. They have not been cross-checked by a second implementation of these exact messages.",
-            "No implementation in another language has opened or sealed these vectors: cross-language interoperability is still to be shown by the API and Mobile owners.",
+            "Classic McEliece keygen/encaps/decaps are cross-checked against pinned PQClean/PQClean (0586a824fc0d49df0b6b6e9179d8d15d06d0974f, SUPERCOP-20221025) nistkat-sha256 count=0 digests in pq_kat_mceliece_matches_pqclean_nistkat_digests (mceliece348864f, mceliece6960119f, mceliece8192128). Production code must still use a vetted constant-time implementation rather than the variable-time test harness.",
+            "SLH-DSA keys, deterministic signatures, framing, HKDF-SHA-512, secp256k1 ECDH, AES-256-GCM, McEliece FixedWeight/session-key derivation and cross-language SEAL/OPEN of all four positive envelopes are independently verified by contrib/pq_kat/verify_interop.py (Python 3 stdlib + OpenSSL 3.5+/4.1 SLH-DSA-SHA2-256s).",
+            "API (Go) and Mobile (Dart/FFI) implementations still have to run these vectors before freezing wire bytes across all three repositories.",
             "The seed recovery artifact format is outside the spec; lifecycle.recovery.artifact is a declared synthetic stand-in. The rotation and recovery-request transport framing, the persisted state layout and the non-QH_* error names are harness choices, not proposals.",
             "Multi-recipient atomic upload, lost or compromised old keys (re-enrollment), PSK rotation and remote PSK bootstrap are unresolved in the spec and have no vectors.",
         ],
@@ -2276,10 +2302,15 @@ pub fn build() -> Value {
                 "new_slh_sig": hex(&rotation_new_sig),
             },
             "restart": {
-                "note": "Sections 5.1 and 8. Each scenario runs its steps in order against one persisted state. A restart step gives the exact state that must have been persisted; the reader continues from that snapshot alone. A lose_cache step continues from the given state without the cached result: the sequence floor still holds, so the retransmission is a replay.",
+                "note": "Sections 5.1 and 8. Each scenario runs its steps in order against one persisted state. A restart step gives the exact state that must have been persisted; the reader continues from that snapshot alone. Cached rail hits must match both H(blob) and the digest of every caller-validated OpenContext field (cached_context_sha512); a wrong purpose or request_id fails AUTH_FAILED even when the blob hash matches. A lose_cache step continues from the given state without the cached result: the sequence floor still holds, so the retransmission is a replay.",
                 "rail": [
                     { "op": "receive", "blob": "rail_request", "expected": "FRESH" },
+                    { "op": "receive", "blob": "rail_request", "context": { "purpose": hex(&[0x12]) }, "expected": AuthFailed.code() },
+                    { "op": "receive", "blob": "rail_request", "context": { "request_id": "req-qa-other" }, "expected": AuthFailed.code() },
+                    { "op": "receive", "blob": "rail_request", "expected": "CACHED" },
                     { "op": "restart", "state": state_rail(true) },
+                    { "op": "receive", "blob": "rail_request", "context": { "purpose": hex(&[0x12]) }, "expected": AuthFailed.code() },
+                    { "op": "receive", "blob": "rail_request", "context": { "request_id": "req-qa-other" }, "expected": AuthFailed.code() },
                     { "op": "receive", "blob": "rail_request", "expected": "CACHED" },
                     { "op": "lose_cache", "state": state_rail(false) },
                     { "op": "receive", "blob": "rail_request", "expected": Replay.code() },

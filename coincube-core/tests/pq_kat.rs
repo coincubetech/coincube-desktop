@@ -780,18 +780,30 @@ fn pq_kat_positive_vectors_verify() {
 fn rail_state(receiver: &RailReceiver) -> Value {
     serde_json::json!({
         "last_sequence": receiver.last_sequence,
-        "cached_blob_sha512": receiver.cache.as_ref().map(|(hash, _)| hex(hash)),
-        "cached_result": receiver.cache.as_ref().map(|(_, result)| hex(result)),
+        "cached_blob_sha512": receiver.cache.as_ref().map(|(hash, _, _)| hex(hash)),
+        "cached_context_sha512": receiver.cache.as_ref().map(|(_, ctx, _)| hex(ctx)),
+        "cached_result": receiver.cache.as_ref().map(|(_, _, result)| hex(result)),
     })
 }
 
 fn rail_receiver(state: &Value) -> RailReceiver {
     let field = |name: &str| state.get(name).and_then(Value::as_str).map(unhex);
+    let cache = match (
+        field("cached_blob_sha512"),
+        field("cached_context_sha512"),
+        field("cached_result"),
+    ) {
+        (Some(hash), Some(ctx), Some(result)) => Some((
+            hash.try_into().expect("64-byte hash"),
+            ctx.try_into().expect("64-byte context hash"),
+            result,
+        )),
+        (None, None, None) => None,
+        _ => panic!("incomplete persisted rail cache state: {}", state),
+    };
     RailReceiver {
         last_sequence: number(state, "/last_sequence"),
-        cache: field("cached_blob_sha512")
-            .zip(field("cached_result"))
-            .map(|(hash, result)| (hash.try_into().expect("64-byte hash"), result)),
+        cache,
     }
 }
 
@@ -894,7 +906,16 @@ fn pq_kat_lifecycle_vectors_verify() {
         match text(step, "/op") {
             "receive" => {
                 let name = text(step, "/blob");
-                let (blob, ctx) = open_inputs(&doc, name, None);
+                let (blob, mut ctx) = open_inputs(&doc, name, None);
+                if let Some(overrides) = step.get("context").and_then(Value::as_object) {
+                    for (key, value) in overrides {
+                        match key.as_str() {
+                            "purpose" => ctx.purpose = u8::from_be_bytes(value_bytes(value)),
+                            "request_id" => ctx.request_id = value.as_str().expect("text").into(),
+                            other => panic!("unknown rail context override {}", other),
+                        }
+                    }
+                }
                 let outcome = match receiver.receive(&blob, &ctx) {
                     Ok(Received::Fresh(plaintext)) => {
                         assert_eq!(hex(&plaintext), text(&doc, &format!("/{name}/plaintext")));
@@ -1354,5 +1375,59 @@ fn pq_kat_mceliece_round_trips_at_specified_sizes() {
         assert_ne!(rejected, sealed.shared_secret, "{}", params.name);
         assert_eq!(rejected, params.decaps(&keys.secret_key, &tampered));
         println!("{}: accepted after {} seed(s)", params.name, keys.attempts);
+    }
+}
+
+/// Reproduces count = 0 of the pinned PQClean/PQClean (`0586a824fc0d49df0b6b6e9179d8d15d06d0974f`,
+/// `SUPERCOP-20221025`) `nistkat-sha256` digests for all three benchmarked Classic McEliece
+/// parameter sets (`test/crypto_kem/nistkat.c`, uppercase hex, newline-terminated fields).
+#[test]
+#[ignore = "three McEliece NIST KAT generations; run with --release -- --include-ignored"]
+fn pq_kat_mceliece_matches_pqclean_nistkat_digests() {
+    let cases = [
+        (
+            &mceliece::MCELIECE_348864F,
+            "9b17b21becc1d3acf9df0a6d87875790259c075abeb50f97ea254c8d29395a41",
+        ),
+        (
+            &mceliece::MCELIECE_6960119F,
+            "9a586a40d1af4819efb3f7343a05c260bd27d7e5d450945fee0ace5593761c3b",
+        ),
+        (
+            &mceliece::MCELIECE_8192128,
+            "cbe9b802465df7a7b3a59a08d3bd3ea603b6277532c15f89418b8d0d6508ee24",
+        ),
+    ];
+    for (params, expected_sha256) in cases {
+        let mut outer = KatDrbg::new(&counting_entropy());
+        let mut seed = [0u8; 48];
+        outer.fill(&mut seed);
+        let mut drbg = KatDrbg::new(&seed);
+        let mut delta = [0u8; 32];
+        drbg.fill(&mut delta);
+        let keys = params.seeded_keygen(&delta);
+        let sealed = params.encaps(&keys.public_key, &mut |out| drbg.fill(out));
+        assert_eq!(
+            params.decaps(&keys.secret_key, &sealed.ciphertext),
+            sealed.shared_secret,
+            "{}",
+            params.name
+        );
+
+        let upper = |b: &[u8]| hex(b).to_uppercase();
+        let mut rsp = String::new();
+        writeln!(rsp, "count = 0").unwrap();
+        writeln!(rsp, "seed = {}", upper(&seed)).unwrap();
+        writeln!(rsp, "pk = {}", upper(&keys.public_key)).unwrap();
+        writeln!(rsp, "sk = {}", upper(&keys.secret_key)).unwrap();
+        writeln!(rsp, "ct = {}", upper(&sealed.ciphertext)).unwrap();
+        writeln!(rsp, "ss = {}", upper(&sealed.shared_secret)).unwrap();
+        assert_eq!(
+            hex(&Sha256::digest(rsp.as_bytes())),
+            expected_sha256,
+            "{} PQClean nistkat-sha256 mismatch (attempts={})",
+            params.name,
+            keys.attempts
+        );
     }
 }
