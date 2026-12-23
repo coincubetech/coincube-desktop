@@ -72,8 +72,10 @@ pub enum WorldviewSharing<'a> {
     /// No Connect account is signed in: the choice stays on this device.
     #[default]
     ThisDevice,
-    /// Each saved choice is also shared with Mobile for this account.
-    Mobile { email: &'a str },
+    /// A Connect account is signed in. `confirmed` is true only after this
+    /// session has verified that the currently accepted choice is on Connect
+    /// for this account.
+    Mobile { email: &'a str, confirmed: bool },
     /// The last share with Mobile failed; the choice is saved here only.
     NotShared { email: &'a str },
 }
@@ -103,10 +105,23 @@ fn worldview_row<'a>(
         .style(control::tag);
     let sharing_note = match sharing {
         WorldviewSharing::ThisDevice => None,
-        WorldviewSharing::Mobile { email } => Some(
+        WorldviewSharing::Mobile {
+            email,
+            confirmed: true,
+        } => Some(
             design_text::caption(coincube_ui::localized_format!(
                 "Also shown on COINCUBE Mobile for {email}.",
                 "También se muestra en COINCUBE Mobile para {email}."
+            ))
+            .style(theme::text::secondary),
+        ),
+        WorldviewSharing::Mobile {
+            email,
+            confirmed: false,
+        } => Some(
+            design_text::caption(coincube_ui::localized_format!(
+                "Changes are also shared with COINCUBE Mobile for {email}.",
+                "Los cambios también se comparten con COINCUBE Mobile para {email}."
             ))
             .style(theme::text::secondary),
         ),
@@ -1964,27 +1979,44 @@ mod tests {
             ..Default::default()
         };
         let email = "person@example.com";
+        let unconfirmed_en = "Changes are also shared with COINCUBE Mobile for person@example.com.";
+        let confirmed_en = "Also shown on COINCUBE Mobile for person@example.com.";
+        let not_shared_en = "Saved here. Not yet shared with Mobile.";
         let cases = [
-            (WorldviewSharing::ThisDevice, false, None),
+            ("this-device", WorldviewSharing::ThisDevice, false, None),
             (
-                WorldviewSharing::Mobile { email },
+                "mobile-unconfirmed",
+                WorldviewSharing::Mobile {
+                    email,
+                    confirmed: false,
+                },
                 true,
-                Some("Also shown on COINCUBE Mobile for person@example.com."),
+                Some(unconfirmed_en),
             ),
             (
+                "mobile-confirmed",
+                WorldviewSharing::Mobile {
+                    email,
+                    confirmed: true,
+                },
+                true,
+                Some(confirmed_en),
+            ),
+            (
+                "not-shared",
                 WorldviewSharing::NotShared { email },
                 true,
-                Some("Saved here. Not yet shared with Mobile."),
+                Some(not_shared_en),
             ),
         ];
-        for (sharing, mobile_tag, note) in cases {
+        for (slug, sharing, mobile_tag, note) in cases {
             let model = ViewModel {
                 saved: Some(DevicePreferences::default()),
                 worldview_sharing: sharing,
                 ..Default::default()
             };
             let mounted = capture::inspect_filled(
-                &format!("appearance-worldview-sharing-{sharing:?}"),
+                &format!("appearance-worldview-sharing-{slug}"),
                 test_section_view(&page, model),
                 (1024, 768),
                 "dark",
@@ -1998,16 +2030,58 @@ mod tests {
                 "{:?}",
                 sharing
             );
-            for line in [
-                "Also shown on COINCUBE Mobile for person@example.com.",
-                "Saved here. Not yet shared with Mobile.",
-            ] {
+            for line in [unconfirmed_en, confirmed_en, not_shared_en] {
                 assert_eq!(
                     mounted.contains(line),
                     note == Some(line),
                     "{sharing:?}: {line}"
                 );
             }
+        }
+
+        let spanish_cases = [
+            (
+                "mobile-unconfirmed",
+                WorldviewSharing::Mobile {
+                    email,
+                    confirmed: false,
+                },
+                "Los cambios también se comparten con COINCUBE Mobile para person@example.com.",
+            ),
+            (
+                "mobile-confirmed",
+                WorldviewSharing::Mobile {
+                    email,
+                    confirmed: true,
+                },
+                "También se muestra en COINCUBE Mobile para person@example.com.",
+            ),
+        ];
+        for (slug, sharing, note) in spanish_cases {
+            let model = ViewModel {
+                saved: Some(DevicePreferences {
+                    language: Language::Spanish,
+                    ..DevicePreferences::default()
+                }),
+                worldview_sharing: sharing,
+                ..Default::default()
+            };
+            let mounted = coincube_ui::locale::render_in(Language::Spanish, || {
+                capture::inspect_filled(
+                    &format!("appearance-worldview-sharing-es-{slug}"),
+                    test_section_view(&page, model),
+                    (1024, 768),
+                    "dark",
+                    Theme::dark(),
+                    (1024, 768),
+                )
+            });
+            assert!(
+                mounted.contains("Este equipo · Mobile"),
+                "{:?}: Spanish scope tag",
+                sharing
+            );
+            assert!(mounted.contains(note), "{:?}: {}", sharing, note);
         }
     }
 
