@@ -132,6 +132,47 @@ impl GUI {
         })
     }
 
+    /// What the Worldview row in Settings says about sharing with Mobile.
+    pub(super) fn worldview_sharing_view(
+        &self,
+    ) -> crate::app::view::preferences::WorldviewSharing<'_> {
+        use crate::app::view::preferences::WorldviewSharing;
+        let Some(binding) = self.worldview_binding() else {
+            return WorldviewSharing::ThisDevice;
+        };
+        let Some(email) = self
+            .connect_panel(&binding.origin)
+            .and_then(|account| account.user.as_ref())
+            .map(|user| user.email.as_str())
+        else {
+            return WorldviewSharing::ThisDevice;
+        };
+        // A failure is kept across rebinding for the same account (see
+        // `Sharing::bind`), so match on the account, not the whole binding.
+        let same_account = self
+            .worldview_sharing
+            .binding
+            .as_ref()
+            .is_some_and(|current| current.context.0 == binding.context.0);
+        if same_account && self.worldview_sharing.error.is_some() {
+            return WorldviewSharing::NotShared { email };
+        }
+        let confirmed = same_account
+            && self.worldview_sharing.in_flight.is_none()
+            && self.worldview_sharing.desired.is_none()
+            && self.worldview_sharing.save.is_none()
+            && self.worldview_sharing.queued.is_empty()
+            && self.preferences.accepted().is_some_and(|saved| {
+                self.worldview_sharing
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| {
+                        snapshot.selection == Some(Selection::from(saved.preferences))
+                    })
+            });
+        WorldviewSharing::Mobile { email, confirmed }
+    }
+
     fn worldview_intent(&self) -> Option<Intent> {
         let binding = self.worldview_binding()?;
         Some(Intent {
@@ -987,6 +1028,171 @@ mod tests {
                 remote(gui, Ok(snapshot(Some(latest))));
                 assert!(gui.worldview_sharing.pending.is_none());
             }
+        });
+    }
+
+    #[test]
+    fn worldview_sharing_view_only_confirms_matching_account_selection() {
+        use crate::app::settings::preferences::WorldviewMode::*;
+        use crate::app::view::preferences::WorldviewSharing;
+        const EMAIL: &str = "fixture@example.invalid";
+
+        // Signed out -> ThisDevice.
+        with_gui(|gui| {
+            sign_out(gui);
+            assert_eq!(gui.worldview_sharing_view(), WorldviewSharing::ThisDevice);
+        });
+
+        // Signed-out save followed by sign-in must stay unconfirmed.
+        with_gui(move |gui| {
+            sign_out(gui);
+            edit(gui, PreferenceChange::Worldview(Luke));
+            assert!(gui.worldview_sharing.in_flight.is_none());
+            set_account(gui, 7);
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
+        });
+
+        // Signed-in edit lifecycle: pending save, in-flight Read, in-flight Publish,
+        // confirmed Publish, and confirmed Read (already matching).
+        with_gui(move |gui| {
+            shared(gui);
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: true
+                }
+            );
+            let original = selected(gui);
+            drop(gui.change_preference(PreferenceChange::Worldview(Luke)));
+            let save = gui.worldview_sharing.save.as_ref().unwrap().0.clone();
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
+            finish_save(gui, save);
+            assert!(matches!(
+                gui.worldview_sharing.operation,
+                Some(Request::Read)
+            ));
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
+            remote(gui, Ok(snapshot(Some(original))));
+            assert!(matches!(
+                gui.worldview_sharing.operation,
+                Some(Request::Publish(_))
+            ));
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
+            let luke = selected(gui);
+            remote(gui, Ok(snapshot(Some(luke))));
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: true
+                }
+            );
+
+            // Read returning the already-matching selection also confirms.
+            edit(gui, PreferenceChange::Worldview(Suitcoiner));
+            let suitcoiner = selected(gui);
+            remote(gui, Ok(snapshot(Some(suitcoiner))));
+            assert!(gui.worldview_sharing.in_flight.is_none());
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: true
+                }
+            );
+
+            // Signed-out edit after confirmation leaves a stale snapshot -> unconfirmed.
+            sign_out(gui);
+            edit(gui, PreferenceChange::Worldview(Samurai));
+            set_account(gui, 7);
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
+
+            // Re-confirm on account 7, then switch to account 8 -> unconfirmed.
+            edit(gui, PreferenceChange::Worldview(Luke));
+            let luke = selected(gui);
+            remote(gui, Ok(snapshot(Some(luke))));
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: true
+                }
+            );
+            set_account(gui, 8);
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
+        });
+
+        // Retained failure stays scoped to the failed account across tabs,
+        // and does not leak to a different account.
+        with_gui(move |gui| {
+            shared(gui);
+            edit(gui, PreferenceChange::Worldview(Luke));
+            remote(gui, Err(Error::Unavailable));
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::NotShared { email: EMAIL }
+            );
+            another_home(gui, Some(7));
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::NotShared { email: EMAIL }
+            );
+            let pane = gui.focus.unwrap();
+            gui.panes.get_mut(pane).unwrap().tabs.pop();
+            gui.panes.get_mut(pane).unwrap().focused_tab = 0;
+            set_account(gui, 8);
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
+            another_home(gui, Some(8));
+            assert_eq!(
+                gui.worldview_sharing_view(),
+                WorldviewSharing::Mobile {
+                    email: EMAIL,
+                    confirmed: false
+                }
+            );
         });
     }
 }

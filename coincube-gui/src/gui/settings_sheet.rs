@@ -115,7 +115,7 @@ impl Area {
             Area::Spark => "These settings apply to this Cube's Spark wallet.",
             Area::Vault => "These settings apply to this Cube's Vault.",
             Area::Connect => "These settings apply to your COINCUBE | Connect account.",
-            Area::ThisDevice => "These settings apply to this device, not to any Cube or account.",
+            Area::ThisDevice => "These settings apply to this device unless marked otherwise.",
         }
     }
 
@@ -1503,7 +1503,7 @@ pub(super) mod this_device_tests {
                     coincube_ui::theme::Theme::dark(),
                 );
                 assert!(inspection
-                    .contains("These settings apply to this device, not to any Cube or account."));
+                    .contains("These settings apply to this device unless marked otherwise."));
                 for expected in [
                     "Appearance",
                     "Launcher",

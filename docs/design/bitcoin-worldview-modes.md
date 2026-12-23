@@ -33,7 +33,16 @@ Keep confirmations, failures, security warnings and recovery instructions neutra
 ## Device preference
 
 Place **Bitcoin Worldview** in **App preferences → Appearance**, reachable from
-the Launcher and inside a Cube, with the existing “This device” scope. Offer one
+the Launcher and inside a Cube. It is saved on this device first and needs no
+Connect account. While a Connect account is signed in, each saved choice is also
+shared with COINCUBE Mobile (no opt-in), so the row's scope tag follows that
+state: “This device” when signed out; “This device · Mobile” with “Changes are
+also shared with COINCUBE Mobile for {email}.” under the description when
+signed in before this session has confirmed the current choice on Connect, or
+“Also shown on COINCUBE Mobile for {email}.” once confirmed for the current
+account; and the same tag with “Saved here. Not yet shared with Mobile.” in
+warning text after a failed share. The area subtitle reads “These settings apply
+to this device unless marked otherwise.” Offer one
 choice per mode that shows its tagline. Under the choices, show what the selected
 mode changes: its network names from the chain presentation registry (BLAKE2b
 only where that network is switched on) and example wording from the voice
@@ -169,6 +178,7 @@ decorative accent colour.
    and voice lines live, and that no screen is left with an empty space where
    art was. Validate Spanish against the same layouts.
 
-COINCUBE Mobile remains a separate mobile signing surface. Its prompts retain their
+COINCUBE Mobile receives the Worldview selection through Connect (see Device
+preference) but remains a separate mobile signing surface. Its prompts retain their
 canonical chain identity. Review phone-signing handoffs from Tenshu in each
 worldview.
