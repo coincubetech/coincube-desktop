@@ -8,6 +8,7 @@ use crate::{
         BlockInfo, Coin, CoinStatus, DatabaseConnection, DatabaseInterface, LabelItem, Wallet,
     },
     datadir::DataDirectory,
+    exposure::{ExposedScript, ExposureScan, ScriptExposure},
     DaemonControl, DaemonHandle,
 };
 use coincube_core::descriptors;
@@ -74,6 +75,13 @@ pub struct DummyBitcoind {
     pub imported_range_end: Option<u32>,
     /// The range end the node lists now; `refresh_imported_range` adopts it.
     pub node_range_end: Option<u32>,
+    /// Unconfirmed spends `spending_coins` reports, for the outpoints asked about.
+    pub spending: Vec<(bitcoin::OutPoint, bitcoin::Txid)>,
+    /// Confirmed spends `spent_coins` reports, for the outpoints asked about.
+    pub spent: Vec<(bitcoin::OutPoint, bitcoin::Txid, i32, u32)>,
+    /// Coins whose spend `spent_coins` reports as gone from the chain and the
+    /// mempool (replaced or reorged out), for the outpoints asked about.
+    pub spend_expired: Vec<bitcoin::OutPoint>,
 }
 
 /// The endpoint [`DummyBitcoind`] reports by default.
@@ -122,6 +130,9 @@ impl DummyBitcoind {
             chain_tip_error: None,
             imported_range_end: None,
             node_range_end: None,
+            spending: Vec::new(),
+            spent: Vec::new(),
+            spend_expired: Vec::new(),
         }
     }
 }
@@ -255,18 +266,37 @@ impl BitcoinInterface for DummyBitcoind {
         (Vec::new(), Vec::new())
     }
 
-    fn spending_coins(&self, _: &[bitcoin::OutPoint]) -> Vec<(bitcoin::OutPoint, bitcoin::Txid)> {
-        Vec::new()
+    fn spending_coins(
+        &self,
+        outpoints: &[bitcoin::OutPoint],
+    ) -> Vec<(bitcoin::OutPoint, bitcoin::Txid)> {
+        self.spending
+            .iter()
+            .filter(|(op, _)| outpoints.contains(op))
+            .copied()
+            .collect()
     }
 
     fn spent_coins(
         &self,
-        _: &[(bitcoin::OutPoint, bitcoin::Txid)],
+        outpoints: &[(bitcoin::OutPoint, bitcoin::Txid)],
     ) -> (
         Vec<(bitcoin::OutPoint, bitcoin::Txid, i32, u32)>,
         Vec<bitcoin::OutPoint>,
     ) {
-        (Vec::new(), Vec::new())
+        let spent = self
+            .spent
+            .iter()
+            .filter(|(op, ..)| outpoints.iter().any(|(asked, _)| asked == op))
+            .copied()
+            .collect();
+        let expired = self
+            .spend_expired
+            .iter()
+            .filter(|op| outpoints.iter().any(|(asked, _)| asked == *op))
+            .copied()
+            .collect();
+        (spent, expired)
     }
 
     fn common_ancestor(&self, tip: &BlockChainTip, max_depth: i32) -> AncestorSearch {
@@ -357,6 +387,8 @@ struct DummyDbState {
     rollbacks: Vec<BlockChainTip>,
     chain: coincube_core::chain::ChainId,
     imported_history: Option<crate::database::ImportedHistory>,
+    exposed_scripts: Vec<ExposedScript>,
+    exposed_pubkeys: HashMap<[u8; 32], bitcoin::Txid>,
 }
 
 /// A handle on shared state: a clone reads and writes the same database.
@@ -410,6 +442,25 @@ impl DatabaseInterface for DummyDatabase {
         Ok(true)
     }
 
+    fn commit_change_from(
+        &self,
+        _: coincube_core::chain::ChainId,
+        _: &coincube_core::descriptors::CoincubeDescriptor,
+        _: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+        expected_current: bip32::ChildNumber,
+        target: bip32::ChildNumber,
+    ) -> Result<bool, crate::database::ReservationError> {
+        if expected_current.is_hardened() || target.is_hardened() || target <= expected_current {
+            return Err(crate::database::ReservationError::Exhausted);
+        }
+        let mut state = self.db.write().unwrap();
+        if state.change_index != expected_current {
+            return Ok(false);
+        }
+        state.change_index = target;
+        Ok(true)
+    }
+
     fn connection(&self) -> Box<dyn DatabaseConnection> {
         Box::new(DummyDatabase {
             db: self.db.clone(),
@@ -452,6 +503,8 @@ impl DummyDatabase {
                 rollbacks: Vec::new(),
                 chain: coincube_core::chain::ChainId::Bitcoin,
                 imported_history: None,
+                exposed_scripts: Vec::new(),
+                exposed_pubkeys: HashMap::new(),
             })),
         }
     }
@@ -875,6 +928,48 @@ impl DatabaseConnection for DummyDatabase {
 
     fn get_labels_bip329(&mut self, _offset: u32, _limit: u32) -> bip329::Labels {
         todo!()
+    }
+
+    fn record_exposures(&mut self, exposures: &[ScriptExposure]) -> Result<(), String> {
+        let mut db = self.db.write().unwrap();
+        for exposure in exposures {
+            if !db
+                .exposed_scripts
+                .iter()
+                .any(|row| row.script_pubkey == exposure.script_pubkey)
+            {
+                db.exposed_scripts.push(ExposedScript {
+                    script_pubkey: exposure.script_pubkey.clone(),
+                    derivation_index: exposure.derivation_index,
+                    is_change: exposure.is_change,
+                    first_exposed_txid: exposure.first_exposed_txid,
+                    source: exposure.source,
+                    exposed_at: 0,
+                });
+            }
+            for pk in &exposure.pubkeys {
+                db.exposed_pubkeys
+                    .entry(*pk)
+                    .or_insert(exposure.first_exposed_txid);
+            }
+        }
+        Ok(())
+    }
+
+    fn exposed_scripts(&mut self) -> Result<Vec<ExposedScript>, String> {
+        Ok(self.db.read().unwrap().exposed_scripts.clone())
+    }
+
+    fn exposed_pubkeys(&mut self) -> Result<HashMap<[u8; 32], bitcoin::Txid>, String> {
+        Ok(self.db.read().unwrap().exposed_pubkeys.clone())
+    }
+
+    fn exposure_scan(&mut self) -> Result<Option<ExposureScan>, String> {
+        Ok(Some(ExposureScan {
+            ledger_started_at: 0,
+            backfill_complete: true,
+            backfill_unresolved: 0,
+        }))
     }
 }
 

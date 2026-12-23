@@ -5,6 +5,7 @@ pub mod label;
 pub mod overview;
 pub mod psbt;
 pub mod psbts;
+pub mod quantum_readiness;
 pub mod receive;
 pub mod replay;
 pub mod settings;

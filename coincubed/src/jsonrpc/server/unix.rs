@@ -260,12 +260,18 @@ fn rpcserver_loop_with_timeout(
                 let shutdown = shutdown.clone();
 
                 move || {
+                    struct ConnectionGuard(sync::Arc<atomic::AtomicU32>);
+                    impl Drop for ConnectionGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, atomic::Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = ConnectionGuard(counter);
                     if let Err(e) = connection_handler(control, connection, shutdown) {
                         log::error!("Error while handling connection {}: '{}'", handler_id, e);
                     } else {
                         log::trace!("Connection {} terminated without error.", handler_id);
                     }
-                    counter.fetch_sub(1, atomic::Ordering::Relaxed);
                 }
             })?;
     }
