@@ -197,85 +197,89 @@ pub fn multisig_inheritance_recovery_template<'a>(
         Column::new()
             .align_x(Alignment::Start)
             .max_width(1000.0)
-            .push(
-                path(
-                    color::GREEN,
-                    Some("Primary spending option:".to_string()),
-                    PathSequence::Primary,
-                    primary_path.warning,
-                    primary_path.threshold,
-                    numbered_primary_keys(primary_path),
-                    true,
-                )
-                .map(move |msg| {
-                    if let message::DefinePath::Key(i, message::DefineKey::Edit) = msg {
-                        Message::DefineDescriptor(message::DefineDescriptor::KeysEdit(
-                            PathKind::Primary,
-                            vec![(0, i)],
-                        ))
-                    } else {
-                        Message::DefineDescriptor(message::DefineDescriptor::Path(0, msg))
-                    }
-                }),
-            )
-            .push(
-                path(
-                    color::BLUE,
-                    Some("Inheritance recovery option:".to_string()),
-                    inheritance_path.sequence,
-                    inheritance_path.warning,
-                    inheritance_path.threshold,
-                    inheritance_path
-                        .keys
-                        .iter()
-                        .enumerate()
-                        .map(|(j, inh_key)| {
-                            if let Some(key) = inh_key {
-                                defined_key(
-                                    &key.name,
-                                    color::BLUE,
-                                    localized_format!(
-                                        "Inheritance key #{}",
-                                        "Clave de herencia #{}",
-                                        j + 1
-                                    ),
-                                    true,
-                                )
-                            } else {
-                                undefined_key(
-                                    color::BLUE,
-                                    localized_format!(
-                                        "Inheritance key #{}",
-                                        "Clave de herencia #{}",
-                                        j + 1
-                                    ),
-                                    !(primary_path.keys.iter().any(|k| k.is_none())
-                                        || inheritance_path.keys[0..j].iter().any(|k| k.is_none())),
-                                    true,
-                                )
-                            }
-                            .map(move |msg| message::DefinePath::Key(j, msg))
-                        })
-                        .collect(),
-                    true,
-                )
-                .map(move |msg| {
-                    if let message::DefinePath::Key(j, message::DefineKey::Edit) = msg {
-                        Message::DefineDescriptor(message::DefineDescriptor::KeysEdit(
-                            PathKind::Recovery,
-                            vec![(1, j)],
-                        ))
-                    } else {
-                        Message::DefineDescriptor(message::DefineDescriptor::Path(1, msg))
-                    }
-                }),
-            )
+            .push(numbered_primary_path_section(primary_path))
+            .push(numbered_inheritance_path_section(
+                primary_path,
+                inheritance_path,
+            ))
             .push(second_recovery_path_section(recovery_path))
             .spacing(20),
         true,
         Some(Message::Previous),
         super::template_actions(valid, true),
     )
+}
+
+/// The "Primary spending option" path section (green, numbered keys), each
+/// key set on the primary path only.
+pub(super) fn numbered_primary_path_section(primary_path: &Path) -> Element<'_, Message> {
+    path(
+        color::GREEN,
+        Some("Primary spending option:".to_string()),
+        PathSequence::Primary,
+        primary_path.warning,
+        primary_path.threshold,
+        numbered_primary_keys(primary_path),
+        true,
+    )
+    .map(move |msg| {
+        if let message::DefinePath::Key(i, message::DefineKey::Edit) = msg {
+            Message::DefineDescriptor(message::DefineDescriptor::KeysEdit(
+                PathKind::Primary,
+                vec![(0, i)],
+            ))
+        } else {
+            Message::DefineDescriptor(message::DefineDescriptor::Path(0, msg))
+        }
+    })
+}
+
+/// The "Inheritance recovery option" path section (blue, numbered keys that
+/// are not primary keys). Its slots open in order once every primary key is
+/// set.
+pub(super) fn numbered_inheritance_path_section<'a>(
+    primary_path: &'a Path,
+    inheritance_path: &'a Path,
+) -> Element<'a, Message> {
+    path(
+        color::BLUE,
+        Some("Inheritance recovery option:".to_string()),
+        inheritance_path.sequence,
+        inheritance_path.warning,
+        inheritance_path.threshold,
+        inheritance_path
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(j, inh_key)| {
+                let title =
+                    localized_format!("Inheritance key #{}", "Clave de herencia #{}", j + 1);
+                if let Some(key) = inh_key {
+                    defined_key(&key.name, color::BLUE, title, true)
+                } else {
+                    undefined_key(
+                        color::BLUE,
+                        title,
+                        !(primary_path.keys.iter().any(|k| k.is_none())
+                            || inheritance_path.keys[0..j].iter().any(|k| k.is_none())),
+                        true,
+                    )
+                }
+                .map(move |msg| message::DefinePath::Key(j, msg))
+            })
+            .collect(),
+        true,
+    )
+    .map(move |msg| {
+        if let message::DefinePath::Key(j, message::DefineKey::Edit) = msg {
+            Message::DefineDescriptor(message::DefineDescriptor::KeysEdit(
+                PathKind::Recovery,
+                vec![(1, j)],
+            ))
+        } else {
+            Message::DefineDescriptor(message::DefineDescriptor::Path(1, msg))
+        }
+    })
 }
 
 /// Bespoke "Set keys" editor for the Expanding multisig + inheritance +

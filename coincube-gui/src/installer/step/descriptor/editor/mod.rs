@@ -77,6 +77,19 @@ pub struct DefineDescriptor {
     error: Option<String>,
 }
 
+/// Whether two keys come from the same signer or derive the same signing keys.
+/// A pasted xpub's origin, depth, parent fingerprint and child number are only
+/// claims, so the public key and chain code decide, as in `creation.rs`.
+fn is_same_key(a: &Key, b: &Key) -> bool {
+    let same_account = match (&a.key, &b.key) {
+        (DescriptorPublicKey::XPub(a), DescriptorPublicKey::XPub(b)) => {
+            (a.xkey.public_key, a.xkey.chain_code) == (b.xkey.public_key, b.xkey.chain_code)
+        }
+        (a, b) => a == b,
+    };
+    a.fingerprint == b.fingerprint || same_account
+}
+
 impl DefineDescriptor {
     // Formerly took a `developer_mode` flag that gated the
     // "Generate hot key" button in the old Other-options list. The
@@ -162,6 +175,13 @@ impl DefineDescriptor {
                     self.paths = vec![
                         Path::new_primary_path().with_n_keys(3).with_threshold(2),
                         Path::new_recovery_path(), // inheritance: 1 key, seq 52_596 (~1y)
+                    ];
+                }
+                DescriptorTemplate::TwoOfThreeTwoHeirInheritance => {
+                    self.paths = vec![
+                        Path::new_primary_path().with_n_keys(3).with_threshold(2),
+                        // inheritance: 2-of-3 multisig, seq 52_596 (~1y)
+                        Path::new_recovery_path().with_n_keys(3).with_threshold(2),
                     ];
                 }
                 DescriptorTemplate::MultisigInheritanceRecovery => {
@@ -252,12 +272,59 @@ impl DefineDescriptor {
         self.modal = None;
     }
 
+    /// Whether placing `selected` at `coordinates` would use a key twice in a
+    /// template that needs every key to differ. The key already at
+    /// `coordinates` does not count: it is being replaced.
+    fn reuses_a_key(&self, coordinates: &[(usize, usize)], selected: &key::SelectedKey) -> bool {
+        if !self.descriptor_template.requires_distinct_keys() {
+            return false;
+        }
+        let candidate = match selected {
+            key::SelectedKey::None => return false,
+            key::SelectedKey::Existing(fingerprint) => match self.keys.get(fingerprint) {
+                Some(key) => key,
+                None => return false,
+            },
+            key::SelectedKey::New(key) => key.as_ref(),
+        };
+        self.paths.iter().enumerate().any(|(i, path)| {
+            path.keys.iter().enumerate().any(|(j, placed)| {
+                !coordinates.contains(&(i, j))
+                    && placed
+                        .as_ref()
+                        .is_some_and(|placed| is_same_key(placed, candidate))
+            })
+        })
+    }
+
+    /// Whether two slots hold the same key.
+    fn has_repeated_key(&self) -> bool {
+        let keys: Vec<&Key> = self
+            .paths
+            .iter()
+            .flat_map(|path| path.keys.iter().flatten())
+            .collect();
+        keys.iter()
+            .enumerate()
+            .any(|(i, key)| keys[..i].iter().any(|other| is_same_key(other, key)))
+    }
+
     fn apply_selected_key(
         &mut self,
         hws: &mut HardwareWallets,
         coordinates: Vec<(usize, usize)>,
         key: key::SelectedKey,
     ) {
+        if self.reuses_a_key(&coordinates, &key) {
+            // The picker disables the rows of placed keys, but the Border
+            // Wallet wizard and a pasted xpub hand over a key of their own.
+            // Go back to the picker for this slot, which says why.
+            let modal = self
+                .edit_key_modal(coordinates)
+                .with_error(key::ALREADY_USED_IN_VAULT);
+            self.modal = Some(Box::new(modal));
+            return;
+        }
         match key {
             key::SelectedKey::Existing(fingerprint) => {
                 self.apply_existing_key(coordinates, fingerprint);
@@ -566,6 +633,7 @@ impl DefineDescriptor {
             self.coincube_client.clone(),
             self.cube_encryption_key.clone(),
         )
+        .with_distinct_keys(self.descriptor_template.requires_distinct_keys())
     }
 }
 
@@ -706,6 +774,11 @@ impl Step for DefineDescriptor {
                 Some("This key source is not available for Bitcoin Blake2b yet".to_string());
             return false;
         }
+        // Last check behind the refusal in `apply_selected_key`.
+        if self.descriptor_template.requires_distinct_keys() && self.has_repeated_key() {
+            self.error = Some(key::ALREADY_USED_IN_VAULT.to_string());
+            return false;
+        }
         if self.paths.len() < 2 {
             return false;
         }
@@ -797,6 +870,14 @@ impl Step for DefineDescriptor {
             }
             DescriptorTemplate::TwoOfThreeInheritance => {
                 view::editor::template::inheritance::two_of_three_inheritance_template(
+                    progress,
+                    &self.paths[0],
+                    &self.paths[1],
+                    self.valid(),
+                )
+            }
+            DescriptorTemplate::TwoOfThreeTwoHeirInheritance => {
+                view::editor::template::inheritance::two_of_three_two_heir_inheritance_template(
                     progress,
                     &self.paths[0],
                     &self.paths[1],
@@ -1119,6 +1200,375 @@ mod tests {
             assert!(step.error.is_none());
             assert!(step.modal.is_some());
         }
+    }
+
+    const TWO_HEIR: DescriptorTemplate = DescriptorTemplate::TwoOfThreeTwoHeirInheritance;
+
+    /// A freshly generated, synthetic test key.
+    fn synthetic_key(source: KeySource, name: &str) -> Key {
+        use coincube_core::miniscript::bitcoin::bip32::DerivationPath;
+        let signer = Signer::generate(Network::Signet).unwrap();
+        let path = DerivationPath::from_str("m/48'/1'/0'/2'").unwrap();
+        Key {
+            source,
+            name: name.to_string(),
+            fingerprint: signer.fingerprint(),
+            key: DescriptorPublicKey::from_str(&format!(
+                "[{}/48'/1'/0'/2']{}",
+                signer.fingerprint(),
+                signer.get_extended_pubkey(&path)
+            ))
+            .unwrap(),
+            account: None,
+        }
+    }
+
+    fn signet_context(template: DescriptorTemplate) -> Context {
+        let mut ctx = Context::new(
+            Network::Signet,
+            CoincubeDirectory::new(PathBuf::new()),
+            None,
+            None,
+        );
+        ctx.descriptor_template = template;
+        ctx
+    }
+
+    async fn editor_with(ctx: &Context) -> Sandbox<DefineDescriptor> {
+        let sandbox = Sandbox::new(DefineDescriptor::new(
+            Network::Signet,
+            Arc::new(Mutex::new(Signer::generate(Network::Signet).unwrap())),
+        ));
+        sandbox.load(ctx).await;
+        sandbox
+    }
+
+    /// Places `key` the way the key picker and the Border Wallet wizard do.
+    async fn place(sandbox: &Sandbox<DefineDescriptor>, slot: (usize, usize), key: &Key) {
+        sandbox
+            .update(Message::DefineDescriptor(
+                message::DefineDescriptor::KeysEdited(
+                    vec![slot],
+                    SelectedKey::New(Box::new(key.clone())),
+                ),
+            ))
+            .await;
+    }
+
+    async fn open_picker(
+        sandbox: &Sandbox<DefineDescriptor>,
+        kind: PathKind,
+        slot: (usize, usize),
+    ) {
+        sandbox
+            .update(Message::DefineDescriptor(
+                message::DefineDescriptor::KeysEdit(kind, vec![slot]),
+            ))
+            .await;
+        sandbox.check(|step| assert!(step.modal.is_some()));
+    }
+
+    /// Fills the six slots, primary keys first, and returns their keys.
+    async fn place_six_keys(sandbox: &Sandbox<DefineDescriptor>) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for slot in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)] {
+            let key = synthetic_key(KeySource::Manual, &format!("Key {}-{}", slot.0, slot.1));
+            place(sandbox, slot, &key).await;
+            keys.push(key);
+        }
+        keys
+    }
+
+    #[tokio::test]
+    async fn two_of_three_two_heir_inheritance_sets_both_paths() {
+        let sandbox = editor_with(&signet_context(TWO_HEIR)).await;
+        sandbox.check(|step| {
+            assert_eq!(step.paths.len(), 2);
+            let primary = &step.paths[0];
+            assert_eq!(primary.sequence, PathSequence::Primary);
+            assert_eq!((primary.threshold, primary.keys.len()), (2, 3));
+            let inheritance = &step.paths[1];
+            assert_eq!(inheritance.sequence, PathSequence::Recovery(52_596));
+            assert_eq!((inheritance.threshold, inheritance.keys.len()), (2, 3));
+            assert!(!step.valid(), "no key is chosen yet");
+        });
+        // The delay stays editable, like the other templates'.
+        sandbox
+            .update(Message::DefineDescriptor(message::DefineDescriptor::Path(
+                1,
+                message::DefinePath::SequenceEdited(26_298),
+            )))
+            .await;
+        sandbox.check(|step| {
+            assert_eq!(step.paths[1].sequence, PathSequence::Recovery(26_298));
+        });
+    }
+
+    #[tokio::test]
+    async fn two_of_three_two_heir_inheritance_refuses_a_reused_key() {
+        let border = KeySource::BorderWallet {
+            grid_seed_source: crate::app::settings::GridSeedSource::Independent,
+        };
+        let refused = Some("Already used in this Vault".to_string());
+        for source in every_key_source() {
+            let sandbox = editor_with(&signet_context(TWO_HEIR)).await;
+            let reused = synthetic_key(source.clone(), "Reused");
+            place(&sandbox, (0, 0), &reused).await;
+
+            // The picker disables the row of a key used on the other path.
+            sandbox.check(|step| {
+                assert_eq!(
+                    step.edit_key_modal(vec![(1, 0)])
+                        .key_unavailable_reason(reused.fingerprint, &source),
+                    refused,
+                    "{source:?}"
+                );
+            });
+
+            // Choosing it anyway places nothing.
+            open_picker(&sandbox, PathKind::Recovery, (1, 0)).await;
+            sandbox
+                .update(SelectKeySource::route(
+                    key::SelectKeySourceMessage::SelectKey(reused.fingerprint),
+                ))
+                .await;
+            sandbox.check(|step| assert!(step.paths[1].keys[0].is_none(), "{:?}", source));
+
+            // Neither does a selection that never went through its rows, in
+            // either order of the paths.
+            sandbox
+                .update(Message::DefineDescriptor(
+                    message::DefineDescriptor::KeysEdited(
+                        vec![(1, 0)],
+                        SelectedKey::Existing(reused.fingerprint),
+                    ),
+                ))
+                .await;
+            sandbox.check(|step| assert!(step.paths[1].keys[0].is_none(), "{:?}", source));
+            let heir = synthetic_key(source.clone(), "Heir");
+            place(&sandbox, (1, 0), &heir).await;
+            place(&sandbox, (0, 1), &heir).await;
+            sandbox.check(|step| assert!(step.paths[0].keys[1].is_none(), "{:?}", source));
+        }
+
+        // The Border Wallet wizard and a pasted xpub hand over a new key: the
+        // same one again is refused under another name, source or origin
+        // fingerprint. The refusal returns to the picker and changes nothing.
+        let sandbox = editor_with(&signet_context(TWO_HEIR)).await;
+        let first = synthetic_key(KeySource::Manual, "First");
+        place(&sandbox, (0, 0), &first).await;
+        let mut renamed = first.clone();
+        renamed.name = "Border Wallet".to_string();
+        renamed.source = border;
+        let mut other_origin = renamed.clone();
+        other_origin.fingerprint = Fingerprint::from_str("8a550171").unwrap();
+        other_origin.key = DescriptorPublicKey::from_str(
+            &first
+                .key
+                .to_string()
+                .replace(&first.fingerprint.to_string(), "8a550171"),
+        )
+        .unwrap();
+        // Everything in the xpub but the public key and chain code can be
+        // rewritten without changing the keys derived from it.
+        let mut other_metadata = other_origin.clone();
+        let DescriptorPublicKey::XPub(xpub) = &mut other_metadata.key else {
+            panic!("an xpub");
+        };
+        xpub.xkey.parent_fingerprint = Fingerprint::from_str("0badc0de").unwrap();
+        xpub.xkey.depth += 1;
+        xpub.xkey.child_number = ChildNumber::from_normal_idx(7).unwrap();
+        // As pasted: the rewritten xpub still parses.
+        other_metadata.key =
+            DescriptorPublicKey::from_str(&other_metadata.key.to_string()).unwrap();
+        for again in [renamed, other_origin, other_metadata.clone()] {
+            for slot in [(1, 0), (0, 1)] {
+                place(&sandbox, slot, &again).await;
+                sandbox.check(|step| {
+                    assert!(step.paths[slot.0].keys[slot.1].is_none(), "{:?}", slot);
+                    assert_eq!(step.keys.len(), 1);
+                    assert_eq!(step.keys[&first.fingerprint], first);
+                    assert!(step.modal.is_some(), "the picker says why");
+                });
+            }
+        }
+
+        // The key already in a slot may be set there again.
+        place(&sandbox, (0, 0), &first).await;
+        sandbox.check(|step| {
+            assert_eq!(step.paths[0].keys[0].as_ref(), Some(&first));
+            assert!(step.modal.is_none());
+        });
+
+        // Six distinct keys apply; a repeat that got into the editor's state
+        // some other way does not.
+        let mut ctx = signet_context(TWO_HEIR);
+        let sandbox = editor_with(&ctx).await;
+        let keys = place_six_keys(&sandbox).await;
+        sandbox.check(|step| {
+            assert!(step.valid());
+            assert!(step.apply(&mut ctx), "{:?}", step.error);
+            step.paths[1].keys[2] = Some(keys[0].clone());
+            ctx.descriptor = None;
+            assert!(!step.apply(&mut ctx));
+            assert_eq!(step.error, refused);
+            assert!(ctx.descriptor.is_none());
+
+            // Nor does the same signing key under rewritten xpub metadata.
+            step.paths[0].keys[0] = Some(first.clone());
+            step.paths[1].keys[2] = Some(other_metadata.clone());
+            for key in [&first, &other_metadata] {
+                step.keys.insert(key.fingerprint, key.clone());
+            }
+            assert!(!step.apply(&mut ctx));
+            assert_eq!(step.error, refused);
+            assert!(ctx.descriptor.is_none());
+        });
+    }
+
+    /// Only the 2-of-3 with 2-of-3 inheritance template refuses every reuse:
+    /// the others still take a hardware, xpub or Border Wallet key twice.
+    #[tokio::test]
+    async fn other_templates_still_take_a_key_on_two_paths() {
+        for template in [
+            DescriptorTemplate::SimpleInheritance,
+            DescriptorTemplate::Custom,
+            DescriptorTemplate::MultisigSecurity,
+            DescriptorTemplate::TwoOfThreeInheritance,
+            DescriptorTemplate::MultisigInheritanceRecovery,
+            DescriptorTemplate::ExpandingMultisigInheritanceRecovery,
+        ] {
+            let sandbox = editor_with(&signet_context(template)).await;
+            let key = synthetic_key(KeySource::Manual, "Shared");
+            place(&sandbox, (0, 0), &key).await;
+            sandbox.check(|step| {
+                assert_eq!(
+                    step.edit_key_modal(vec![(1, 0)])
+                        .key_unavailable_reason(key.fingerprint, &key.source),
+                    None,
+                    "{template:?}"
+                );
+            });
+            sandbox
+                .update(Message::DefineDescriptor(
+                    message::DefineDescriptor::KeysEdited(
+                        vec![(1, 0)],
+                        SelectedKey::Existing(key.fingerprint),
+                    ),
+                ))
+                .await;
+            sandbox.check(|step| {
+                assert_eq!(step.paths[1].keys[0].as_ref(), Some(&key), "{template:?}");
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn two_of_three_two_heir_inheritance_takes_mobile_keys() {
+        use crate::installer::descriptor::KeychainKeyOwner;
+        use crate::services::coincube::CubeKeyRaw;
+        let mut ctx = signet_context(TWO_HEIR);
+        let sandbox = editor_with(&ctx).await;
+        for j in 0..3 {
+            let key = synthetic_key(KeySource::Manual, &format!("Primary {j}"));
+            place(&sandbox, (0, j), &key).await;
+        }
+
+        // Three invited keyholders, each with the Mobile key they shared.
+        let mut members = Vec::new();
+        for j in 0..3u64 {
+            let (key_id, owner_id, contact_id) = (70 + j, 80 + j, 90 + j);
+            let shared = synthetic_key(KeySource::Manual, "");
+            let DescriptorPublicKey::XPub(xpub) = &shared.key else {
+                panic!("an xpub");
+            };
+            open_picker(&sandbox, PathKind::Recovery, (1, j as usize)).await;
+            sandbox
+                .update(SelectKeySource::route(
+                    key::SelectKeySourceMessage::SelectKeychainKey(key::ResolvedCubeKey {
+                        raw: CubeKeyRaw {
+                            xpub_envelope: None,
+                            id: key_id,
+                            name: format!("Heir {j}"),
+                            xpub: xpub.xkey.to_string(),
+                            fingerprint: shared.fingerprint.to_string(),
+                            derivation_path: "m/48'/1'/0'/2'".to_string(),
+                            network: "signet".to_string(),
+                            status: "active".to_string(),
+                            primary_owner_id: owner_id,
+                            keychain_id: Some(1),
+                            curve: "secp256k1".to_string(),
+                            taproot: true,
+                            cube_id: 1,
+                            created_at: "2026-07-20T00:00:00Z".to_string(),
+                            updated_at: "2026-07-20T00:00:00Z".to_string(),
+                            owner_user_id: owner_id,
+                            owner_email: format!("heir{j}@example.com"),
+                            is_own_key: false,
+                            used_by_vault: false,
+                            recovery_role: String::new(),
+                            btcb2_signing: None,
+                        },
+                        owner: KeychainKeyOwner::Contact {
+                            primary_owner_id: owner_id,
+                            contact_id,
+                            contact_email: format!("heir{j}@example.com"),
+                            contact_display_name: None,
+                        },
+                    }),
+                ))
+                .await;
+            sandbox
+                .update(SelectKeySource::route(key::SelectKeySourceMessage::Next))
+                .await;
+            sandbox.check(|step| assert!(step.modal.is_none(), "heir {} is placed", j));
+            members.push((
+                shared.fingerprint,
+                key_id,
+                Some(contact_id),
+                PathKind::Recovery,
+            ));
+        }
+
+        sandbox.check(|step| {
+            assert!(step.valid());
+            assert!(step.apply(&mut ctx), "{:?}", step.error);
+            assert_eq!(
+                ctx.connect_vault_members
+                    .iter()
+                    .map(|m| (m.fingerprint, m.key_id, m.contact_id, m.path_kind))
+                    .collect::<Vec<_>>(),
+                members
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn two_of_three_two_heir_inheritance_builds_a_p2wsh_descriptor() {
+        let mut ctx = signet_context(TWO_HEIR);
+        let sandbox = editor_with(&ctx).await;
+        let keys = place_six_keys(&sandbox).await;
+        sandbox.check(|step| assert!(step.apply(&mut ctx), "{:?}", step.error));
+
+        let descriptor = ctx.descriptor.as_ref().expect("a descriptor");
+        assert!(descriptor.to_string().starts_with("wsh("), "{}", descriptor);
+        let fingerprints = |keys: &[Key]| {
+            keys.iter()
+                .map(|key| key.fingerprint)
+                .collect::<HashSet<_>>()
+        };
+        let signers = |path: &PathInfo| {
+            let (threshold, origins) = path.thresh_origins();
+            (threshold, origins.into_keys().collect::<HashSet<_>>())
+        };
+        let policy = descriptor.policy();
+        assert_eq!(
+            signers(policy.primary_path()),
+            (2, fingerprints(&keys[..3]))
+        );
+        let recovery = policy.recovery_paths();
+        assert_eq!(recovery.keys().copied().collect::<Vec<_>>(), vec![52_596]);
+        assert_eq!(signers(&recovery[&52_596]), (2, fingerprints(&keys[3..])));
     }
 
     /// Every key source the creation gate knows, one of each.

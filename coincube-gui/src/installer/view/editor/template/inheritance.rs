@@ -9,7 +9,12 @@ use crate::installer::{
     view::{
         editor::{
             defined_key, path,
-            template::diagram::{PolicyRow, Timelock},
+            template::{
+                diagram::{PolicyRow, Timelock},
+                multisig_security_wallet::{
+                    numbered_inheritance_path_section, numbered_primary_path_section,
+                },
+            },
             undefined_key,
         },
         layout_with_actions,
@@ -73,6 +78,63 @@ pub fn two_of_three_inheritance_description(
                 timelock: Timelock::After(0.5),
             },
         ],
+    )
+}
+
+pub fn two_of_three_two_heir_inheritance_description(
+    progress: (usize, usize),
+    ui_instance: u64,
+    show_keychain_tip: bool,
+) -> Element<'static, Message> {
+    super::template_introduction(
+        progress,
+        ui_instance,
+        show_keychain_tip,
+        "2-of-3 multisig with 2-of-3 inheritance",
+        "You need 6 keys: three Primary Keys and three Inheritance Keys.",
+        "Any two Primary Keys can spend now. After the configured inactivity delay, any two Inheritance Keys can recover your funds.",
+        "Choose separate signing devices for the inheritance keys where practical.",
+        vec![
+            PolicyRow {
+                label: "Primary spending policy",
+                keys: vec![(1, color::GREEN), (2, color::GREEN), (3, color::GREEN)],
+                box_label: "2-of-3 multisig",
+                timelock: Timelock::None,
+            },
+            PolicyRow {
+                label: "Inheritance recovery policy",
+                keys: vec![(4, color::BLUE), (5, color::BLUE), (6, color::BLUE)],
+                box_label: "2-of-3 multisig",
+                timelock: Timelock::After(0.5),
+            },
+        ],
+    )
+}
+
+/// "Set keys" editor for the 2-of-3 multisig + 2-of-3 inheritance template:
+/// a 2-of-3 primary policy (green) and a 2-of-3 inheritance policy (blue)
+/// over three other keys.
+pub fn two_of_three_two_heir_inheritance_template<'a>(
+    progress: (usize, usize),
+    primary_path: &'a Path,
+    inheritance_path: &'a Path,
+    valid: bool,
+) -> Element<'a, Message> {
+    layout_with_actions(
+        progress,
+        "Set keys",
+        Column::new()
+            .align_x(Alignment::Start)
+            .max_width(1000.0)
+            .push(numbered_primary_path_section(primary_path))
+            .push(numbered_inheritance_path_section(
+                primary_path,
+                inheritance_path,
+            ))
+            .spacing(20),
+        true,
+        Some(Message::Previous),
+        super::template_actions(valid, true),
     )
 }
 

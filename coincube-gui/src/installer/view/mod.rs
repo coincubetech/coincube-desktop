@@ -4062,6 +4062,7 @@ mod tests {
             DescriptorTemplate::Custom,
             DescriptorTemplate::MultisigSecurity,
             DescriptorTemplate::TwoOfThreeInheritance,
+            DescriptorTemplate::TwoOfThreeTwoHeirInheritance,
             DescriptorTemplate::MultisigInheritanceRecovery,
             DescriptorTemplate::ExpandingMultisigInheritanceRecovery,
         ] {
