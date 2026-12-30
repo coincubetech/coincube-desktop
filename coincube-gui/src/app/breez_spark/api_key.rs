@@ -214,7 +214,16 @@ enum FetchError {
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Request(e) => write!(f, "{}", e),
+            Self::Request(e) => {
+                write!(f, "{}", e)?;
+                // reqwest's own text leaves out the cause (DNS, TLS, timeout).
+                let mut cause = std::error::Error::source(e);
+                while let Some(e) = cause {
+                    write!(f, ": {}", e)?;
+                    cause = e.source();
+                }
+                Ok(())
+            }
             Self::Status(status) => write!(f, "the API answered {}", status),
             Self::TooLarge => f.write_str("the response is too large"),
             Self::Malformed => f.write_str("the response holds no usable key"),
@@ -364,6 +373,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let (requests, received) = mpsc::unbounded_channel();
+        let silent = response.is_none();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request = Vec::new();
@@ -382,12 +392,14 @@ mod tests {
                 }
             }
         });
-        let timeout = if cfg!(windows) { 2000 } else { 1000 };
-        let server = KeyServer {
-            base_url,
-            timeout: Duration::from_millis(timeout),
+        // Short only for the server that never answers: a busy test host must
+        // not time out the others.
+        let timeout = if silent {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(30)
         };
-        (server, received)
+        (KeyServer { base_url, timeout }, received)
     }
 
     fn http(status: &str, body: &str) -> Option<String> {
@@ -518,7 +530,8 @@ mod tests {
         );
         // The refresh is a detached task; wait for what it leaves behind.
         tokio::time::timeout(Duration::from_secs(10), async {
-            while read_cache(dir.path(), &server.base_url).unwrap().key != "new-key" {
+            // On Windows a read that meets the replacement can fail.
+            while read_cache(dir.path(), &server.base_url).is_none_or(|e| e.key != "new-key") {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
