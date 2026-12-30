@@ -21,7 +21,7 @@ use crate::{
         settings::{self, update_settings_file},
         state::{vault::export::VaultExportModal, State},
         view,
-        wallet::Wallet,
+        wallet::{registration_name, Wallet},
         Config,
     },
     daemon::Daemon,
@@ -792,8 +792,10 @@ async fn register_wallet(
     let descriptor = wallet.inheritance_descriptor().ok_or_else(|| {
         Error::Unexpected("This account uses an imported public descriptor.".into())
     })?;
+    let descriptor = descriptor.to_string();
+    let name = registration_name(hw.device_kind(), &wallet.name, &descriptor);
     let hmac = hw
-        .register_wallet(&wallet.name, &descriptor.to_string())
+        .register_wallet(&name, &descriptor)
         .await
         .map_err(Error::from)?;
 
@@ -1307,6 +1309,47 @@ mod chain_tests {
         assert_eq!(keys[&phone].keychain_key_id, Some(7));
         assert_eq!(keys[&other].keychain_key_id, None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_registers_a_jade_with_the_short_name() {
+        let descriptor = crate::app::state::vault::test_support::unified::fixture().descriptor;
+        let wallet = Arc::new(Wallet::new(descriptor));
+        let root = tempfile::tempdir().unwrap();
+        let dir = CoincubeDirectory::new(root.path().to_owned());
+        let network_dir = dir.network_directory(wallet.chain);
+        std::fs::create_dir_all(network_dir.path()).unwrap();
+        let settings = settings::Settings {
+            wallets: vec![settings::WalletSettings {
+                name: wallet.name.clone(),
+                alias: None,
+                descriptor_checksum: wallet.descriptor_checksum.clone(),
+                pinned_at: wallet.pinned_at,
+                keys: vec![],
+                hardware_wallets: vec![],
+                start_internal_bitcoind: None,
+                pending_rescan: None,
+                keychain_keys_recorded: false,
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            network_dir.path().join(settings::SETTINGS_FILE_NAME),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let fake = crate::hw::test_jade::FakeJade::default();
+        let device = async_hwi::jade::Jade::new(fake.clone());
+        let fingerprint = async_hwi::HWI::get_master_fingerprint(&device)
+            .await
+            .unwrap();
+        let updated = register_wallet(dir, Arc::new(device), fingerprint, wallet.clone())
+            .await
+            .unwrap();
+        fake.assert_registration(&wallet);
+        assert_eq!(updated.name, wallet.name);
+        let stored = settings::Settings::from_file(&network_dir).unwrap();
+        assert_eq!(stored.wallets[0].name, wallet.name);
     }
 
     /// HW-1 Amendment B: on both Bitcoin Blake2b chains, as on Bitcoin,

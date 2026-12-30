@@ -19,7 +19,11 @@ use coincube_ui::{component::form, widget::Element};
 use async_hwi::DeviceKind;
 
 use crate::{
-    app::{settings::KeySetting, state::vault::export::VaultExportModal, wallet::wallet_name},
+    app::{
+        settings::KeySetting,
+        state::vault::export::VaultExportModal,
+        wallet::{registration_name, wallet_name},
+    },
     backup::Backup,
     export::{ImportExportMessage, ImportExportType, Progress},
     hw::{HardwareWallet, HardwareWallets},
@@ -627,6 +631,7 @@ async fn register_wallet(
     name: String,
     descriptor: String,
 ) -> Result<(Fingerprint, Option<[u8; 32]>), Error> {
+    let name = registration_name(hw.device_kind(), &name, &descriptor);
     let hmac = hw
         .register_wallet(&name, &descriptor)
         .await
@@ -845,6 +850,49 @@ mod vault_round_trip_tests {
 mod backup_chain_tests {
     use super::*;
     use crate::{chain::ChainId, dir::CoincubeDirectory};
+
+    #[tokio::test]
+    async fn installer_registers_a_jade_with_the_short_name() {
+        use crate::{app::wallet::Wallet, hw::test_jade::FakeJade};
+        use iced::futures::StreamExt;
+
+        let descriptor = crate::app::state::vault::test_support::unified::fixture().descriptor;
+        let wallet = Wallet::new(descriptor.clone());
+        let mut step = RegisterDescriptor::new_create_wallet();
+        step.descriptor = Some(descriptor);
+        let mut hws = HardwareWallets::new(
+            CoincubeDirectory::new(std::env::temp_dir()),
+            Network::Bitcoin,
+        );
+        let fake = FakeJade::default();
+        let device = async_hwi::jade::Jade::new(fake.clone());
+        let fingerprint = async_hwi::HWI::get_master_fingerprint(&device)
+            .await
+            .unwrap();
+        hws.list.push(HardwareWallet::Supported {
+            id: "jade".into(),
+            device: Arc::new(device),
+            kind: DeviceKind::Jade,
+            fingerprint,
+            version: None,
+            registered: Some(false),
+            alias: None,
+        });
+        let task = step.update(&mut hws, Message::Select(0));
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        let Some(iced_runtime::Action::Output(Message::WalletRegistered(Ok((registered, None))))) =
+            stream.next().await
+        else {
+            panic!("expected successful Jade registration");
+        };
+        assert_eq!(registered, fingerprint);
+        fake.assert_registration(&wallet);
+        assert_eq!(step.descriptor, wallet.inheritance_descriptor().cloned());
+        assert_eq!(
+            wallet_name(step.descriptor.as_ref().unwrap()),
+            format!("Coincube-{}", wallet.descriptor_checksum)
+        );
+    }
 
     #[test]
     fn restore_preserves_an_existing_bitcoin_taproot_vault() {

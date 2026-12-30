@@ -48,6 +48,25 @@ pub fn wallet_name(main_descriptor: &CoincubeDescriptor) -> String {
     )
 }
 
+/// Jade allows 15 printable, non-space ASCII characters. Keep the saved name
+/// wherever possible since devices such as Ledger bind registrations to it.
+pub(crate) fn registration_name<'a>(
+    kind: async_hwi::DeviceKind,
+    saved: &'a str,
+    descriptor: &str,
+) -> std::borrow::Cow<'a, str> {
+    if kind != async_hwi::DeviceKind::Jade
+        || ((1..=15).contains(&saved.len()) && saved.bytes().all(|byte| byte.is_ascii_graphic()))
+    {
+        return saved.into();
+    }
+
+    let (_, checksum) = descriptor
+        .split_once('#')
+        .expect("a displayed CoincubeDescriptor includes its checksum");
+    format!("Vault-{checksum}").into()
+}
+
 /// The vault's technical identity: `sha256(descriptor)[..4]`, rendered as 8
 /// lowercase hex. Same descriptor → same id; distinct from any individual
 /// signer's BIP-32 master fingerprint.
@@ -1003,6 +1022,50 @@ mod tests {
     use std::str::FromStr;
 
     const DESC: &str = "wsh(or_d(multi(2,[ffd63c8d/48'/1'/0'/2']tpubDExA3EC3iAsPxPhFn4j6gMiVup6V2eH3qKyk69RcTc9TTNRfFYVPad8bJD5FCHVQxyBT4izKsvr7Btd2R4xmQ1hZkvsqGBaeE82J71uTK4N/<0;1>/*,[de6eb005/48'/1'/0'/2']tpubDFGuYfS2JwiUSEXiQuNGdT3R7WTDhbaE6jbUhgYSSdhmfQcSx7ZntMPPv7nrkvAqjpj3jX9wbhSGMeKVao4qAzhbNyBi7iQmv5xxQk6H6jz/<0;1>/*),and_v(v:pkh([ffd63c8d/48'/1'/0'/2']tpubDExA3EC3iAsPxPhFn4j6gMiVup6V2eH3qKyk69RcTc9TTNRfFYVPad8bJD5FCHVQxyBT4izKsvr7Btd2R4xmQ1hZkvsqGBaeE82J71uTK4N/<2;3>/*),older(3))))#p9ax3xxp";
+
+    #[test]
+    fn jade_registration_name_is_short() {
+        let descriptor = CoincubeDescriptor::from_str(DESC).unwrap();
+        let saved = wallet_name(&descriptor);
+        assert_eq!(saved, "Coincube-p9ax3xxp");
+        let name = registration_name(async_hwi::DeviceKind::Jade, &saved, DESC);
+        assert_eq!(name, "Vault-p9ax3xxp");
+        assert_eq!(name.len(), 14);
+    }
+
+    #[test]
+    fn jade_registration_name_follows_the_device_rule() {
+        let jade = async_hwi::DeviceKind::Jade;
+        for name in ["!", "12345678901234~", "Splitp9ax3xxp", "My-Vault"] {
+            assert_eq!(registration_name(jade, name, DESC), name);
+        }
+        for name in [
+            "",
+            "1234567890123456",
+            "My Vault",
+            "Café",
+            "A\tB",
+            "A\0B",
+            "A\x7fB",
+        ] {
+            assert_eq!(registration_name(jade, name, DESC), "Vault-p9ax3xxp");
+        }
+    }
+
+    #[test]
+    fn other_devices_keep_the_vault_name() {
+        use async_hwi::DeviceKind;
+        for kind in [
+            DeviceKind::Ledger,
+            DeviceKind::Specter,
+            DeviceKind::Coldcard,
+            DeviceKind::BitBox02,
+        ] {
+            for name in ["Coincube-p9ax3xxp", "My Vault", "Café"] {
+                assert_eq!(registration_name(kind, name, DESC), name);
+            }
+        }
+    }
 
     /// The canonicalisation contract for [`descriptor_id_fingerprint`], pinned
     /// against `grpc/descriptor_fingerprint_vectors.json` — the file Keychain

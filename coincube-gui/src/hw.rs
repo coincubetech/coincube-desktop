@@ -5,7 +5,10 @@ use std::{
 };
 
 use crate::{
-    app::{settings, wallet::Wallet},
+    app::{
+        settings,
+        wallet::{registration_name, Wallet},
+    },
     dir::CoincubeDirectory,
 };
 use async_hwi::{
@@ -1558,9 +1561,9 @@ async fn handle_jade_device(
     }
 }
 
-async fn handle_ready_jade(
+async fn handle_ready_jade<T: jade::Transport + Send + Sync + 'static>(
     id: String,
-    device: Jade<async_hwi::jade::SerialTransport>,
+    device: Jade<T>,
     wallet: Option<&Wallet>,
     keys_aliases: Option<&HashMap<Fingerprint, String>>,
 ) -> Result<HardwareWallet, HWIError> {
@@ -1598,8 +1601,15 @@ async fn handle_ready_jade(
                 });
             };
             let desc = descriptor.to_string();
-            let device = device.with_wallet(wallet.name.clone());
-            let registered = device.is_wallet_registered(&wallet.name, &desc).await?;
+            let name = registration_name(kind, &wallet.name, &desc);
+            let registered = device.is_wallet_registered(&name, &desc).await?;
+            // A generated name may already belong to another policy. Jade
+            // displays addresses by name alone, so verify the policy first.
+            let device = if registered || name == wallet.name {
+                device.with_wallet(name.into_owned())
+            } else {
+                device
+            };
             Ok(HardwareWallet::Supported {
                 id: id.clone(),
                 kind,
@@ -1803,6 +1813,111 @@ pub(crate) fn resolve_phone_target(
 }
 
 #[cfg(test)]
+pub(crate) mod test_jade {
+    use super::*;
+    use crate::app::state::vault::test_support::unified;
+    use coincube_core::miniscript::bitcoin::{bip32::DerivationPath, secp256k1::Secp256k1};
+    use serde_json::{json, Value};
+
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct FakeJade {
+        registration: Arc<Mutex<Option<Value>>>,
+        address_name: Arc<Mutex<Option<String>>>,
+    }
+
+    impl FakeJade {
+        pub(crate) fn assert_registration(&self, wallet: &Wallet) {
+            let registration = self.registration.lock().unwrap();
+            let request = registration.as_ref().unwrap();
+            assert_eq!(
+                request["descriptor_name"],
+                format!("Vault-{}", wallet.descriptor_checksum)
+            );
+            let mut descriptor = request["descriptor"].as_str().unwrap().to_owned();
+            for (key, value) in request["datavalues"].as_object().unwrap() {
+                descriptor = descriptor.replace(key, value.as_str().unwrap());
+            }
+            let parsed = descriptor
+                .parse::<coincube_core::descriptors::CoincubeDescriptor>()
+                .unwrap();
+            assert_eq!(
+                parsed.to_string(),
+                wallet.inheritance_descriptor().unwrap().to_string()
+            );
+        }
+
+        pub(super) fn address_name(&self) -> Option<String> {
+            self.address_name.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl jade::Transport for FakeJade {
+        async fn request<
+            S: serde::Serialize + Send + Unpin,
+            D: serde::de::DeserializeOwned + Unpin + Send,
+        >(
+            &self,
+            method: &str,
+            params: Option<S>,
+        ) -> Result<jade::api::Response<D>, jade::JadeError> {
+            let params = serde_json::to_value(params).unwrap();
+            let result = match method {
+                "get_version_info" => json!({
+                    "JADE_VERSION": "1.0.0", "JADE_STATE": "READY", "JADE_NETWORKS": "MAIN"
+                }),
+                "get_xpub" => json!(unified::signer(21)
+                    .xpub_at(&DerivationPath::master(), &Secp256k1::new())
+                    .to_string()),
+                "register_descriptor" => {
+                    let name = params["descriptor_name"].as_str().unwrap();
+                    if name.len() > 15 {
+                        return Err(jade::JadeError::Rpc(jade::api::Error {
+                            code: jade::api::ErrorCode::BadParameters as i32,
+                            message: Some("Missing or invalid descriptor name parameter".into()),
+                            data: None,
+                        }));
+                    }
+                    *self.registration.lock().unwrap() = Some(params);
+                    json!(true)
+                }
+                "get_registered_descriptors" => {
+                    let registration = self.registration.lock().unwrap();
+                    match registration.as_ref() {
+                        Some(request) => json!({
+                            (request["descriptor_name"].as_str().unwrap()): {
+                                "descriptor_len": request["descriptor"].as_str().unwrap().len(),
+                                "num_datavalues": request["datavalues"].as_object().unwrap().len()
+                            }
+                        }),
+                        None => json!({}),
+                    }
+                }
+                "get_registered_descriptor" => {
+                    let registration = self.registration.lock().unwrap();
+                    let request = registration.as_ref().unwrap();
+                    assert_eq!(params["descriptor_name"], request["descriptor_name"]);
+                    request.clone()
+                }
+                "get_receive_address" => {
+                    *self.address_name.lock().unwrap() =
+                        Some(params["descriptor_name"].as_str().unwrap().into());
+                    json!("synthetic-address")
+                }
+                _ => panic!("unexpected Jade request {}", method),
+            };
+            Ok(jade::api::Response {
+                id: "test".into(),
+                seqlen: None,
+                seqnum: None,
+                result: Some(serde_json::from_value(result).unwrap()),
+                error: None,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::phone_signer::mdns::DiscoveredPhone;
@@ -1873,6 +1988,68 @@ mod tests {
         }
         // Resolving the folder writes nothing.
         assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn ready_jade_finds_a_vault_under_its_short_name() {
+        let wallet =
+            Wallet::new(crate::app::state::vault::test_support::unified::fixture().descriptor);
+        assert_eq!(wallet.name.len(), 17);
+        let fake = test_jade::FakeJade::default();
+        let jade = Jade::new(fake.clone());
+        let descriptor = wallet.inheritance_descriptor().unwrap().to_string();
+        assert!(jade
+            .register_wallet(&wallet.name, &descriptor)
+            .await
+            .is_err());
+        let short = format!("Vault-{}", wallet.descriptor_checksum);
+        jade.register_wallet(&short, &descriptor).await.unwrap();
+
+        let HardwareWallet::Supported {
+            device, registered, ..
+        } = handle_ready_jade("jade".into(), jade, Some(&wallet), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the Vault's Jade");
+        };
+        assert_eq!(registered, Some(true));
+        device
+            .display_address(&async_hwi::AddressScript::Miniscript {
+                index: 0,
+                change: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fake.address_name(), Some(short));
+    }
+
+    #[tokio::test]
+    async fn jade_does_not_display_another_vault_using_the_short_name() {
+        let wallet =
+            Wallet::new(crate::app::state::vault::test_support::unified::fixture().descriptor);
+        let fake = test_jade::FakeJade::default();
+        let jade = Jade::new(fake.clone());
+        let short = format!("Vault-{}", wallet.descriptor_checksum);
+        jade.register_wallet(&short, DESC).await.unwrap();
+
+        let HardwareWallet::Supported {
+            device, registered, ..
+        } = handle_ready_jade("jade".into(), jade, Some(&wallet), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the Vault's Jade");
+        };
+        assert_eq!(registered, Some(false));
+        assert!(device
+            .display_address(&async_hwi::AddressScript::Miniscript {
+                index: 0,
+                change: false,
+            })
+            .await
+            .is_err());
+        assert_eq!(fake.address_name(), None);
     }
 
     /// A Jade that never answers, as one probed while it boots.
