@@ -51,6 +51,9 @@ use crate::{
 
 const MAX_ALIAS_LEN: usize = 24;
 
+/// Why a key placed in another slot can't be picked again.
+pub(super) const ALREADY_USED_IN_VAULT: &str = "Already used in this Vault";
+
 /// A `CubeKeyRaw` enriched with resolved owner identity (self vs. contact).
 #[derive(Debug, Clone)]
 pub struct ResolvedCubeKey {
@@ -381,6 +384,8 @@ pub struct SelectKeySource {
     accounts: HashMap<Fingerprint, ChildNumber>,
     /// Informations about the actual spending path.
     actual_path: PathData,
+    /// Refuse any key already placed in the Vault, whatever its source.
+    distinct_keys: bool,
     master_signer: Arc<Mutex<Signer>>,
     /// Cube UUID for fetching Keychain keys from the API.
     cube_id: Option<String>,
@@ -474,6 +479,7 @@ impl SelectKeySource {
             keys,
             accounts,
             actual_path,
+            distinct_keys: false,
             master_signer,
             cube_id,
             coincube_client,
@@ -498,6 +504,22 @@ impl SelectKeySource {
             form_account: None,
         }
     }
+
+    /// Refuse any key already placed in the Vault, whatever its source, for a
+    /// template whose keys must all differ.
+    #[must_use]
+    pub(super) fn with_distinct_keys(mut self, distinct_keys: bool) -> Self {
+        self.distinct_keys = distinct_keys;
+        self
+    }
+
+    /// Open with `error` shown, after a selection was refused.
+    #[must_use]
+    pub(super) fn with_error(mut self, error: &str) -> Self {
+        self.error = Some(error.to_string());
+        self
+    }
+
     fn already_used_keys(
         &self,
     ) -> Vec<(
@@ -518,12 +540,19 @@ impl SelectKeySource {
     /// the slot being edited, or `None` when it can. Single source of truth
     /// for both the row's disabled state and the caption explaining it —
     /// deriving those separately let them drift apart.
-    fn key_unavailable_reason(&self, fg: Fingerprint, source: &KeySource) -> Option<String> {
+    pub(super) fn key_unavailable_reason(
+        &self,
+        fg: Fingerprint,
+        source: &KeySource,
+    ) -> Option<String> {
         if !source.available_for_creation(self.chain) {
             return Some("This key source is not available for Bitcoin Blake2b yet".to_string());
         }
         if self.actual_path.keys.iter().any(|key_fg| key_fg == &fg) {
             return Some("Key already used in this path".to_string());
+        }
+        if self.distinct_keys && self.key_placed_elsewhere(fg) {
+            return Some(ALREADY_USED_IN_VAULT.to_string());
         }
         // Keychain keys ("one Keychain key per owner per Vault") and the Cube
         // Key are barred from a second spending path. Every other source may
@@ -1496,7 +1525,7 @@ impl SelectKeySource {
         } else if used_elsewhere {
             Some(localized_copy("Used by another Vault").to_string())
         } else if key_reused {
-            Some(localized_copy("Already used in this Vault").to_string())
+            Some(localized_copy(ALREADY_USED_IN_VAULT).to_string())
         } else if owner_blocked {
             Some(localized_copy("Already selected").to_string())
         } else {

@@ -161,6 +161,13 @@ pub fn choose_descriptor_template(
                 DescriptorTemplate::TwoOfThreeInheritance,
             ))
             .push(template_card(
+                "multisig-two-heir",
+                ui_instance,
+                "2-of-3 multisig with 2-of-3 inheritance",
+                "Any two primary keys spend now; any two of three heir keys can recover later. 6 keys.",
+                DescriptorTemplate::TwoOfThreeTwoHeirInheritance,
+            ))
+            .push(template_card(
                 "multisig-backup",
                 ui_instance,
                 "Multisig with inheritance & backup recovery",
@@ -528,9 +535,209 @@ mod tests {
         probe
     }
 
+    const TWO_HEIR_TITLE: &str = "2-of-3 multisig with 2-of-3 inheritance";
+
     #[test]
-    fn six_cards_dispatch_exactly_one_real_template_intent() {
+    fn two_of_three_two_heir_inheritance_card_is_listed() {
+        use coincube_ui::locale::{render_in, Language};
+        let chooser = |language| {
+            render_in(language, || {
+                inspect(
+                    "chooser-two-heir",
+                    choose_descriptor_template((1, 12), 41),
+                    (1440, 900),
+                    "dark",
+                    coincube_ui::theme::Theme::dark(),
+                )
+            })
+        };
+        let english = chooser(Language::English);
+        let labels: Vec<&str> = english.labels.iter().map(|(l, _)| l.as_str()).collect();
+        let previous = labels
+            .iter()
+            .position(|label| *label == "2-of-3 multisig with inheritance")
+            .expect("the 2-of-3 multisig with inheritance card");
+        // Each card is its title then its line.
+        assert_eq!(
+            labels[previous + 2..previous + 5],
+            [
+                TWO_HEIR_TITLE,
+                "Any two primary keys spend now; any two of three heir keys can recover later. 6 keys.",
+                "Multisig with inheritance & backup recovery",
+            ]
+        );
+
+        let spanish = chooser(Language::Spanish);
+        for label in [
+            "Multifirma 2 de 3 con herencia 2 de 3",
+            "Dos claves principales cualesquiera gastan ahora; dos cualesquiera de las tres claves de herederos pueden recuperar más adelante. 6 claves.",
+        ] {
+            assert!(
+                spanish.labels.iter().any(|(actual, _)| actual == label),
+                "missing {}",
+                label
+            );
+        }
+    }
+
+    /// The Set keys screen numbers its slots, and offers Set on the next
+    /// empty one only: the inheritance keys follow all three primary keys.
+    #[test]
+    fn two_of_three_two_heir_inheritance_labels_its_keys() {
+        use crate::{
+            app::view::shared::landing::capture,
+            dir::CoincubeDirectory,
+            hw::HardwareWallets,
+            installer::{
+                context::Context,
+                descriptor::KeySource,
+                step::{descriptor::editor::key::SelectedKey, DefineDescriptor as KeysStep, Step},
+            },
+            signer::Signer,
+        };
+        use coincube_core::miniscript::{
+            bitcoin::{bip32::DerivationPath, Network},
+            descriptor::DescriptorPublicKey,
+        };
+        use coincube_ui::locale::{render_in, Language};
+        use std::{
+            str::FromStr,
+            sync::{Arc, Mutex},
+        };
+
+        let network = Network::Signet;
+        let dir = CoincubeDirectory::new(std::env::temp_dir());
+        let mut ctx = Context::new(network, dir.clone(), None, None);
+        ctx.descriptor_template = DescriptorTemplate::TwoOfThreeTwoHeirInheritance;
+        let mut hws = HardwareWallets::new(dir, network);
+        let mut step = KeysStep::new(
+            network,
+            Arc::new(Mutex::new(Signer::generate(network).unwrap())),
+        );
+        step.load_context(&ctx);
+
+        let slots = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)];
+        let titles = [
+            "Primary key #1",
+            "Primary key #2",
+            "Primary key #3",
+            "Inheritance key #1",
+            "Inheritance key #2",
+            "Inheritance key #3",
+        ];
+        for filled in 0..=slots.len() {
+            let screen = capture::inspect_full_window(
+                "two-heir-set-keys",
+                step.view(&hws, (3, 12)),
+                (1024, 768),
+                "dark",
+                coincube_ui::theme::Theme::dark(),
+            );
+            let count = |needle: &str| screen.text.iter().filter(|(l, _)| l == needle).count();
+            for title in titles {
+                assert_eq!(count(title), 1, "{filled} set: {title}");
+            }
+            assert_eq!(count("Primary spending option:"), 1);
+            assert_eq!(count("Inheritance recovery option:"), 1);
+            assert_eq!(count("2 out of 3 keys"), 2);
+            assert_eq!(count("Edit"), filled);
+
+            if filled == slots.len() {
+                assert_eq!(count("Set"), 0);
+                break;
+            }
+            assert_eq!(count("Set"), 1, "only the next empty slot is offered");
+            let clicked = capture::click_text(step.view(&hws, (3, 12)), "Set", 0, (1024, 1600));
+            let expected = if filled < 3 {
+                PathKind::Primary
+            } else {
+                PathKind::Recovery
+            };
+            assert!(
+                matches!(
+                    clicked.as_slice(),
+                    [Message::DefineDescriptor(DefineDescriptor::KeysEdit(kind, slot))]
+                        if *kind == expected && *slot == vec![slots[filled]]
+                ),
+                "{} set: {:?}",
+                filled,
+                clicked
+            );
+
+            let signer = Signer::generate(network).unwrap();
+            let path = DerivationPath::from_str("m/48'/1'/0'/2'").unwrap();
+            let key = Key {
+                source: KeySource::Manual,
+                name: format!("Synthetic {filled}"),
+                fingerprint: signer.fingerprint(),
+                key: DescriptorPublicKey::from_str(&format!(
+                    "[{}/48'/1'/0'/2']{}",
+                    signer.fingerprint(),
+                    signer.get_extended_pubkey(&path)
+                ))
+                .unwrap(),
+                account: None,
+            };
+            let _ = step.update(
+                &mut hws,
+                Message::DefineDescriptor(DefineDescriptor::KeysEdited(
+                    vec![slots[filled]],
+                    SelectedKey::New(Box::new(key)),
+                )),
+            );
+        }
+
+        let spanish = render_in(Language::Spanish, || {
+            capture::inspect_full_window(
+                "two-heir-set-keys-es",
+                step.view(&hws, (3, 12)),
+                (1024, 768),
+                "light",
+                coincube_ui::theme::Theme::light(),
+            )
+        });
+        for n in 1..=3 {
+            assert!(spanish.contains(&format!("Clave principal #{n}")));
+            assert!(spanish.contains(&format!("Clave de herencia #{n}")));
+        }
+    }
+
+    #[test]
+    fn two_of_three_two_heir_inheritance_introduction_is_localized() {
+        use crate::app::view::shared::landing::capture;
+        use coincube_ui::locale::{render_in, Language};
+        let introduction = |language| {
+            render_in(language, || {
+                capture::inspect_full_window(
+                    "two-heir-introduction",
+                    inheritance::two_of_three_two_heir_inheritance_description((2, 12), 42, true),
+                    (1024, 768),
+                    "light",
+                    coincube_ui::theme::Theme::light(),
+                )
+            })
+        };
+        let english = introduction(Language::English);
+        for label in [
+            TWO_HEIR_TITLE,
+            "You need 6 keys: three Primary Keys and three Inheritance Keys.",
+            "Any two Primary Keys can spend now. After the configured inactivity delay, any two Inheritance Keys can recover your funds.",
+            "Choose separate signing devices for the inheritance keys where practical.",
+        ] {
+            assert!(english.contains(label), "missing {}", label);
+        }
+        let boxes = english.text.iter().filter(|(l, _)| l == "2-of-3 multisig");
+        assert_eq!(boxes.count(), 2, "both paths are a 2-of-3 multisig");
+        introduction(Language::Spanish).assert_spanish("two-heir introduction");
+    }
+
+    #[test]
+    fn seven_cards_dispatch_exactly_one_real_template_intent() {
         let cases = [
+            (
+                TWO_HEIR_TITLE,
+                DescriptorTemplate::TwoOfThreeTwoHeirInheritance,
+            ),
             ("Simple inheritance", DescriptorTemplate::SimpleInheritance),
             ("Expanding multisig", DescriptorTemplate::MultisigSecurity),
             (
@@ -630,6 +837,10 @@ mod tests {
                 DescriptorTemplate::TwoOfThreeInheritance,
             ),
             (
+                "multisig-two-heir",
+                DescriptorTemplate::TwoOfThreeTwoHeirInheritance,
+            ),
+            (
                 "multisig-backup",
                 DescriptorTemplate::MultisigInheritanceRecovery,
             ),
@@ -685,9 +896,9 @@ mod tests {
     }
 
     #[test]
-    fn chooser_and_six_introductions_mount_at_compact_and_wide_sizes() {
+    fn chooser_and_seven_introductions_mount_at_compact_and_wide_sizes() {
         type View = fn((usize, usize), u64, bool) -> Element<'static, Message>;
-        let introductions: [(&str, View, &[&str]); 6] = [
+        let introductions: [(&str, View, &[&str]); 7] = [
             (
                 "simple",
                 inheritance::inheritance_template_description,
@@ -710,6 +921,11 @@ mod tests {
                 "multisig-inheritance",
                 inheritance::two_of_three_inheritance_description,
                 &["2-of-3 multisig with inheritance", "Inheritance Key"],
+            ),
+            (
+                "multisig-two-heir",
+                inheritance::two_of_three_two_heir_inheritance_description,
+                &[TWO_HEIR_TITLE, "2-of-3 multisig"],
             ),
             (
                 "multisig-backup",
@@ -749,6 +965,7 @@ mod tests {
                     "Simple inheritance",
                     "Expanding multisig",
                     "2-of-3 multisig with inheritance",
+                    TWO_HEIR_TITLE,
                     "Multisig with inheritance & backup recovery",
                     "Expanding multisig with inheritance & backup recovery",
                     "Build your own",

@@ -48,6 +48,10 @@ pub enum DescriptorTemplate {
     MultisigSecurity,
     /// 2-of-3 multisig primary spend + a simple timelocked inheritance key.
     TwoOfThreeInheritance,
+    /// 2-of-3 multisig primary spend + a timelocked 2-of-3 inheritance path
+    /// over three other keys. The six keys must all differ
+    /// ([`Self::requires_distinct_keys`]).
+    TwoOfThreeTwoHeirInheritance,
     /// 2-of-3 multisig primary spend + an inheritance path + a second
     /// (later-timelocked) recovery path.
     MultisigInheritanceRecovery,
@@ -55,6 +59,15 @@ pub enum DescriptorTemplate {
     /// reused in the inheritance path (2-of-6 over primary + inheritance
     /// keys), plus a second (later-timelocked) recovery path.
     ExpandingMultisigInheritanceRecovery,
+}
+
+impl DescriptorTemplate {
+    /// Whether a key may be used only once in the whole Vault, whatever its
+    /// source. The other templates let a hardware, xpub or Border Wallet key
+    /// join a second path.
+    pub fn requires_distinct_keys(self) -> bool {
+        matches!(self, Self::TwoOfThreeTwoHeirInheritance)
+    }
 }
 
 /// How an install's descriptor reached this machine.

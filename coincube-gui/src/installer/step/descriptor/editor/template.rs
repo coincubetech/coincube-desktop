@@ -125,6 +125,13 @@ impl Step for DescriptorTemplateDescription {
                     self.show_keychain_tip,
                 )
             }
+            DescriptorTemplate::TwoOfThreeTwoHeirInheritance => {
+                view::editor::template::inheritance::two_of_three_two_heir_inheritance_description(
+                    progress,
+                    self.ui_instance,
+                    self.show_keychain_tip,
+                )
+            }
             DescriptorTemplate::TwoOfThreeInheritance => {
                 view::editor::template::inheritance::two_of_three_inheritance_description(
                     progress,
