@@ -308,6 +308,9 @@ pub struct Cache {
     pub cube_name_sync: CubeNameSync,
     /// How far the last Spark nickname save got (Settings › Spark).
     pub spark_nickname_save: NameSave,
+    /// Why this Cube has no Spark wallet, when it has none. Set once, as the
+    /// App opens; it means nothing while Spark runs.
+    pub spark_unavailable: super::breez_spark::SparkUnavailable,
     /// The wallet names the side panel shows after "Spark" and "Vault".
     /// Synced from the Cube settings and the loaded Vault by the App.
     pub wallet_names: WalletNames,
@@ -648,6 +651,7 @@ impl std::default::Default for Cache {
             cube_name: String::new(),
             cube_name_sync: CubeNameSync::Idle,
             spark_nickname_save: NameSave::Idle,
+            spark_unavailable: Default::default(),
             wallet_names: WalletNames::default(),
             cube_connect_owner: None,
             cube_owned_by_other_account: false,

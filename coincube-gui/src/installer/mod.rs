@@ -743,6 +743,14 @@ pub struct SourceCube {
     pub settings: crate::app::settings::CubeSettings,
     pub cube_signer: Option<crate::app::cube_signer::CubeSigner>,
     pub spark_backend: Option<std::sync::Arc<crate::app::wallets::SparkBackend>>,
+    /// Why there is no `spark_backend`, for the App the Cube returns to.
+    pub spark_unavailable: crate::app::breez_spark::SparkUnavailable,
+}
+
+impl SourceCube {
+    pub fn spark(&self) -> crate::app::breez_spark::SparkOutcome {
+        self.spark_backend.clone().ok_or(self.spark_unavailable)
+    }
 }
 
 pub struct Installer {
@@ -814,10 +822,26 @@ pub struct Installer {
     /// across the vault-setup round-trip so the Spark bridge
     /// subprocess isn't killed and re-spawned.
     pub spark_backend: Option<std::sync::Arc<crate::app::wallets::SparkBackend>>,
+    /// Why there is no `spark_backend`, for the App the Cube returns to.
+    pub spark_unavailable: crate::app::breez_spark::SparkUnavailable,
     pub developer_mode: bool,
 }
 
 impl Installer {
+    /// Spark as the App this installer opens should take it.
+    pub fn spark(&self) -> crate::app::breez_spark::SparkOutcome {
+        self.spark_backend.clone().ok_or(self.spark_unavailable)
+    }
+
+    /// Record why the Cube this was launched from has no Spark, so the App it
+    /// returns to still says so.
+    pub fn set_spark_unavailable(&mut self, reason: crate::app::breez_spark::SparkUnavailable) {
+        self.spark_unavailable = reason;
+        if let Some(source) = &mut self.source_cube {
+            source.spark_unavailable = reason;
+        }
+    }
+
     #[cfg(all(feature = "integration-tests", target_os = "macos"))]
     pub(crate) fn qa_blake2b_connect_kit_open(&self) -> bool {
         matches!(
@@ -1060,6 +1084,7 @@ impl Installer {
                 settings: from_cube.cube.clone(),
                 cube_signer: parked_signer,
                 spark_backend: parked_spark,
+                spark_unavailable: Default::default(),
             };
             let (mut installer, task) = Self::build_for_chain(
                 destination_path,
@@ -1323,6 +1348,7 @@ impl Installer {
             cube_settings,
             cube_signer,
             spark_backend,
+            spark_unavailable: Default::default(),
             steps: {
                 // Network string used as a filter by the restore step's
                 // cube-picker. Must match the Connect API's canonical

@@ -4154,7 +4154,7 @@ impl App {
         cache: Cache,
         wallet: Arc<Wallet>,
         cube_signer: Option<CubeSigner>,
-        spark_backend: Option<Arc<crate::app::wallets::SparkBackend>>,
+        spark: crate::app::breez_spark::SparkOutcome,
         config: Config,
         daemon: Arc<dyn Daemon + Sync + Send>,
         data_dir: CoincubeDirectory,
@@ -4174,7 +4174,7 @@ impl App {
             cache,
             wallet,
             cube_signer,
-            spark_backend,
+            spark,
             config,
             daemon,
             data_dir,
@@ -4374,7 +4374,7 @@ impl App {
             cache,
             wallet,
             None,
-            None,
+            Err(crate::app::breez_spark::SparkUnavailable::UnsupportedNetwork),
             config,
             daemon,
             data_dir,
@@ -4480,7 +4480,7 @@ impl App {
         cache: Cache,
         wallet: Arc<Wallet>,
         cube_signer: Option<CubeSigner>,
-        spark_backend: Option<Arc<crate::app::wallets::SparkBackend>>,
+        spark: crate::app::breez_spark::SparkOutcome,
         config: Config,
         daemon: Arc<dyn Daemon + Sync + Send>,
         data_dir: CoincubeDirectory,
@@ -4492,11 +4492,16 @@ impl App {
         )>,
     ) -> (App, Task<Message>) {
         let mut cache = cache;
-        let (cube_signer, spark_backend) = if cube_settings.network.is_blake2b() {
-            (None, None)
+        let (cube_signer, spark) = if cube_settings.network.is_blake2b() {
+            (
+                None,
+                Err(crate::app::breez_spark::SparkUnavailable::UnsupportedNetwork),
+            )
         } else {
-            (cube_signer, spark_backend)
+            (cube_signer, spark)
         };
+        cache.spark_unavailable = spark.as_ref().err().copied().unwrap_or_default();
+        let spark_backend = spark.ok();
         cache.fiat_chain = cube_settings.network;
         // The sidebar and Display row draw the open Cube's ring mark from
         // this seed; every constructor goes through here.
@@ -4774,7 +4779,7 @@ impl App {
 
     pub fn new_without_wallet(
         cube_signer: Option<CubeSigner>,
-        spark_backend: Option<Arc<crate::app::wallets::SparkBackend>>,
+        spark: crate::app::breez_spark::SparkOutcome,
         config: Config,
         datadir: CoincubeDirectory,
         network: coincube_core::miniscript::bitcoin::Network,
@@ -4790,7 +4795,7 @@ impl App {
             .and_then(|signer| derive_cube_encryption_key(signer, network));
         Ok(Self::without_wallet(
             cube_signer,
-            spark_backend,
+            spark,
             config,
             datadir,
             network,
@@ -4818,7 +4823,7 @@ impl App {
         let network = cube_settings.network.bitcoin_network();
         let (mut app, task) = Self::without_wallet(
             None,
-            None,
+            Err(crate::app::breez_spark::SparkUnavailable::UnsupportedNetwork),
             config,
             datadir,
             network,
@@ -4844,7 +4849,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn without_wallet(
         cube_signer: Option<CubeSigner>,
-        spark_backend: Option<Arc<crate::app::wallets::SparkBackend>>,
+        spark: crate::app::breez_spark::SparkOutcome,
         config: Config,
         datadir: CoincubeDirectory,
         network: coincube_core::miniscript::bitcoin::Network,
@@ -4852,11 +4857,16 @@ impl App {
         cube_encryption_key: Option<Arc<crate::services::connect::crypto::CubeEncryptionKey>>,
     ) -> (App, Task<Message>) {
         let fork = cube_settings.network.is_blake2b();
-        let (cube_signer, spark_backend) = if fork {
-            (None, None)
+        let (cube_signer, spark) = if fork {
+            (
+                None,
+                Err(crate::app::breez_spark::SparkUnavailable::UnsupportedNetwork),
+            )
         } else {
-            (cube_signer, spark_backend)
+            (cube_signer, spark)
         };
+        let spark_unavailable = spark.as_ref().err().copied().unwrap_or_default();
+        let spark_backend = spark.ok();
         let config_arc = Arc::new(config);
         let wallet_registry = crate::app::wallets::WalletRegistry::new(spark_backend.clone());
         // Load bitcoin_unit and display_mode from settings if available
@@ -4888,6 +4898,7 @@ impl App {
                 display_mode
             },
             cube_name: cube_settings.name.clone(),
+            spark_unavailable,
             wallet_names: cache::WalletNames::new(&cube_settings, None),
             cube_connect_owner: cube_settings.connect_owner.clone(),
             cube_owned_by_other_account: false,
@@ -5082,6 +5093,12 @@ impl App {
 
     pub fn spark_backend(&self) -> Option<Arc<crate::app::wallets::SparkBackend>> {
         self.wallet_registry.spark().cloned()
+    }
+
+    /// Why this Cube has no Spark wallet, for an installer that hands the
+    /// Cube back. Means nothing while [`Self::spark_backend`] is there.
+    pub(crate) fn spark_unavailable(&self) -> crate::app::breez_spark::SparkUnavailable {
+        self.cache.spark_unavailable
     }
 
     /// A loaded Spark balance is not zero. Deleting the Cube
@@ -13097,7 +13114,7 @@ pub(crate) mod tests {
             },
             wallet,
             None,
-            None,
+            Err(Default::default()),
             Config::new(false),
             daemon.clone(),
             datadir,
@@ -14543,7 +14560,7 @@ pub(crate) mod tests {
             },
             wallet,
             None,
-            None,
+            Err(Default::default()),
             Config::new(false),
             split_backend_daemon(root, true),
             datadir,
@@ -14582,6 +14599,30 @@ pub(crate) mod tests {
         app
     }
 
+    /// Why Spark did not start reaches the cache the panels read.
+    #[tokio::test]
+    async fn an_app_without_spark_keeps_the_reason() {
+        use crate::app::breez_spark::SparkUnavailable;
+        let root = std::env::temp_dir().join(format!("spark-reason-{}", uuid::Uuid::new_v4()));
+        let chain = crate::chain::ChainId::Signet;
+        let (app, startup) = App::without_wallet(
+            None,
+            Err(SparkUnavailable::NoApiKey),
+            Config::new(false),
+            CoincubeDirectory::new(root.clone()),
+            chain.bitcoin_network(),
+            settings::CubeSettings::new("Spark".into(), chain),
+            None,
+        );
+        drop(startup);
+
+        assert!(app.spark_backend().is_none());
+        assert_eq!(app.cache.spark_unavailable, SparkUnavailable::NoApiKey);
+        assert_eq!(app.spark_unavailable(), SparkUnavailable::NoApiKey);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Spark rides on its own backend, not on a Liquid client: a Cube opened
     /// with a Spark backend and no Liquid client still exposes Spark to the
     /// registry, the event subscription and the balance and send calls.
@@ -14594,7 +14635,7 @@ pub(crate) mod tests {
         let spark = Arc::new(crate::app::wallets::SparkBackend::new(Arc::new(client)));
         let (app, startup) = App::without_wallet(
             None,
-            Some(spark.clone()),
+            Ok(spark.clone()),
             Config::new(false),
             CoincubeDirectory::new(root.clone()),
             chain.bitcoin_network(),
@@ -14728,7 +14769,7 @@ pub(crate) mod tests {
         bitcoin_cube.connect_encryption_pubkey = Some(persisted.clone());
         let (app, startup) = App::without_wallet(
             None,
-            None,
+            Err(Default::default()),
             Config::new(false),
             CoincubeDirectory::new(root.clone()),
             crate::chain::ChainId::Signet.bitcoin_network(),
@@ -19188,7 +19229,7 @@ pub(crate) mod shell_tests {
             settings::CubeSettings::new("Vaultless".into(), crate::chain::ChainId::Bitcoin);
         let (app, _task) = App::without_wallet(
             None,
-            None,
+            Err(Default::default()),
             Config::new(false),
             CoincubeDirectory::new(root.to_path_buf()),
             bitcoin::Network::Bitcoin,
@@ -19228,7 +19269,7 @@ pub(crate) mod shell_tests {
             cache,
             wallet.clone(),
             None,
-            None,
+            Err(Default::default()),
             Config::new(false),
             daemon,
             CoincubeDirectory::new(root.to_path_buf()),

@@ -24,6 +24,24 @@ pub use settings::{SparkSettingsStatus, SparkSettingsView};
 pub use sideshift_receive::spark_sideshift_receive_view;
 pub use transactions::{SparkTransactionsStatus, SparkTransactionsView};
 
+/// What a Spark panel says in place of its content when the Cube has no
+/// running Spark wallet: `not_set_up`, unless the reason has its own message.
+pub(crate) fn unavailable_copy(
+    reason: crate::app::breez_spark::SparkUnavailable,
+    not_set_up: &'static str,
+) -> &'static str {
+    use crate::app::breez_spark::SparkUnavailable;
+    localized_copy(match reason {
+        SparkUnavailable::NoApiKey => {
+            "Spark couldn't start: the app couldn't reach COINCUBE to set it up. Check your \
+             internet connection, then restart the app."
+        }
+        SparkUnavailable::NoSigner
+        | SparkUnavailable::UnsupportedNetwork
+        | SparkUnavailable::StartFailed => not_set_up,
+    })
+}
+
 /// The logo size on Send's and Receive's route tiles (`.ntile .nc`).
 pub(crate) const ROUTE_TILE_LOGO: f32 = 32.0;
 /// The height of Send's and Receive's route tiles (`.ntile`). A tile whose
@@ -815,6 +833,102 @@ pub enum SparkReceiveMessage {
     /// toast naming the rail that was copied — the same pattern Vault
     /// and Liquid Receive use.
     CopyPaymentRequest(String),
+}
+
+#[cfg(test)]
+mod unavailable_tests {
+    use crate::app::breez_spark::SparkUnavailable;
+    use crate::app::cache::Cache;
+    use crate::app::menu::{Menu, SparkSettingsOption, SparkSubMenu};
+    use crate::app::state::{self, State};
+    use crate::app::view::shared::landing::capture;
+    use coincube_ui::locale::{render_in, Language};
+
+    /// Every Spark panel with no backend, and what it says about a Cube with
+    /// no Spark signer.
+    fn panels() -> Vec<(Box<dyn State>, SparkSubMenu, &'static str)> {
+        let settings = |option| SparkSubMenu::Settings(option);
+        vec![
+            (
+                Box::new(state::SparkOverview::new(None)),
+                SparkSubMenu::Overview,
+                "Spark is not configured for this cube yet. Set up a Spark signer",
+            ),
+            (
+                Box::new(state::SparkTransactions::new(None)),
+                SparkSubMenu::Transactions(None),
+                "Spark is not configured for this cube. Set up a Spark signer",
+            ),
+            (
+                Box::new(state::SparkSend::new(None)),
+                SparkSubMenu::Send,
+                "Set up a Spark signer to send payments.",
+            ),
+            (
+                Box::new(state::SparkReceive::new(None)),
+                SparkSubMenu::Receive,
+                "Set up a Spark signer to receive payments.",
+            ),
+            (
+                Box::new(state::SparkSettings::new(None)),
+                settings(None),
+                "Spark is not configured for this Cube, or the bridge",
+            ),
+            (
+                Box::new(state::SparkSettings::new(None)),
+                settings(Some(SparkSettingsOption::Connections)),
+                "Spark isn't set up for this Cube.",
+            ),
+        ]
+    }
+
+    fn shown(
+        panel: &dyn State,
+        menu: &SparkSubMenu,
+        reason: SparkUnavailable,
+    ) -> capture::Inspection {
+        let cache = Cache {
+            spark_unavailable: reason,
+            ..Cache::default()
+        };
+        let menu = Menu::Spark(menu.clone());
+        capture::inspect(
+            "spark-unavailable",
+            panel.view(&menu, &cache),
+            (1280, 800),
+            "dark",
+            coincube_ui::theme::Theme::dark(),
+        )
+    }
+
+    #[test]
+    fn each_panel_says_why_spark_did_not_start() {
+        const NO_KEY: &str = "Spark couldn't start: the app couldn't reach COINCUBE";
+        for (panel, menu, not_set_up) in panels() {
+            let no_key = shown(panel.as_ref(), &menu, SparkUnavailable::NoApiKey);
+            assert!(no_key.contains(NO_KEY), "{:?}", menu);
+            assert!(!no_key.contains(not_set_up), "{:?}", menu);
+            for reason in [
+                SparkUnavailable::NoSigner,
+                SparkUnavailable::UnsupportedNetwork,
+                SparkUnavailable::StartFailed,
+            ] {
+                let other = shown(panel.as_ref(), &menu, reason);
+                assert!(other.contains(not_set_up), "{:?} {:?}", menu, reason);
+                assert!(!other.contains(NO_KEY), "{:?} {:?}", menu, reason);
+            }
+        }
+    }
+
+    #[test]
+    fn the_missing_key_message_is_translated() {
+        for (panel, menu, _) in panels() {
+            let spanish = render_in(Language::Spanish, || {
+                shown(panel.as_ref(), &menu, SparkUnavailable::NoApiKey)
+            });
+            assert!(spanish.contains("Spark no pudo iniciarse"), "{:?}", menu);
+        }
+    }
 }
 
 #[cfg(test)]

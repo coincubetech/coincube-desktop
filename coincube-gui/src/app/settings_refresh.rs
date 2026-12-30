@@ -142,7 +142,7 @@ mod tests {
         let mut app = if chain.is_blake2b() {
             let (app, startup) = App::without_wallet(
                 None,
-                None,
+                Err(Default::default()),
                 Config::new(false),
                 CoincubeDirectory::new(root.path().to_path_buf()),
                 chain.bitcoin_network(),
@@ -222,7 +222,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let (app, startup) = App::without_wallet(
                 None,
-                None,
+                Err(Default::default()),
                 Config::new(false),
                 CoincubeDirectory::new(root.path().to_path_buf()),
                 cube.network.bitcoin_network(),

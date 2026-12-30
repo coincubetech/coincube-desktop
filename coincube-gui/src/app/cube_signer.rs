@@ -475,7 +475,7 @@ mod tests {
         let open = |signer: Option<CubeSigner>| {
             let (app, _task) = crate::app::App::new_without_wallet(
                 signer,
-                None,
+                Err(Default::default()),
                 crate::app::Config::new(false),
                 crate::dir::CoincubeDirectory::new(scratch.0.clone()),
                 network,

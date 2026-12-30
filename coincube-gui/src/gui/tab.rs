@@ -1732,16 +1732,33 @@ async fn spark_for_unlock(
     }
 }
 
+/// Spark for a Cube an installer has just saved: the one its restore started,
+/// else the one the installer was launched with. With neither, a restore that
+/// tried and failed says why; one that had nothing to start leaves the
+/// installer's own reason.
+fn restored_or_installer_spark(
+    restored: app::breez_spark::SparkOutcome,
+    installer: app::breez_spark::SparkOutcome,
+) -> app::breez_spark::SparkOutcome {
+    use app::breez_spark::SparkUnavailable;
+    restored.or_else(|reason| {
+        installer.map_err(|held| match reason {
+            SparkUnavailable::NoSigner => held,
+            tried => tried,
+        })
+    })
+}
+
 /// A Spark load's result as the App takes it: a failure is logged and the
-/// Cube opens without Spark.
-fn spark_backend_or_none(
+/// Cube opens without Spark, knowing why.
+fn spark_outcome(
     loaded: Result<Arc<app::breez_spark::SparkClient>, app::breez_spark::SparkLoadError>,
-) -> app::breez_spark::startup::SparkOutcome {
+) -> app::breez_spark::SparkOutcome {
     match loaded {
-        Ok(client) => Some(Arc::new(app::wallets::SparkBackend::new(client))),
+        Ok(client) => Ok(Arc::new(app::wallets::SparkBackend::new(client))),
         Err(e) => {
-            tracing::warn!("Spark bridge unavailable, continuing without Spark: {}", e);
-            None
+            tracing::warn!("Spark did not start, continuing without it: {}", e);
+            Err((&e).into())
         }
     }
 }
@@ -1808,7 +1825,7 @@ mod admitted_app_startup_tests {
                         None,
                         settings.clone(),
                         None,
-                        None,
+                        crate::app::breez_spark::SparkStartup::none(),
                     );
                     drop(startup);
                     loader
@@ -1882,6 +1899,27 @@ mod admitted_app_startup_tests {
         )))
     }
 
+    #[test]
+    fn a_saved_cube_takes_the_restored_spark_then_the_installers_then_the_reason() {
+        use app::breez_spark::SparkUnavailable::{NoApiKey, NoSigner, StartFailed};
+        let (restored, held) = (spark_fixture(), spark_fixture());
+
+        let both = restored_or_installer_spark(Ok(restored.clone()), Ok(held.clone()));
+        assert!(Arc::ptr_eq(&both.unwrap(), &restored));
+        let kept = restored_or_installer_spark(Err(NoSigner), Ok(held.clone()));
+        assert!(Arc::ptr_eq(&kept.unwrap(), &held));
+
+        for (restored, installer, reason) in [
+            (NoApiKey, NoSigner, NoApiKey),
+            (NoSigner, NoApiKey, NoApiKey),
+            (StartFailed, NoApiKey, StartFailed),
+            (NoSigner, NoSigner, NoSigner),
+        ] {
+            let outcome = restored_or_installer_spark(Err(restored), Err(installer));
+            assert_eq!(outcome.err(), Some(reason));
+        }
+    }
+
     /// A Spark load that runs until `gate` opens (or forever if it never
     /// does), raising `dropped` whenever its future goes away.
     fn gated_spark(
@@ -1894,7 +1932,7 @@ mod admitted_app_startup_tests {
             let _flag = flag;
             loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match gate.await {
-                Ok(()) => Some(spark_fixture()),
+                Ok(()) => Ok(spark_fixture()),
                 Err(_) => std::future::pending().await,
             }
         })
@@ -2030,7 +2068,7 @@ mod admitted_app_startup_tests {
         let finished = runtime
             .block_on(tokio::time::timeout(bound, finishing))
             .expect("and finishes once Spark has");
-        assert!(matches!(finished.outcome(), Some(Some(_))));
+        assert!(matches!(finished.outcome(), Some(Ok(_))));
     }
 
     #[test]
@@ -2058,7 +2096,7 @@ mod admitted_app_startup_tests {
             };
             let old_generation = tab.opening_generation;
             tab.stop_in_background();
-            let obsolete = completion(old_generation, app::breez_spark::SparkStartup::ready(None));
+            let obsolete = completion(old_generation, app::breez_spark::SparkStartup::none());
             assert_eq!(tab.update(obsolete).units(), 0);
             assert!(matches!(tab.state, State::Home(_)));
             let startup = tab.update(completion(tab.opening_generation, spark));
@@ -2091,7 +2129,7 @@ mod admitted_app_startup_tests {
                     migration_error: None,
                     enc_key_error: None,
                     cube_signer: Ok(None),
-                    spark: app::breez_spark::SparkStartup::ready(None),
+                    spark: app::breez_spark::SparkStartup::none(),
                     config: app::Config::new(false),
                     datadir: root.clone(),
                     network: chain.bitcoin_network(),
@@ -2158,7 +2196,7 @@ mod admitted_app_startup_tests {
                         migration_error: None,
                         enc_key_error: None,
                         cube_signer: Ok(None),
-                        spark: app::breez_spark::SparkStartup::ready(None),
+                        spark: app::breez_spark::SparkStartup::none(),
                         config: app::Config::new(false),
                         datadir: root.clone(),
                         network: settings.network.bitcoin_network(),
@@ -2250,13 +2288,37 @@ mod admitted_app_startup_tests {
         with_fixture(
             "unlock-spark-first",
             |_runtime, root, settings, cache, wallet, daemon| {
-                let spark = app::breez_spark::SparkStartup::ready(Some(spark_fixture()));
+                let spark = app::breez_spark::SparkStartup::ready(Ok(spark_fixture()));
                 let mut tab = Tab::new(1, State::Loader(loader_with(&root, &settings, spark)));
                 drop(tab.update(vault_loaded(&root, &settings, &cache, &wallet, &daemon)));
                 let State::App(app) = &tab.state else {
                     panic!("Spark had settled: the App is built at once");
                 };
                 assert!(app.spark_backend().is_some());
+                drop(tab);
+            },
+        );
+    }
+
+    #[test]
+    fn the_app_and_an_installer_opened_from_it_know_why_spark_is_missing() {
+        use app::breez_spark::{SparkStartup, SparkUnavailable};
+        with_fixture(
+            "unlock-spark-reason",
+            |runtime, root, settings, cache, wallet, daemon| {
+                let _entered = runtime.enter();
+                let spark = SparkStartup::ready(Err(SparkUnavailable::NoApiKey));
+                let mut tab = Tab::new(1, State::Loader(loader_with(&root, &settings, spark)));
+                drop(tab.update(vault_loaded(&root, &settings, &cache, &wallet, &daemon)));
+                let State::App(app) = &tab.state else {
+                    panic!("Spark had settled: the App is built at once");
+                };
+                assert!(app.spark_backend().is_none());
+                assert_eq!(app.spark_unavailable(), SparkUnavailable::NoApiKey);
+
+                let (installer, _) = Tab::installer_from_running_app(app, UserFlow::AddWallet)
+                    .expect("an installer opens");
+                assert_eq!(installer.spark().err(), Some(SparkUnavailable::NoApiKey));
                 drop(tab);
             },
         );
@@ -2459,7 +2521,7 @@ mod admitted_app_startup_tests {
             // And its backend reaches the rebuilt Loader.
             release.send(()).unwrap();
             runtime.block_on(loader.spark.settled());
-            assert!(matches!(loader.spark.outcome(), Some(Some(_))));
+            assert!(matches!(loader.spark.outcome(), Some(Ok(_))));
         });
     }
 }
@@ -3975,7 +4037,7 @@ impl Tab {
         let spark_backend = match &self.state {
             State::App(app) => app.spark_backend(),
             State::Installer(installer) => installer.spark_backend.clone(),
-            State::Loader(loader) => loader.spark.outcome().flatten(),
+            State::Loader(loader) => loader.spark.outcome().and_then(Result::ok),
             _ => None,
         };
         // 1. Durably persist Stealth Decoy Session activation intent BEFORE
@@ -4280,7 +4342,7 @@ impl Tab {
                     let spark_dir = datadir.path().to_path_buf();
                     let spark_cube_id = decoy_cube.id.clone();
                     app::breez_spark::SparkStartup::spawn(async move {
-                        spark_backend_or_none(
+                        spark_outcome(
                             app::breez_spark::load_spark_client(
                                 &spark_dir,
                                 decoy_network,
@@ -4325,7 +4387,7 @@ impl Tab {
         let spark_backend = match &self.state {
             State::App(app) => app.spark_backend(),
             State::Installer(installer) => installer.spark_backend.clone(),
-            State::Loader(loader) => loader.spark.outcome().flatten(),
+            State::Loader(loader) => loader.spark.outcome().and_then(Result::ok),
             _ => None,
         };
         // Persist activation intent (`WIPE_JOURNAL_FILE`, `active = true` /
@@ -4400,7 +4462,10 @@ impl Tab {
             GlobalSettings::load_developer_mode(&GlobalSettings::path(app.datadir())),
             app.authenticated_coincube_client(),
         )
-        .map(|(install, command)| (Box::new(install), command))
+        .map(|(mut install, command)| {
+            install.set_spark_unavailable(app.spark_unavailable());
+            (Box::new(install), command)
+        })
     }
 
     fn allow_tab_launch_exit(&mut self, launch: &home::Message) -> bool {
@@ -5002,7 +5067,8 @@ impl Tab {
                 false,
                 app.authenticated_coincube_client(),
             ) {
-                Ok((install, _)) => {
+                Ok((mut install, _)) => {
+                    install.set_spark_unavailable(app.spark_unavailable());
                     let client = match review {
                         app::local_mcp::Message::ReviewPairedProposal(id) => Some(id.as_str()),
                         _ => None,
@@ -5313,7 +5379,10 @@ impl Tab {
                 GlobalSettings::load_developer_mode(&GlobalSettings::path(&loader.datadir_path)),
                 loader.connect_client.clone(), // the fork gate needs the session it was admitted with
             ) {
-                Ok((install, command)) => {
+                Ok((mut install, command)) => {
+                    if let Some(Err(reason)) = loader.spark.outcome() {
+                        install.set_spark_unavailable(reason);
+                    }
                     self.state = State::Installer(Box::new(install));
                     command.map(Message::Install)
                 }
@@ -5491,7 +5560,7 @@ impl Tab {
         // started have finished. A Vault that is ready first waits here, held
         // by the Loader: a Cancel or lock stops its daemon and drops the
         // Spark load with the Loader.
-        let Some(spark_backend) = loader.spark.outcome() else {
+        let Some(spark) = loader.spark.outcome() else {
             return Continue(loader.hold_for_spark(msg).map(Message::Load));
         };
         let loader::Message::WalletsLoaded {
@@ -5527,7 +5596,7 @@ impl Tab {
             cache,
             wallet,
             cube_signer,
-            spark_backend,
+            spark,
             config,
             daemon,
             datadir,
@@ -5828,7 +5897,7 @@ impl Tab {
             // daemon start to overlap it with.
             let (mut app, command) = match App::new_without_wallet(
                 cube_signer,
-                spark.outcome().flatten(),
+                spark.settled_outcome(),
                 config,
                 datadir,
                 network,
@@ -5994,7 +6063,11 @@ impl Tab {
                 // Cube signer up-front — the fresh-install flow
                 // does it at PIN entry.
                 if chain.is_blake2b() {
-                    return Ok((cube, None, None));
+                    return Ok((
+                        cube,
+                        None,
+                        Err(app::breez_spark::SparkUnavailable::UnsupportedNetwork),
+                    ));
                 }
                 let cube_signer = Self::resolve_installer_restore_signer(
                     &datadir,
@@ -6013,7 +6086,7 @@ impl Tab {
                 // with `spark_backend = None` and the
                 // Spark panels only populated after the
                 // user closed + re-opened the Cube.
-                let spark_backend = Self::load_installer_restore_spark(
+                let spark = Self::load_installer_restore_spark(
                     &datadir,
                     network,
                     &cube,
@@ -6021,7 +6094,7 @@ impl Tab {
                 )
                 .await;
 
-                Ok((cube, cube_signer, spark_backend))
+                Ok((cube, cube_signer, spark))
             },
             move |result| {
                 let msg = installer::Message::CubeSaved(
@@ -6163,9 +6236,12 @@ impl Tab {
         network: bitcoin::Network,
         cube: &app::settings::CubeSettings,
         restore_seed: Option<&RestoreCubeSeed>,
-    ) -> Option<Arc<app::wallets::SparkBackend>> {
-        if let Some(seed) = restore_seed {
-            match app::breez_spark::load_spark_client(
+    ) -> app::breez_spark::SparkOutcome {
+        let Some(seed) = restore_seed else {
+            return Err(app::breez_spark::SparkUnavailable::NoSigner);
+        };
+        spark_outcome(
+            app::breez_spark::load_spark_client(
                 datadir.path(),
                 network,
                 app::seed_source::SeedSource::encrypted_file(
@@ -6174,21 +6250,8 @@ impl Tab {
                 ),
                 &cube.id,
             )
-            .await
-            {
-                Ok(client) => Some(Arc::new(app::wallets::SparkBackend::new(client))),
-                Err(e) => {
-                    tracing::warn!(
-                        "Spark bridge unavailable after restore, \
-                         continuing without Spark: {}",
-                        e
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        }
+            .await,
+        )
     }
 
     fn admit_saved_installer_cube(&mut self, msg: installer::Message) -> TabDispatchResult {
@@ -6201,7 +6264,7 @@ impl Tab {
             unreachable!();
         };
         // Handle cube save failure
-        let (cube, restored_cube_signer, restored_spark_backend) = match result {
+        let (cube, restored_cube_signer, restored_spark) = match result {
             Ok(saved) => saved,
             Err(err) => {
                 error!("Aborting loader transition due to cube save failure");
@@ -6262,14 +6325,14 @@ impl Tab {
                 *settings,
                 internal_bitcoind,
                 restored_cube_signer,
-                restored_spark_backend,
+                restored_spark,
             ));
         }
         self.open_saved_seed_only_cube(
             cube,
             internal_bitcoind,
             restored_cube_signer,
-            restored_spark_backend,
+            restored_spark,
         )
     }
 
@@ -6362,7 +6425,7 @@ impl Tab {
         settings: WalletSettings,
         internal_bitcoind: Option<crate::node::bitcoind::Bitcoind>,
         restored_cube_signer: Option<app::cube_signer::CubeSigner>,
-        restored_spark_backend: Option<Arc<app::wallets::SparkBackend>>,
+        restored_spark: app::breez_spark::SparkOutcome,
     ) -> Task<Message> {
         let State::Installer(i) = &mut self.state else {
             unreachable!();
@@ -6389,7 +6452,7 @@ impl Tab {
                 settings,
                 cube.clone(),
                 restored_cube_signer.or_else(|| i.cube_signer.clone()),
-                restored_spark_backend.or_else(|| i.spark_backend.clone()),
+                restored_or_installer_spark(restored_spark, i.spark()),
                 i.context.coincube_client.clone(),
             )
         } else {
@@ -6411,7 +6474,7 @@ impl Tab {
                 // handle covers the non-restore flows that
                 // already had Spark wired in before this
                 // Message arm widened.
-                restored_spark_backend.or_else(|| i.spark_backend.clone()),
+                restored_or_installer_spark(restored_spark, i.spark()),
             )
         };
         // A Vault Create Vault has just made opens with "Update your
@@ -6426,7 +6489,7 @@ impl Tab {
         cube: app::settings::CubeSettings,
         internal_bitcoind: Option<crate::node::bitcoind::Bitcoind>,
         restored_cube_signer: Option<app::cube_signer::CubeSigner>,
-        restored_spark_backend: Option<Arc<app::wallets::SparkBackend>>,
+        restored_spark: app::breez_spark::SparkOutcome,
     ) -> TabDispatchResult {
         use std::ops::ControlFlow::{Break, Continue};
 
@@ -6455,7 +6518,7 @@ impl Tab {
         .unwrap_or_else(|_| app::Config::new(false));
 
         let cube_signer = restored_cube_signer.or_else(|| i.cube_signer.clone());
-        let spark = restored_spark_backend.or_else(|| i.spark_backend.clone());
+        let spark = restored_or_installer_spark(restored_spark, i.spark());
 
         // The same fail-closed gate as the Loader's admission:
         // an installer that saved into a locked seed-backed
@@ -6652,7 +6715,7 @@ impl Tab {
 
             let (app, command) = match app::App::new_without_wallet(
                 i.cube_signer.clone(),
-                i.spark_backend.clone(),
+                i.spark(),
                 cfg,
                 i.datadir.clone(),
                 network,
@@ -7305,7 +7368,7 @@ impl Tab {
             )
             .await;
             drop(pin);
-            spark_backend_or_none(loaded)
+            spark_outcome(loaded)
         })
     }
 
@@ -7471,7 +7534,7 @@ impl Tab {
                     let datadir = datadir_clone.path().to_path_buf();
                     let cube_id = cube.id.clone();
                     app::breez_spark::SparkStartup::spawn(async move {
-                        spark_backend_or_none(
+                        spark_outcome(
                             app::breez_spark::load_spark_client(
                                 &datadir,
                                 network_val,
@@ -8372,7 +8435,7 @@ fn reopen_claim_source(
         wallet_settings,
         source.settings.clone(),
         source.cube_signer.clone(),
-        source.spark_backend.clone(),
+        source.spark(),
     );
     Ok((State::Loader(loader), command.map(Message::Load)))
 }
@@ -12475,7 +12538,7 @@ mod loader_unlock_gate_tests {
                             None,
                             settings.clone(),
                             None,
-                            None,
+                            crate::app::breez_spark::SparkStartup::none(),
                         );
                         drop(startup);
                         let message = if matches!(arm, Arm::Synced) {
@@ -12513,7 +12576,7 @@ mod loader_unlock_gate_tests {
                         (
                             Tab::new(1, State::Installer(Box::new(installer))),
                             Message::Install(installer::Message::CubeSaved(
-                                Ok((settings, None, None)),
+                                Ok((settings, None, Err(Default::default()))),
                                 None,
                                 None,
                             )),
@@ -13069,7 +13132,7 @@ mod unlock_routing_tests {
                 ChainId::BitcoinBlake2b,
             ),
             None,
-            None,
+            crate::app::breez_spark::SparkStartup::none(),
         );
         super::State::Loader(loader)
     }
@@ -13546,7 +13609,7 @@ mod mcp_proposal_routing_tests {
             installer.proposal_install_dispatched = true;
             let cube = installer.cube_settings.clone().unwrap();
             let _ = tab.update(Message::Install(installer::Message::CubeSaved(
-                Ok((cube, None, None)),
+                Ok((cube, None, Err(Default::default()))),
                 None,
                 None,
             )));
@@ -13742,7 +13805,7 @@ mod mcp_proposal_routing_tests {
         )));
         assert!(matches!(tab.state, State::Installer(_)));
         let _ = tab.update(Message::Install(installer::Message::CubeSaved(
-            Ok((cube, None, None)),
+            Ok((cube, None, Err(Default::default()))),
             None,
             None,
         )));
@@ -14593,7 +14656,7 @@ mod opening_tests {
             None,
             CubeSettings::new("Everyday".into(), ChainId::Bitcoin),
             None,
-            None,
+            crate::app::breez_spark::SparkStartup::none(),
         );
         // Not polled: no daemon starts in this test.
         drop(startup);
@@ -14665,7 +14728,7 @@ mod opening_tests {
                 )));
                 let (app, _load) = crate::app::App::new_without_wallet(
                     None,
-                    Some(spark),
+                    Ok(spark),
                     crate::app::Config::new(false),
                     crate::dir::CoincubeDirectory::new(root.clone()),
                     Network::Bitcoin,

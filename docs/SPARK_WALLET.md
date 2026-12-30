@@ -82,7 +82,9 @@ The gui looks the Breez API key up **at run time**, at each Spark start, and pas
 
 **What the request reveals.** Spark is provisioned with every mainnet Cube, so nearly every install makes this request, with or without a Connect account. It tells the API that an IP address started Spark, and nothing else: it carries no session, device or user-agent header, and goes out on its own connection. Only a non-empty `BREEZ_API_KEY` in the environment stops it; a `breez-api-key` file does not. A duress decoy Cube shares the cache and sends the same request as any other Cube, so keep the cache out of `spark/` and out of the duress scrub's lists.
 
-An empty value counts as unset at every step. A release build that finds no key reports Spark as not configured (`SparkClientError::Config`) and never starts the bridge.
+An empty value counts as unset at every step. A release build that finds no key never starts the bridge.
+
+**What the user sees.** When Spark does not start, the load's reason (`SparkUnavailable` in `breez_spark/startup.rs`) reaches the panels through `Cache::spark_unavailable`. With no key from any source, every Spark panel says the app couldn't reach COINCUBE and asks the user to check the connection and restart. The other reasons (no signer, a network Spark does not run on, a bridge that failed to start) keep the "not configured" text; the log has the details.
 
 The point of the file is that a release binary contains no key, so two builds of the same commit can match. **A package that is missing the file ships a Spark wallet that cannot start until it has reached the Connect API once** — much the same failure class as the missing-bridge regression above, and just as invisible to codesign, notarization and the bridge's own `shutdown` check, which needs no key. Any package that relies on the file therefore needs an explicit assertion that the file is present and non-empty, and that no packaged binary contains the key.
 

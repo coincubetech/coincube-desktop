@@ -29,7 +29,8 @@ use crate::app::view::{Message, SparkReceiveMessage};
 use crate::services::sideshift::{deposit_options, DepositOption};
 
 pub struct SparkReceiveView<'a> {
-    pub backend_available: bool,
+    /// Why there is no Spark wallet to use; `None` while one runs.
+    pub unavailable: Option<crate::app::breez_spark::SparkUnavailable>,
     pub method: SparkReceiveMethod,
     pub amount_input: &'a str,
     pub description_input: &'a str,
@@ -90,10 +91,11 @@ pub struct SparkReceiveView<'a> {
 
 impl<'a> SparkReceiveView<'a> {
     pub fn render(self) -> Element<'a, Message> {
-        if !self.backend_available {
+        if let Some(reason) = self.unavailable {
             return Column::new()
                 .spacing(20)
-                .push(p1_regular(localized_copy(
+                .push(p1_regular(super::unavailable_copy(
+                    reason,
                     "Spark is not available for this cube. Set up a Spark \
                      signer to receive payments.",
                 )))
@@ -1648,7 +1650,7 @@ mod tests {
         let empty_confs: &'static HashMap<(String, u32), u32> = Box::leak(Box::default());
         let phase: &'static SparkReceivePhase = Box::leak(Box::new(SparkReceivePhase::Idle));
         let view = SparkReceiveView {
-            backend_available: true,
+            unavailable: None,
             method,
             amount_input: "",
             description_input: "",
@@ -3019,7 +3021,7 @@ mod tests {
                 let mounted = capture::inspect_wide_content(
                     "spark-receive-payment-hierarchy",
                     SparkReceiveView {
-                        backend_available: true,
+                        unavailable: None,
                         method: SparkReceiveMethod::OnchainBitcoin,
                         amount_input: "",
                         description_input: "",

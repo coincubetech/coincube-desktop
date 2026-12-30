@@ -29,9 +29,11 @@ use coincube_ui::{
 use iced::widget::Space;
 use iced::Length;
 
+use crate::app::breez_spark::SparkUnavailable;
 use crate::app::cache::Cache;
 use crate::app::state::spark::settings::nickname_fits;
 use crate::app::view::settings::page;
+use crate::app::view::spark::unavailable_copy;
 use crate::app::view::{Message, SparkSettingsMessage};
 
 /// Coarse status the panel knows about. Only "Unavailable" needs
@@ -40,8 +42,8 @@ use crate::app::view::{Message, SparkSettingsMessage};
 /// differ only in what the bridge-status card says.
 #[derive(Debug, Clone)]
 pub enum SparkSettingsStatus {
-    /// No Spark signer or the bridge subprocess failed to spawn.
-    Unavailable,
+    /// The Cube has no running Spark wallet, and why.
+    Unavailable(SparkUnavailable),
     /// First `get_info` round-trip still in flight.
     Loading,
     /// Last `get_info` call failed.
@@ -144,13 +146,16 @@ impl SparkSettingsView {
     /// "Turn off auto-convert?" confirmation mounted directly under the
     /// Auto-convert row when `confirm_off` is true.
     pub fn render_with_confirm<'a>(self, confirm_off: bool) -> Element<'a, Message> {
-        if matches!(self.status, SparkSettingsStatus::Unavailable) {
+        if let SparkSettingsStatus::Unavailable(reason) = self.status {
             return page::group(
                 localized_copy("Spark isn't available"),
                 Some(
-                    "Spark is not configured for this Cube, or the bridge subprocess failed to \
-                     spawn. Configure a Spark signer on this Cube and restart the app to connect."
-                        .into(),
+                    unavailable_copy(
+                        reason,
+                        "Spark is not configured for this Cube, or the bridge subprocess failed to \
+                         spawn. Configure a Spark signer on this Cube and restart the app to connect.",
+                    )
+                    .into(),
                 ),
                 Space::new(),
             );
@@ -181,7 +186,9 @@ impl SparkSettingsView {
         let kind = match self.status {
             SparkSettingsStatus::Connected => page::Status::Ok,
             SparkSettingsStatus::Loading => page::Status::Busy,
-            SparkSettingsStatus::Error(_) | SparkSettingsStatus::Unavailable => page::Status::Bad,
+            SparkSettingsStatus::Error(_) | SparkSettingsStatus::Unavailable(_) => {
+                page::Status::Bad
+            }
         };
         let mut service = page::row(localized_copy("Spark wallet service"))
             .accessory(page::status(kind, headline))
@@ -243,7 +250,9 @@ fn service_summary(status: &SparkSettingsStatus) -> &'static str {
         SparkSettingsStatus::Error(_) => {
             "Not responding. Payments and balances may be out of date until COINCUBE Desktop restarts it."
         }
-        SparkSettingsStatus::Unavailable => "Spark isn't set up for this Cube.",
+        SparkSettingsStatus::Unavailable(reason) => {
+            unavailable_copy(*reason, "Spark isn't set up for this Cube.")
+        }
     }
 }
 
@@ -467,7 +476,15 @@ fn bridge_status_copy(
                 err
             ),
         ),
-        SparkSettingsStatus::Unavailable => (
+        SparkSettingsStatus::Unavailable(SparkUnavailable::NoApiKey) => (
+            "✗",
+            color::RED,
+            localized_copy("Unavailable"),
+            "Bridge subprocess · JSON-RPC over stdio. Not started: the COINCUBE API did not serve \
+             a Breez API key, and none is set or stored on this computer."
+                .to_string(),
+        ),
+        SparkSettingsStatus::Unavailable(_) => (
             "✗",
             color::RED,
             localized_copy("Unavailable"),
@@ -781,7 +798,7 @@ mod tests {
         assert_eq!(error.2, "Disconnected");
         assert!(error.3.contains("boom"));
 
-        let unavailable = bridge_status_copy(&SparkSettingsStatus::Unavailable);
+        let unavailable = bridge_status_copy(&SparkSettingsStatus::Unavailable(Default::default()));
         assert_eq!(unavailable.0, "✗");
         assert_eq!(unavailable.1, color::RED);
         assert_eq!(unavailable.2, "Unavailable");

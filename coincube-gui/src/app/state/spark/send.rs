@@ -2169,7 +2169,7 @@ impl State for SparkSend {
         menu: &'a Menu,
         cache: &'a Cache,
     ) -> Element<'a, crate::app::view::Message> {
-        let backend_available = self.backend.is_some();
+        let unavailable = self.backend.is_none().then_some(cache.spark_unavailable);
         // The sent celebration takes the whole page, head included.
         let head = (!matches!(self.phase, SparkSendPhase::Sent(_))).then(|| {
             crate::app::view::spark::sub_page_head(cache, "Send").rule(
@@ -2184,7 +2184,7 @@ impl State for SparkSend {
             cache,
             head,
             SparkSendView {
-                backend_available,
+                unavailable,
                 cube_name: &cache.cube_name,
                 destination_input: &self.destination_input,
                 amount_input: &self.amount_input,

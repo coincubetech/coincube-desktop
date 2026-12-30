@@ -273,7 +273,7 @@ mod tests {
                 },
                 wallet,
                 None,
-                None,
+                Err(Default::default()),
                 Config::new(false),
                 Arc::new(EmbeddedDaemon::unstarted_for_test(config, None)),
                 self.root.clone(),

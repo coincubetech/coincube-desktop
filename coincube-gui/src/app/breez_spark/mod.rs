@@ -29,7 +29,7 @@ pub mod startup;
 pub use assets::SparkAsset;
 pub use client::{SparkClient, SparkClientError, SparkClientEvent};
 pub use config::{SparkConfig, SparkConfigError};
-pub use startup::SparkStartup;
+pub use startup::{SparkOutcome, SparkStartup, SparkUnavailable};
 
 use std::path::Path;
 use std::sync::Arc;
@@ -85,7 +85,9 @@ pub async fn load_spark_client(
         })?;
 
     // Before the mnemonic is extracted: a first start may wait for the API.
-    let api_key = api_key::resolve(datadir).await.map(|(key, _)| key);
+    let Some((api_key, _)) = api_key::resolve(datadir).await else {
+        return Err(SparkLoadError::NoApiKey);
+    };
 
     // Extract the mnemonic as a Zeroizing<String> so the buffer is
     // scrubbed after the bridge has accepted it.
@@ -105,7 +107,7 @@ pub async fn load_spark_client(
         )));
     }
 
-    let config = SparkConfig::for_network(network, storage_dir, api_key)
+    let config = SparkConfig::for_network(network, storage_dir, Some(api_key))
         .map_err(|e| SparkLoadError::Config(e.to_string()))?;
 
     let client = SparkClient::connect(config, mnemonic.as_str())
@@ -123,6 +125,7 @@ pub enum SparkLoadError {
     NetworkNotSupported(Network),
     SignerNotFound(Fingerprint),
     SignerError(String),
+    NoApiKey,
     Config(String),
     Client(SparkClientError),
 }
@@ -137,6 +140,11 @@ impl std::fmt::Display for SparkLoadError {
                 write!(f, "Spark wallet signer not found for fingerprint: {}", fp)
             }
             Self::SignerError(msg) => write!(f, "Spark signer error: {}", msg),
+            Self::NoApiKey => write!(
+                f,
+                "no Breez API key: the COINCUBE API did not serve one, and none is set or \
+                 stored on this computer"
+            ),
             Self::Config(msg) => write!(f, "Spark config error: {}", msg),
             Self::Client(err) => write!(f, "Spark client error: {}", err),
         }
@@ -144,6 +152,19 @@ impl std::fmt::Display for SparkLoadError {
 }
 
 impl std::error::Error for SparkLoadError {}
+
+impl From<&SparkLoadError> for SparkUnavailable {
+    fn from(error: &SparkLoadError) -> Self {
+        match error {
+            SparkLoadError::NetworkNotSupported(_) => Self::UnsupportedNetwork,
+            SparkLoadError::SignerNotFound(_) => Self::NoSigner,
+            SparkLoadError::NoApiKey => Self::NoApiKey,
+            SparkLoadError::SignerError(_)
+            | SparkLoadError::Config(_)
+            | SparkLoadError::Client(_) => Self::StartFailed,
+        }
+    }
+}
 
 impl From<SparkClientError> for SparkLoadError {
     fn from(value: SparkClientError) -> Self {
@@ -155,6 +176,36 @@ impl From<SparkClientError> for SparkLoadError {
 mod tests {
     use super::*;
     use coincube_spark_protocol::ErrorKind;
+
+    #[test]
+    fn each_load_error_gives_its_reason() {
+        let fingerprint = Fingerprint::from([0xaa, 0xbb, 0xcc, 0xdd]);
+        for (error, reason) in [
+            (
+                SparkLoadError::NetworkNotSupported(Network::Signet),
+                SparkUnavailable::UnsupportedNetwork,
+            ),
+            (
+                SparkLoadError::SignerNotFound(fingerprint),
+                SparkUnavailable::NoSigner,
+            ),
+            (SparkLoadError::NoApiKey, SparkUnavailable::NoApiKey),
+            (
+                SparkLoadError::SignerError("locked".into()),
+                SparkUnavailable::StartFailed,
+            ),
+            (
+                SparkLoadError::Config("disk full".into()),
+                SparkUnavailable::StartFailed,
+            ),
+            (
+                SparkLoadError::Client(SparkClientError::BridgeUnavailable("gone".into())),
+                SparkUnavailable::StartFailed,
+            ),
+        ] {
+            assert_eq!(SparkUnavailable::from(&error), reason, "{}", error);
+        }
+    }
 
     #[tokio::test]
     async fn load_spark_client_rejects_unsupported_networks_before_loading_signer() {
