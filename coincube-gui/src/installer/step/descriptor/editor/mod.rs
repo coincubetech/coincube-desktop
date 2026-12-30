@@ -77,14 +77,17 @@ pub struct DefineDescriptor {
     error: Option<String>,
 }
 
-/// Whether two keys come from the same signer or are the same xpub. A pasted
-/// xpub's origin fingerprint is only a claim, so the xpub is compared too.
+/// Whether two keys come from the same signer or derive the same signing keys.
+/// A pasted xpub's origin, depth, parent fingerprint and child number are only
+/// claims, so the public key and chain code decide, as in `creation.rs`.
 fn is_same_key(a: &Key, b: &Key) -> bool {
-    let same_xpub = match (&a.key, &b.key) {
-        (DescriptorPublicKey::XPub(a), DescriptorPublicKey::XPub(b)) => a.xkey == b.xkey,
+    let same_account = match (&a.key, &b.key) {
+        (DescriptorPublicKey::XPub(a), DescriptorPublicKey::XPub(b)) => {
+            (a.xkey.public_key, a.xkey.chain_code) == (b.xkey.public_key, b.xkey.chain_code)
+        }
         (a, b) => a == b,
     };
-    a.fingerprint == b.fingerprint || same_xpub
+    a.fingerprint == b.fingerprint || same_account
 }
 
 impl DefineDescriptor {
@@ -1366,7 +1369,19 @@ mod tests {
                 .replace(&first.fingerprint.to_string(), "8a550171"),
         )
         .unwrap();
-        for again in [renamed, other_origin] {
+        // Everything in the xpub but the public key and chain code can be
+        // rewritten without changing the keys derived from it.
+        let mut other_metadata = other_origin.clone();
+        let DescriptorPublicKey::XPub(xpub) = &mut other_metadata.key else {
+            panic!("an xpub");
+        };
+        xpub.xkey.parent_fingerprint = Fingerprint::from_str("0badc0de").unwrap();
+        xpub.xkey.depth += 1;
+        xpub.xkey.child_number = ChildNumber::from_normal_idx(7).unwrap();
+        // As pasted: the rewritten xpub still parses.
+        other_metadata.key =
+            DescriptorPublicKey::from_str(&other_metadata.key.to_string()).unwrap();
+        for again in [renamed, other_origin, other_metadata.clone()] {
             for slot in [(1, 0), (0, 1)] {
                 place(&sandbox, slot, &again).await;
                 sandbox.check(|step| {
@@ -1395,6 +1410,16 @@ mod tests {
             assert!(step.apply(&mut ctx), "{:?}", step.error);
             step.paths[1].keys[2] = Some(keys[0].clone());
             ctx.descriptor = None;
+            assert!(!step.apply(&mut ctx));
+            assert_eq!(step.error, refused);
+            assert!(ctx.descriptor.is_none());
+
+            // Nor does the same signing key under rewritten xpub metadata.
+            step.paths[0].keys[0] = Some(first.clone());
+            step.paths[1].keys[2] = Some(other_metadata.clone());
+            for key in [&first, &other_metadata] {
+                step.keys.insert(key.fingerprint, key.clone());
+            }
             assert!(!step.apply(&mut ctx));
             assert_eq!(step.error, refused);
             assert!(ctx.descriptor.is_none());
