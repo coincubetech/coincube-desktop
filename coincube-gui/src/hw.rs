@@ -1603,7 +1603,13 @@ async fn handle_ready_jade<T: jade::Transport + Send + Sync + 'static>(
             let desc = descriptor.to_string();
             let name = registration_name(kind, &wallet.name, &desc);
             let registered = device.is_wallet_registered(&name, &desc).await?;
-            let device = device.with_wallet(name.into_owned());
+            // A generated name may already belong to another policy. Jade
+            // displays addresses by name alone, so verify the policy first.
+            let device = if registered || name == wallet.name {
+                device.with_wallet(name.into_owned())
+            } else {
+                device
+            };
             Ok(HardwareWallet::Supported {
                 id: id.clone(),
                 kind,
@@ -2016,6 +2022,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fake.address_name(), Some(short));
+    }
+
+    #[tokio::test]
+    async fn jade_does_not_display_another_vault_using_the_short_name() {
+        let wallet =
+            Wallet::new(crate::app::state::vault::test_support::unified::fixture().descriptor);
+        let fake = test_jade::FakeJade::default();
+        let jade = Jade::new(fake.clone());
+        let short = format!("Vault-{}", wallet.descriptor_checksum);
+        jade.register_wallet(&short, DESC).await.unwrap();
+
+        let HardwareWallet::Supported {
+            device, registered, ..
+        } = handle_ready_jade("jade".into(), jade, Some(&wallet), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the Vault's Jade");
+        };
+        assert_eq!(registered, Some(false));
+        assert!(device
+            .display_address(&async_hwi::AddressScript::Miniscript {
+                index: 0,
+                change: false,
+            })
+            .await
+            .is_err());
+        assert_eq!(fake.address_name(), None);
     }
 
     /// A Jade that never answers, as one probed while it boots.
