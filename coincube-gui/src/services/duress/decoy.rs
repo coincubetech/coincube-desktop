@@ -1144,8 +1144,12 @@ mod tests {
             .join("datadir")
             .join("blocks")
             .join("blk0.dat");
+        // Shared by every Cube: without it, a decoy would ask the API for the
+        // Breez key again, which a real Cube would not.
+        let spark_api_key = root.join(crate::app::breez_spark::api_key::CACHE_FILE_NAME);
         write_file(&connect_json, b"{\"token\":\"ok\"}");
         write_file(&blk_file, b"BLOCKCHAIN");
+        write_file(&spark_api_key, b"{}");
         let st = DuressLocalState {
             enrolled: true,
             active: true,
@@ -1198,6 +1202,7 @@ mod tests {
         assert!(decoy_spark.exists());
         assert!(connect_json.exists());
         assert!(blk_file.exists());
+        assert!(spark_api_key.exists());
         assert!(root.join(super::super::DURESS_STATE_FILE).exists());
         assert!(root.join(super::super::cipher::DEVICE_KEY_FILE).exists());
 

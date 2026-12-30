@@ -132,17 +132,17 @@ release artifacts ship it.
 ### The Breez API key
 
 The Spark wallet needs a Breez API key at run time; everything else (the Vault included) works
-without one. A build of your own has no key unless you supply one:
+without one. A build of your own gets the same key as a release: the app fetches it from the API
+at `COINCUBE_API_URL` when Spark first starts, then keeps a copy in the data folder.
 
-- A **release-profile** build (`--release` or `--profile minimal`) without a key reports Spark as
-  "not configured".
-- A **debug** build falls back to the placeholder `DUMMY_BREEZ_API_KEY`. The bridge starts, but
-  Breez does not accept the placeholder.
+To use a key of your own, get one from [Breez](https://sdk-doc-spark.breez.technology/) and set
+`BREEZ_API_KEY` in the environment when you start the app. That also stops the request. A file
+named `breez-api-key` beside the `coincube` executable (`Contents/Resources/breez-api-key` in a
+macOS app bundle) is used only when the API has never answered.
 
-To use Spark on a build of your own, get a key from
-[Breez](https://sdk-doc-spark.breez.technology/), then either set `BREEZ_API_KEY` in the
-environment when you start the app, or put the key in a file named `breez-api-key` beside the
-`coincube` executable (`Contents/Resources/breez-api-key` in a macOS app bundle). See
+With no key from any of these, a **release-profile** build (`--release` or `--profile minimal`)
+reports Spark as "not configured". A **debug** build falls back to the placeholder
+`DUMMY_BREEZ_API_KEY`: the bridge starts, but Breez does not accept the placeholder. See
 [`SPARK_WALLET.md`](./SPARK_WALLET.md#breez-api-key) for the full lookup order.
 
 Comparing a rebuild with a release binary needs no key: the release workflow builds its binaries
