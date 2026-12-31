@@ -138,7 +138,8 @@ at `COINCUBE_API_URL` when Spark first starts, then keeps a copy in the data fol
 To use a key of your own, get one from [Breez](https://sdk-doc-spark.breez.technology/) and set
 `BREEZ_API_KEY` in the environment when you start the app. That also stops the request. A file
 named `breez-api-key` beside the `coincube` executable (`Contents/Resources/breez-api-key` in a
-macOS app bundle) is used only when the API has never answered.
+macOS app bundle) is used only when there is no cached key from that
+API and it does not answer with one.
 
 With no key from any of these, a **release-profile** build (`--release` or `--profile minimal`)
 says Spark couldn't start because the app couldn't get its setup from COINCUBE. A **debug** build falls back to the placeholder
