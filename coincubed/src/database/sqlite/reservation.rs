@@ -12,7 +12,7 @@ impl SqliteConn {
         chain: ChainId,
         descriptor: &ImportedWalletDescriptor,
     ) -> Result<(bitcoin::Address, ChildNumber), ReservationError> {
-        self.allocate_imported_branch(chain, descriptor, false, None)?
+        self.allocate_imported_branch(chain, descriptor, false, None, None)?
             .ok_or(ReservationError::Storage)
     }
 
@@ -26,7 +26,28 @@ impl SqliteConn {
             return Err(ReservationError::Exhausted);
         }
         Ok(self
-            .allocate_imported_branch(chain, descriptor, true, Some(index))?
+            .allocate_imported_branch(chain, descriptor, true, Some(index), None)?
+            .is_some())
+    }
+
+    pub(crate) fn commit_imported_change_from(
+        &mut self,
+        chain: ChainId,
+        descriptor: &ImportedWalletDescriptor,
+        expected_current: ChildNumber,
+        target: ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        if expected_current.is_hardened() || target.is_hardened() || target <= expected_current {
+            return Err(ReservationError::Exhausted);
+        }
+        Ok(self
+            .allocate_imported_branch(
+                chain,
+                descriptor,
+                true,
+                Some(target),
+                Some(expected_current),
+            )?
             .is_some())
     }
 
@@ -36,6 +57,7 @@ impl SqliteConn {
         descriptor: &ImportedWalletDescriptor,
         change_branch: bool,
         expected: Option<ChildNumber>,
+        expected_current: Option<ChildNumber>,
     ) -> Result<Option<(bitcoin::Address, ChildNumber)>, ReservationError> {
         use ReservationError::{Exhausted, IdentityMismatch, Storage};
         if chain != descriptor.chain() {
@@ -106,9 +128,22 @@ impl SqliteConn {
         } else {
             *receive_index
         };
-        let next = current.checked_add(1).ok_or(Exhausted)?;
+        let next = if let Some(exp_cur) = expected_current {
+            let exp_cur_u32 = u32::from(exp_cur);
+            if current != exp_cur_u32 {
+                return Ok(None);
+            }
+            let target = expected.ok_or(Exhausted)?;
+            let target_u32 = u32::from(target);
+            if target_u32 <= current {
+                return Err(Exhausted);
+            }
+            target_u32
+        } else {
+            current.checked_add(1).ok_or(Exhausted)?
+        };
         let child = ChildNumber::from_normal_idx(next).map_err(|_| Exhausted)?;
-        if expected.is_some_and(|candidate| candidate != child) {
+        if expected_current.is_none() && expected.is_some_and(|candidate| candidate != child) {
             return Ok(None);
         }
         let highest = (*receive_index).max(*change_index);
@@ -137,22 +172,25 @@ impl SqliteConn {
         )
         .map_err(|_| Storage)?;
         if next > highest {
-            let mapped_receive = descriptor
-                .receive_descriptor()
-                .at_derivation_index(mapped_index)
-                .map_err(|_| Exhausted)?
-                .address(chain.bitcoin_network())
-                .map_err(|_| Storage)?;
-            let mapped_change = descriptor
-                .change_descriptor()
-                .at_derivation_index(mapped_index)
-                .map_err(|_| Exhausted)?
-                .address(chain.bitcoin_network())
-                .map_err(|_| Storage)?;
-            tx.execute(
-                "INSERT INTO addresses (receive_address, change_address, derivation_index) VALUES (?1, ?2, ?3)",
-                rusqlite::params![mapped_receive.to_string(), mapped_change.to_string(), mapped_index],
-            ).map_err(|_| Storage)?;
+            for new_idx in (highest + 1)..=next {
+                let row_mapped = new_idx.checked_add(*lookahead - 1).ok_or(Exhausted)?;
+                let mapped_receive = descriptor
+                    .receive_descriptor()
+                    .at_derivation_index(row_mapped)
+                    .map_err(|_| Exhausted)?
+                    .address(chain.bitcoin_network())
+                    .map_err(|_| Storage)?;
+                let mapped_change = descriptor
+                    .change_descriptor()
+                    .at_derivation_index(row_mapped)
+                    .map_err(|_| Exhausted)?
+                    .address(chain.bitcoin_network())
+                    .map_err(|_| Storage)?;
+                tx.execute(
+                    "INSERT INTO addresses (receive_address, change_address, derivation_index) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![mapped_receive.to_string(), mapped_change.to_string(), row_mapped],
+                ).map_err(|_| Storage)?;
+            }
         }
         tx.commit().map_err(|_| Storage)?;
         Ok(Some((address, child)))
@@ -164,7 +202,7 @@ impl SqliteConn {
         descriptor: &CoincubeDescriptor,
         secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
     ) -> Result<ChangeReservation, ReservationError> {
-        self.allocate_change(chain, descriptor, secp, None)?
+        self.allocate_change(chain, descriptor, secp, None, None)?
             .ok_or(ReservationError::Storage)
     }
 
@@ -179,7 +217,29 @@ impl SqliteConn {
             return Err(ReservationError::Exhausted);
         }
         Ok(self
-            .allocate_change(chain, descriptor, secp, Some(index))?
+            .allocate_change(chain, descriptor, secp, Some(index), None)?
+            .is_some())
+    }
+
+    pub(crate) fn commit_change_from(
+        &mut self,
+        chain: ChainId,
+        descriptor: &CoincubeDescriptor,
+        secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
+        expected_current: ChildNumber,
+        target: ChildNumber,
+    ) -> Result<bool, ReservationError> {
+        if expected_current.is_hardened() || target.is_hardened() || target <= expected_current {
+            return Err(ReservationError::Exhausted);
+        }
+        Ok(self
+            .allocate_change(
+                chain,
+                descriptor,
+                secp,
+                Some(target),
+                Some(expected_current),
+            )?
             .is_some())
     }
 
@@ -189,6 +249,7 @@ impl SqliteConn {
         descriptor: &CoincubeDescriptor,
         secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
         expected: Option<ChildNumber>,
+        expected_current: Option<ChildNumber>,
     ) -> Result<Option<ChangeReservation>, ReservationError> {
         use ReservationError::{Exhausted, IdentityMismatch, Storage};
         // Every SQLite connection/process contends on the same writer lock, including
@@ -230,9 +291,21 @@ impl SqliteConn {
         if *id != 1 || *stored_descriptor != descriptor.to_string() {
             return Err(IdentityMismatch);
         }
-        let next = change.checked_add(1).ok_or(Exhausted)?;
+        let next = if let Some(exp_cur) = expected_current {
+            if *change != u32::from(exp_cur) {
+                return Ok(None);
+            }
+            let target = expected.ok_or(Exhausted)?;
+            let target_u32 = u32::from(target);
+            if target_u32 <= *change {
+                return Err(Exhausted);
+            }
+            target_u32
+        } else {
+            change.checked_add(1).ok_or(Exhausted)?
+        };
         let index = ChildNumber::from_normal_idx(next).map_err(|_| Exhausted)?;
-        if expected.is_some_and(|expected| expected != index) {
+        if expected_current.is_none() && expected.is_some_and(|expected| expected != index) {
             return Ok(None);
         }
         let highest = (*receive).max(*change);
@@ -248,19 +321,21 @@ impl SqliteConn {
         )
         .map_err(|_| Storage)?;
         if next > highest {
-            let lookahead = next + LOOK_AHEAD_LIMIT - 1;
-            let child = ChildNumber::from_normal_idx(lookahead).map_err(|_| Exhausted)?;
-            let receive_address = descriptor
-                .receive_descriptor()
-                .derive(child, secp)
-                .address(chain.bitcoin_network());
-            let change_address = descriptor
-                .change_descriptor()
-                .derive(child, secp)
-                .address(chain.bitcoin_network());
-            tx.execute("INSERT INTO addresses (receive_address, change_address, derivation_index) VALUES (?1, ?2, ?3)",
-                rusqlite::params![receive_address.to_string(), change_address.to_string(), lookahead])
-                .map_err(|_| Storage)?;
+            for new_idx in (highest + 1)..=next {
+                let lookahead = new_idx + LOOK_AHEAD_LIMIT - 1;
+                let child = ChildNumber::from_normal_idx(lookahead).map_err(|_| Exhausted)?;
+                let receive_address = descriptor
+                    .receive_descriptor()
+                    .derive(child, secp)
+                    .address(chain.bitcoin_network());
+                let change_address = descriptor
+                    .change_descriptor()
+                    .derive(child, secp)
+                    .address(chain.bitcoin_network());
+                tx.execute("INSERT INTO addresses (receive_address, change_address, derivation_index) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![receive_address.to_string(), change_address.to_string(), lookahead])
+                    .map_err(|_| Storage)?;
+            }
         }
         tx.commit().map_err(|_| Storage)?;
         Ok(Some(ChangeReservation {

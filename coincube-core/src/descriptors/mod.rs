@@ -417,6 +417,11 @@ impl CoincubeDescriptor {
         matches!(self.multi_desc, descriptor::Descriptor::Tr(..))
     }
 
+    /// Whether the authoritative multipath descriptor is P2WSH.
+    pub fn is_p2wsh(&self) -> bool {
+        matches!(self.multi_desc, descriptor::Descriptor::Wsh(..))
+    }
+
     /// Get presence-based progress information about an input spending Coincube coins.
     /// Counts claimed signatures; it does not verify them. Readiness to broadcast
     /// must use a chain-appropriate finalizer, not this progress count.
@@ -2338,6 +2343,29 @@ mod tests {
             CoincubeDescriptor::from_str("wsh(or_d(multi(3,[aabb0011/48'/0'/0'/2']xpub6Eze7yAT3Y1wGrnzedCNVYDXUqa9NmHVWck5emBaTbXtURbe1NWZbK9bsz1TiVE7Cz341PMTfYgFw1KdLWdzcM1UMFTcdQfCYhhXZ2HJvTW/0/<0;1>/*,[aabb0012/48'/0'/0'/2']xpub6Bw79HbNSeS2xXw1sngPE3ehnk1U3iSPCgLYzC9LpN8m9nDuaKLZvkg8QXxL5pDmEmQtYscmUD8B9MkAAZbh6vxPzNXMaLfGQ9Sb3z85qhR/0/<0;1>/*,[aabb0013/48'/0'/0'/2']xpub67zuTXF9Ln4731avKTBSawoVVNRuMfmRvkL7kLUaLBRqma9ZqdHBJg9qx8cPUm3oNQMiXT4TmGovXNoQPuwg17RFcVJ8YrnbcooN7pxVJqC/0/<0;1>/*),and_v(v:thresh(2,pkh([aabb0011/48'/0'/0'/2']xpub6Eze7yAT3Y1wGrnzedCNVYDXUqa9NmHVWck5emBaTbXtURbe1NWZbK9bsz1TiVE7Cz341PMTfYgFw1KdLWdzcM1UMFTcdQfCYhhXZ2HJvTW/1/<0;1>/*),a:pkh([aabb0012/48'/0'/0'/2']xpub6Bw79HbNSeS2xXw1sngPE3ehnk1U3iSPCgLYzC9LpN8m9nDuaKLZvkg8QXxL5pDmEmQtYscmUD8B9MkAAZbh6vxPzNXMaLfGQ9Sb3z85qhR/1/<0;1>/*),a:pkh([aabb0013/48'/0'/0'/2']xpub67zuTXF9Ln4731avKTBSawoVVNRuMfmRvkL7kLUaLBRqma9ZqdHBJg9qx8cPUm3oNQMiXT4TmGovXNoQPuwg17RFcVJ8YrnbcooN7pxVJqC/1/<0;1>/*)),older(26352))))").unwrap(),
             CoincubeDescriptor::from_str("tr(tpubD6NzVbkrYhZ4YdBUPkUhDYj6Sd1QK8vgiCf5RwHnAnSNK5ozemAZzPTYZbgQq4diod7oxFJJYGa8FNRHzRo7URkixzQTuudh38xRRdSc4Hu/<0;1>/*,{and_v(v:multi_a(1,[ffd63c8d/48'/1'/0'/2']tpubDExA3EC3iAsPxPhFn4j6gMiVup6V2eH3qKyk69RcTc9TTNRfFYVPad8bJD5FCHVQxyBT4izKsvr7Btd2R4xmQ1hZkvsqGBaeE82J71uTK4N/<2;3>/*,[da2ee873/48'/1'/0'/2']tpubDEbXY6RbN9mxAvQW797WxReGGkrdyRfdYcehVVaQQcQ3kyfhxSMcnU9qGpUVRHXXALvBtc99jcuxx5tkzcLaJbAukSNpP9h2ti4XFRosv1g/<2;3>/*),older(2)),multi_a(2,[ffd63c8d/48'/1'/0'/2']tpubDExA3EC3iAsPxPhFn4j6gMiVup6V2eH3qKyk69RcTc9TTNRfFYVPad8bJD5FCHVQxyBT4izKsvr7Btd2R4xmQ1hZkvsqGBaeE82J71uTK4N/<0;1>/*,[da2ee873/48'/1'/0'/2']tpubDEbXY6RbN9mxAvQW797WxReGGkrdyRfdYcehVVaQQcQ3kyfhxSMcnU9qGpUVRHXXALvBtc99jcuxx5tkzcLaJbAukSNpP9h2ti4XFRosv1g/<0;1>/*)})").unwrap(),
         ]
+    }
+
+    #[test]
+    fn descriptor_family_uses_the_authoritative_wrapper() {
+        let [wsh, taproot] = change_detection_descs();
+        for (descriptor, cache, expected_wsh) in [(&wsh, &taproot, true), (&taproot, &wsh, false)] {
+            let mut value = serde_json::to_value(descriptor).unwrap();
+            value["receive_desc"] = serde_json::to_value(cache).unwrap()["receive_desc"].clone();
+            let inconsistent: CoincubeDescriptor = serde_json::from_value(value).unwrap();
+            assert_eq!(inconsistent.is_p2wsh(), expected_wsh);
+            assert_eq!(inconsistent.is_taproot(), !expected_wsh);
+        }
+
+        // A non-Taproot wrapper alone is not sufficient to establish P2WSH.
+        let other = descriptor::Descriptor::<descriptor::DescriptorPublicKey>::from_str(
+            "wpkh(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)",
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&wsh).unwrap();
+        value["multi_desc"] = serde_json::to_value(other).unwrap();
+        let inconsistent: CoincubeDescriptor = serde_json::from_value(value).unwrap();
+        assert!(!inconsistent.is_p2wsh());
+        assert!(!inconsistent.is_taproot());
     }
 
     #[test]

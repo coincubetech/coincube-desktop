@@ -1567,6 +1567,7 @@ pub fn wallet_settings<'a>(
     name_status: Option<(crate::app::view::settings::page::Status, &'static str)>,
     hardware_registration_allowed: bool,
     expert_open: bool,
+    quantum_readiness: Option<crate::app::state::vault::quantum_readiness::Panel>,
 ) -> Element<'a, Message> {
     use crate::app::view::settings::page;
     use coincube_ui::component::design::{self as design_ui, FieldSize};
@@ -1626,6 +1627,10 @@ pub fn wallet_settings<'a>(
         None,
         page::rows(identity),
     ));
+    // CDSK-54: built only while QUANTUM_HARDENING_ENABLED is on.
+    if let Some(panel) = quantum_readiness {
+        content = content.push(crate::app::view::vault::quantum_readiness::group(panel));
+    }
 
     let signer_rows = keys_aliases.iter().map(|(fingerprint, name)| {
         wallet_signer_row(fingerprint, name, &policy, keys_aliases, &save)

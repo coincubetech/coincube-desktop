@@ -15,6 +15,7 @@ pub use crate::bitcoin::HistorySyncCache;
 use crate::{
     bitcoin::BitcoinInterface,
     database::{Coin, DatabaseConnection, DatabaseInterface, ReservationError},
+    exposure,
     miniscript::bitcoin::absolute::LockTime,
     poller::PollerMessage,
     DaemonControl, VERSION,
@@ -84,6 +85,16 @@ fn previous_change_address(outputs: &ReplacementOutputs) -> Option<bitcoin::Addr
 }
 
 const CHANGE_COMMIT_CONFLICT_LIMIT: usize = 8;
+
+pub use spend::QUANTUM_HARDENING_ENABLED;
+
+fn quantum_hardening_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = quantum_spend_tests::ENABLED.with(|flag| flag.get()) {
+        return enabled;
+    }
+    QUANTUM_HARDENING_ENABLED
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandError {
@@ -162,9 +173,14 @@ pub enum CommandError {
     /// A vault change address is not a change-branch script of this descriptor,
     /// and the spend is not a sweep whose only output is that address.
     ExternalChangeNotAllowed,
+    /// The destination is already in the durable script exposure ledger.
+    ExposedDestination,
     /// `updatespend` carried signatures for a different unsigned transaction
     /// than the one already stored.
     SignatureForDifferentTransaction,
+    /// The public-key exposure ledger could not be read or written. A spend
+    /// whose exposure could not be recorded was not broadcast.
+    ExposureLedger(String),
 }
 
 impl fmt::Display for CommandError {
@@ -284,6 +300,8 @@ impl fmt::Display for CommandError {
                 f,
                 "Refusing to merge signatures for a different unsigned transaction."
             ),
+            Self::ExposureLedger(e) => write!(f, "Public-key exposure ledger: {}", e),
+            Self::ExposedDestination => write!(f, "Destination script has exposed public keys. Use a fresh address."),
         }
     }
 }
@@ -735,6 +753,181 @@ enum AfterBroadcast {
 }
 
 impl DaemonControl {
+    fn atomic_candidate_groups(
+        &self,
+        candidates: &[CandidateCoin],
+    ) -> Result<Option<Vec<Vec<usize>>>, CommandError> {
+        if !quantum_hardening_enabled() {
+            return Ok(None);
+        }
+        let descs = self.descriptor_branches();
+        let scripts = candidates
+            .iter()
+            .map(|coin| {
+                exposure::derive_coin_script(&descs, coin.deriv_index, coin.is_change, &self.secp)
+                    .map(|derived| (derived.script_pubkey, derived.pubkeys.into_iter().collect()))
+                    .map_err(CommandError::ExposureLedger)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(spend::atomic_script_groups(&scripts)))
+    }
+
+    /// Return the scripts and x-only pubkeys that the selected inputs of `psbt`
+    /// would disclose on chain when broadcast.
+    fn disclosed_by_inputs(
+        &self,
+        db: &mut Box<dyn DatabaseConnection>,
+        psbt: &Psbt,
+    ) -> Result<(HashSet<bitcoin::ScriptBuf>, HashSet<[u8; 32]>), CommandError> {
+        let selected: HashSet<_> = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        let mut scripts = HashSet::new();
+        let mut keys = HashSet::new();
+        let descs = self.descriptor_branches();
+        let coins = db.coins(&[], &[]);
+        for coin in coins
+            .values()
+            .filter(|coin| selected.contains(&coin.outpoint))
+        {
+            let derived = exposure::derive_coin_script(
+                &descs,
+                coin.derivation_index,
+                coin.is_change,
+                &self.secp,
+            )
+            .map_err(CommandError::ExposureLedger)?;
+            scripts.insert(derived.script_pubkey);
+            keys.extend(derived.pubkeys);
+        }
+        Ok((scripts, keys))
+    }
+
+    fn is_output_exposed(
+        &self,
+        db: &mut Box<dyn DatabaseConnection>,
+        address: &SpendOutputAddress,
+        exposed_scripts: &HashSet<bitcoin::ScriptBuf>,
+        exposed_keys: &HashSet<[u8; 32]>,
+    ) -> Result<bool, CommandError> {
+        let script = address.addr.script_pubkey();
+        if exposed_scripts.contains(&script) {
+            return Ok(true);
+        }
+        // Check wallet-owned pubkey overlap so sibling scripts sharing a
+        // disclosed key are rejected even before overlap rows exist in
+        // `exposed_scripts` (Inline #13 / Arch #3 / Inline #4).
+        let info = address
+            .info
+            .map(|info| (info.index, info.is_change))
+            .or_else(|| db.derivation_index_by_address(&address.addr));
+        if let Some((index, is_change)) = info {
+            let derived = exposure::derive_coin_script(
+                &self.descriptor_branches(),
+                index,
+                is_change,
+                &self.secp,
+            )
+            .map_err(CommandError::ExposureLedger)?;
+            if exposed_scripts.contains(&derived.script_pubkey)
+                || derived.pubkeys.iter().any(|key| exposed_keys.contains(key))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn reject_exposed_destination(
+        &self,
+        db: &mut Box<dyn DatabaseConnection>,
+        address: &bitcoin::Address,
+    ) -> Result<(), CommandError> {
+        if !quantum_hardening_enabled() {
+            return Ok(());
+        }
+        let exposed_scripts: HashSet<_> = db
+            .exposed_scripts()
+            .map_err(CommandError::ExposureLedger)?
+            .into_iter()
+            .map(|row| row.script_pubkey)
+            .collect();
+        let exposed_keys: HashSet<_> = db
+            .exposed_pubkeys()
+            .map_err(CommandError::ExposureLedger)?
+            .into_keys()
+            .collect();
+        let spend_addr = self.spend_addr(db, address.clone());
+        if self.is_output_exposed(db, &spend_addr, &exposed_scripts, &exposed_keys)? {
+            return Err(CommandError::ExposedDestination);
+        }
+        Ok(())
+    }
+
+    fn residual_exposed_warning(
+        &self,
+        db: &mut Box<dyn DatabaseConnection>,
+        psbt: &Psbt,
+    ) -> Result<Option<spend::CreateSpendWarning>, CommandError> {
+        if !quantum_hardening_enabled() {
+            return Ok(None);
+        }
+        let selected: HashSet<_> = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        let mut exposed_scripts: HashSet<_> = db
+            .exposed_scripts()
+            .map_err(CommandError::ExposureLedger)?
+            .into_iter()
+            .map(|row| row.script_pubkey)
+            .collect();
+        let mut exposed_keys: HashSet<_> = db
+            .exposed_pubkeys()
+            .map_err(CommandError::ExposureLedger)?
+            .into_keys()
+            .collect();
+        let (input_scripts, input_keys) = self.disclosed_by_inputs(db, psbt)?;
+        exposed_scripts.extend(input_scripts);
+        exposed_keys.extend(input_keys);
+        let descs = self.descriptor_branches();
+        let coins = db.coins(&[], &[]);
+        let mut amount_sat = 0;
+        let mut coin_count = 0;
+        let mut scripts = HashSet::new();
+        for coin in coins
+            .values()
+            .filter(|coin| coin.spend_txid.is_none() && !selected.contains(&coin.outpoint))
+        {
+            let derived = exposure::derive_coin_script(
+                &descs,
+                coin.derivation_index,
+                coin.is_change,
+                &self.secp,
+            )
+            .map_err(CommandError::ExposureLedger)?;
+            if exposed_scripts.contains(&derived.script_pubkey)
+                || derived.pubkeys.iter().any(|key| exposed_keys.contains(key))
+            {
+                amount_sat += coin.amount.to_sat();
+                coin_count += 1;
+                scripts.insert(derived.script_pubkey);
+            }
+        }
+        Ok(
+            (coin_count > 0).then_some(spend::CreateSpendWarning::ResidualExposedCoins {
+                amount_sat,
+                coin_count,
+                script_count: scripts.len() as u64,
+            }),
+        )
+    }
+
     // Get the derived descriptor for this coin
     fn derived_desc(
         &self,
@@ -816,25 +1009,53 @@ impl DaemonControl {
         }
     }
 
-    // Derive the next change address without persisting it. Ordinary spend builders
-    // commit it only after producing a PSBT that actually carries change.
+    // Peek fresh change in memory without writing to the database. Any exposed
+    // indices skipped here are committed atomically alongside the chosen index
+    // via `commit_change_from` only after fee validation passes (PR #438 Inline #3).
+    #[cfg(test)]
     fn next_change_addr(
         &self,
         db_conn: &mut Box<dyn DatabaseConnection>,
     ) -> Result<SpendOutputAddress, CommandError> {
-        let index = db_conn
-            .change_index()
-            .increment()
-            .map_err(|_| CommandError::ChangeReservation(ReservationError::Exhausted))?;
-        Ok(self.change_addr_at(index))
+        let base = db_conn.change_index();
+        self.next_change_addr_after(db_conn, base)
     }
 
-    // Commit a successfully built change output only if its peeked index is still
-    // next. `reserve_change` (written for the removed Claim flow, and without a
-    // production caller since) allocates directly; both serialize through
-    // the same database writer lock, so a false result requires rebuilding with a
-    // newly peeked address and never permits index reuse.
-    fn commit_change_if_next(&self, change: &Option<AddrInfo>) -> Result<bool, CommandError> {
+    fn next_change_addr_after(
+        &self,
+        db_conn: &mut Box<dyn DatabaseConnection>,
+        start_after: bip32::ChildNumber,
+    ) -> Result<SpendOutputAddress, CommandError> {
+        let mut cursor = start_after;
+        let mut skipped = 0;
+        loop {
+            let index = cursor
+                .increment()
+                .map_err(|_| CommandError::ChangeReservation(ReservationError::Exhausted))?;
+            let address = self.change_addr_at(index);
+            match self.reject_exposed_destination(db_conn, &address.addr) {
+                Ok(()) => return Ok(address),
+                Err(CommandError::ExposedDestination) => {
+                    skipped += 1;
+                    if skipped >= CHANGE_COMMIT_CONFLICT_LIMIT {
+                        return Err(CommandError::ChangeReservationContended);
+                    }
+                    cursor = index;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    // Atomically advance the persisted change index from `expected_current` to
+    // the chosen peeked index (covering any skipped exposed indices in one
+    // compare-and-commit transaction). A false result means another writer won
+    // the race and requires rebuilding with a newly peeked address.
+    fn commit_change_from(
+        &self,
+        expected_current: bip32::ChildNumber,
+        change: &Option<AddrInfo>,
+    ) -> Result<bool, CommandError> {
         let index = match change {
             Some(AddrInfo {
                 index,
@@ -845,17 +1066,23 @@ impl DaemonControl {
         if let Some(imported) = self.config.main_descriptor.as_imported() {
             return self
                 .db
-                .commit_imported_change_if_next(self.config.bitcoin_config.chain, imported, index)
+                .commit_imported_change_from(
+                    self.config.bitcoin_config.chain,
+                    imported,
+                    expected_current,
+                    index,
+                )
                 .map_err(CommandError::ChangeReservation);
         }
         self.db
-            .commit_change_if_next(
+            .commit_change_from(
                 self.config.bitcoin_config.chain,
                 self.config
                     .main_descriptor
                     .as_vault()
                     .ok_or(CommandError::RecoveryNotAvailable)?,
                 &self.secp,
+                expected_current,
                 index,
             )
             .map_err(CommandError::ChangeReservation)
@@ -872,10 +1099,16 @@ impl DaemonControl {
     /// stores addresses) and a row in that table is not itself proof.
     fn authorize_vault_change(
         &self,
+        db: &mut Box<dyn DatabaseConnection>,
         change: &SpendOutputAddress,
         destinations: &[(SpendOutputAddress, bitcoin::Amount)],
         last_change: bip32::ChildNumber,
+        record: SpendRecord,
     ) -> Result<(), CommandError> {
+        let is_sizing_preview = record == SpendRecord::Discard && !destinations.is_empty();
+        if !is_sizing_preview {
+            self.reject_exposed_destination(db, &change.addr)?;
+        }
         if self.change_script_is_owned(change, last_change) {
             return Ok(());
         }
@@ -1777,8 +2010,14 @@ impl DaemonControl {
         // creating a new change address on every call). A fresh address is only peeked here;
         // it is committed after a successful build that actually carries change.
         let fresh_change = change_address.is_none();
-        let mut change_address =
-            self.regular_change_address(&mut db_conn, change_address, &destinations_checked)?;
+        let mut expected_change_base = db_conn.change_index();
+        let mut change_address = self.regular_change_address(
+            &mut db_conn,
+            change_address,
+            expected_change_base,
+            &destinations_checked,
+            record,
+        )?;
 
         // The candidate coins will be either all optional or all mandatory.
         // If no coins have been specified, then coins will be selected automatically for
@@ -1789,6 +2028,11 @@ impl DaemonControl {
         } else {
             self.mandatory_regular_candidates(&mut db_conn, coins_outpoints)?
         };
+        let groups = if coins_outpoints.is_empty() {
+            self.atomic_candidate_groups(&candidate_coins)?
+        } else {
+            None
+        };
 
         // Create the PSBT. A concurrent Claim or ordinary spend may reserve the address
         // we peeked. In that case retry with the new next address; the compare-and-commit
@@ -1796,25 +2040,14 @@ impl DaemonControl {
         let locktime = self.anti_fee_sniping_locktime();
         let mut change_commit_conflicts = 0;
         loop {
+            let change_candidate = change_address.clone();
             let change_info = change_address.info;
             let CreateSpendRes {
                 psbt,
                 has_change,
-                warnings,
+                mut warnings,
             } = match match &self.config.main_descriptor {
-                WalletDescriptor::Vault(vault) if max_fee_sats.is_some() => {
-                    spend::create_spend_with_network_dust(
-                        vault,
-                        &self.secp,
-                        &mut tx_getter,
-                        &destinations_checked,
-                        &candidate_coins,
-                        SpendTxFees::Regular(feerate_vb),
-                        change_address,
-                        locktime,
-                    )
-                }
-                WalletDescriptor::Vault(vault) => create_spend(
+                WalletDescriptor::Vault(vault) => spend::create_spend_with_selection(
                     vault,
                     &self.secp,
                     &mut tx_getter,
@@ -1823,17 +2056,22 @@ impl DaemonControl {
                     SpendTxFees::Regular(feerate_vb),
                     change_address,
                     locktime,
+                    max_fee_sats.is_some(),
+                    groups.as_deref(),
                 ),
-                WalletDescriptor::Imported(imported) => imported_spend::create_imported_spend(
-                    imported,
-                    &self.secp,
-                    &mut tx_getter,
-                    &destinations_checked,
-                    &candidate_coins,
-                    SpendTxFees::Regular(feerate_vb),
-                    change_address,
-                    locktime,
-                ),
+                WalletDescriptor::Imported(imported) => {
+                    imported_spend::create_imported_spend_with_selection(
+                        imported,
+                        &self.secp,
+                        &mut tx_getter,
+                        &destinations_checked,
+                        &candidate_coins,
+                        SpendTxFees::Regular(feerate_vb),
+                        change_address,
+                        locktime,
+                        groups.as_deref(),
+                    )
+                }
             } {
                 Ok(res) => res,
                 Err(SpendCreationError::CoinSelection(e)) => {
@@ -1845,18 +2083,52 @@ impl DaemonControl {
             };
             self.validate_regular_fee_limits(&psbt, max_fee_sats, feerate_vb)?;
             if record == SpendRecord::Discard {
+                if let Some(warning) = self.residual_exposed_warning(&mut db_conn, &psbt)? {
+                    warnings.push(warning);
+                }
                 return Ok(CreateSpendResult::Success {
                     psbt,
                     warnings: warnings.iter().map(|w| w.to_string()).collect(),
                 });
             }
-            if let Some(next_change_address) = self.next_change_on_commit_conflict(
+            if quantum_hardening_enabled() {
+                let (input_scripts, input_keys) = self.disclosed_by_inputs(&mut db_conn, &psbt)?;
+                for (dest, _) in &destinations_checked {
+                    if self.is_output_exposed(&mut db_conn, dest, &input_scripts, &input_keys)? {
+                        return Err(CommandError::ExposedDestination);
+                    }
+                }
+                if has_change
+                    && self.is_output_exposed(
+                        &mut db_conn,
+                        &change_candidate,
+                        &input_scripts,
+                        &input_keys,
+                    )?
+                {
+                    if fresh_change {
+                        change_commit_conflicts += 1;
+                        if change_commit_conflicts >= CHANGE_COMMIT_CONFLICT_LIMIT {
+                            return Err(CommandError::ChangeReservationContended);
+                        }
+                        let after = change_info
+                            .map(|info| info.index)
+                            .unwrap_or(expected_change_base);
+                        change_address = self.next_change_addr_after(&mut db_conn, after)?;
+                        continue;
+                    }
+                    return Err(CommandError::ExposedDestination);
+                }
+            }
+            if let Some((next_base, next_change_address)) = self.next_change_on_commit_conflict(
                 &mut db_conn,
+                expected_change_base,
                 &change_info,
                 has_change,
                 fresh_change,
                 &mut change_commit_conflicts,
             )? {
+                expected_change_base = next_base;
                 change_address = next_change_address;
                 continue;
             }
@@ -2046,6 +2318,145 @@ impl DaemonControl {
         self.broadcast_spend_then(txid, AfterBroadcast::PollInBackground)
     }
 
+    /// The wallet's `[receive, change]` public descriptor branches.
+    fn descriptor_branches(&self) -> [miniscript::Descriptor<miniscript::DescriptorPublicKey>; 2] {
+        let (receive, change) = self.config.main_descriptor.branches_public();
+        [receive.clone(), change.clone()]
+    }
+
+    /// Append to the exposure ledger every wallet script `tx` spends from, with
+    /// all of its public keys, before `tx` is handed to the network.
+    ///
+    /// When a coin row was evicted by a poll before broadcast, resolve its
+    /// script and derivation from the authenticated PSBT prevout metadata
+    /// instead of dropping the input (PR #438 Inline #5).
+    fn record_broadcast_exposure(
+        &self,
+        tx: &bitcoin::Transaction,
+        psbt: &Psbt,
+        db_conn: &mut Box<dyn DatabaseConnection>,
+    ) -> Result<(), CommandError> {
+        let outpoints: Vec<bitcoin::OutPoint> =
+            tx.input.iter().map(|txin| txin.previous_output).collect();
+        let coins = db_conn.coins_by_outpoints(&outpoints);
+        let descs = self.descriptor_branches();
+        let txid = tx.compute_txid();
+        let mut exposures = Vec::with_capacity(outpoints.len());
+        for (idx, outpoint) in outpoints.iter().enumerate() {
+            if let Some(coin) = coins.get(outpoint) {
+                exposures.push(
+                    exposure::spend_exposure(
+                        &descs,
+                        coin,
+                        txid,
+                        exposure::ExposureSource::Broadcast,
+                        &self.secp,
+                    )
+                    .map_err(CommandError::ExposureLedger)?,
+                );
+                continue;
+            }
+            // Fallback for an input whose coin row is missing (e.g. unconfirmed
+            // coin evicted before broadcast): use the authenticated prevout
+            // script from the PSBT and verify its derivation against the wallet
+            // descriptor. Refuse broadcast if it cannot be resolved.
+            let psbt_in = psbt.inputs.get(idx).ok_or_else(|| {
+                CommandError::ExposureLedger(format!(
+                    "missing PSBT input {} for coin {}",
+                    idx, outpoint
+                ))
+            })?;
+            let prevout_script = if let Some(witness_utxo) = &psbt_in.witness_utxo {
+                witness_utxo.script_pubkey.clone()
+            } else if let Some(non_witness_utxo) = &psbt_in.non_witness_utxo {
+                let prevout = non_witness_utxo
+                    .output
+                    .get(outpoint.vout as usize)
+                    .ok_or_else(|| {
+                        CommandError::ExposureLedger(format!(
+                            "non_witness_utxo missing vout {} for coin {}",
+                            outpoint.vout, outpoint
+                        ))
+                    })?;
+                prevout.script_pubkey.clone()
+            } else {
+                return Err(CommandError::ExposureLedger(format!(
+                    "cannot resolve prevout script for missing coin {}",
+                    outpoint
+                )));
+            };
+            let deriv_from_addr =
+                bitcoin::Address::from_script(&prevout_script, self.config.bitcoin_config.network)
+                    .ok()
+                    .and_then(|addr| db_conn.derivation_index_by_address(&addr));
+            let deriv = deriv_from_addr.or_else(|| {
+                let candidates = psbt_in
+                    .bip32_derivation
+                    .values()
+                    .map(|(_, path)| path)
+                    .chain(psbt_in.tap_key_origins.values().map(|(_, (_, path))| path));
+                for path in candidates {
+                    let elems: Vec<_> = path.as_ref().iter().collect();
+                    if elems.len() >= 2 {
+                        let branch = elems[elems.len() - 2];
+                        let index = elems[elems.len() - 1];
+                        let is_change = match branch {
+                            bip32::ChildNumber::Normal { index: 0 } => false,
+                            bip32::ChildNumber::Normal { index: 1 } => true,
+                            _ => continue,
+                        };
+                        if let Ok(derived) =
+                            exposure::derive_coin_script(&descs, *index, is_change, &self.secp)
+                        {
+                            if derived.script_pubkey == prevout_script {
+                                return Some((*index, is_change));
+                            }
+                        }
+                    }
+                }
+                None
+            });
+            let (derivation_index, is_change) = deriv.ok_or_else(|| {
+                CommandError::ExposureLedger(format!(
+                    "cannot resolve wallet derivation for missing coin {}",
+                    outpoint
+                ))
+            })?;
+            let derived =
+                exposure::derive_coin_script(&descs, derivation_index, is_change, &self.secp)
+                    .map_err(CommandError::ExposureLedger)?;
+            if derived.script_pubkey != prevout_script {
+                return Err(CommandError::ExposureLedger(format!(
+                    "derived script mismatch for missing coin {}",
+                    outpoint
+                )));
+            }
+            exposures.push(exposure::ScriptExposure {
+                script_pubkey: derived.script_pubkey,
+                derivation_index,
+                is_change,
+                first_exposed_txid: txid,
+                source: exposure::ExposureSource::Broadcast,
+                pubkeys: derived.pubkeys.into_iter().collect(),
+            });
+        }
+        if exposures.is_empty() {
+            return Ok(());
+        }
+        exposure::record_exposures(db_conn, &descs, exposures, &[], &self.secp)
+            .map_err(CommandError::ExposureLedger)
+    }
+
+    /// The wallet's public-key exposure (Quantum Readiness), computed from the
+    /// durable exposure ledger. [`exposure::ExposureStatus::IncompleteHistory`]
+    /// whenever the history behind the ledger is not known to be complete, so a
+    /// clean result is never reported from a partial scan.
+    pub fn quantum_readiness(&self) -> Result<exposure::ExposureStatus, CommandError> {
+        let mut db_conn = self.db.connection();
+        exposure::exposure_status(&mut db_conn, &self.descriptor_branches(), &self.secp)
+            .map_err(CommandError::ExposureLedger)
+    }
+
     /// Hand a finalized transaction to the network, without the backend mutex
     /// when the backend gave us a handle for that.
     fn send_to_network(&self, tx: &bitcoin::Transaction) -> Result<(), String> {
@@ -2095,6 +2506,7 @@ impl DaemonControl {
         // Actual ECDSA signatures may be shorter than the maximum witness used
         // when the fee was selected. Dividing the unchanged fee by final vsize
         // would reject an ordinary signed spend at the broadcast boundary.
+        let exposure_psbt = spend_psbt.clone();
         let fee_cap = spend::mcp_fee_cap(&spend_psbt);
         let capped_prepared_psbt = fee_cap.map(|_| spend_psbt.clone());
         let final_tx = match &self.config.main_descriptor {
@@ -2135,6 +2547,11 @@ impl DaemonControl {
                 ));
             }
         }
+        // Once sent, the witnesses disclose every input script's public keys,
+        // whatever happens to the transaction afterwards (replaced, abandoned,
+        // reorged out). Record that durably first; if it cannot be recorded,
+        // nothing is sent.
+        self.record_broadcast_exposure(&final_tx, &exposure_psbt, &mut db_conn)?;
         // Read before the transaction is sent: a record of it the database
         // has by now is left from an earlier broadcast, and says nothing of
         // this one.
@@ -2405,6 +2822,7 @@ impl DaemonControl {
         let mut tx_getter = DbTxGetter::new(&self.db);
         let mut db_conn = self.db.connection();
         let sweep_addr = self.spend_addr(&mut db_conn, self.validate_address(address)?);
+        self.reject_exposed_destination(&mut db_conn, &sweep_addr.addr)?;
 
         // Query the coins that we can spend through the specified recovery path (if no recovery
         // path specified, use the first available one) from the database.
@@ -2463,10 +2881,13 @@ impl DaemonControl {
             return Err(CommandError::RecoveryNotAvailable);
         }
 
+        let sweep_addr_candidate = sweep_addr.clone();
         let sweep_addr_info = sweep_addr.info;
         let locktime = self.anti_fee_sniping_locktime();
         let CreateSpendRes {
-            psbt, has_change, ..
+            psbt,
+            has_change,
+            mut warnings,
         } = create_spend(
             vault,
             &self.secp,
@@ -2477,11 +2898,28 @@ impl DaemonControl {
             sweep_addr,
             locktime,
         )?;
+        if quantum_hardening_enabled() && has_change {
+            let (input_scripts, input_keys) = self.disclosed_by_inputs(&mut db_conn, &psbt)?;
+            if self.is_output_exposed(
+                &mut db_conn,
+                &sweep_addr_candidate,
+                &input_scripts,
+                &input_keys,
+            )? {
+                return Err(CommandError::ExposedDestination);
+            }
+        }
         if has_change {
             self.maybe_increase_last_deriv_index(&mut db_conn, &sweep_addr_info);
         }
 
-        Ok(CreateRecoveryResult { psbt })
+        if let Some(warning) = self.residual_exposed_warning(&mut db_conn, &psbt)? {
+            warnings.push(warning);
+        }
+        Ok(CreateRecoveryResult {
+            psbt,
+            warnings: warnings.iter().map(ToString::to_string).collect(),
+        })
     }
 }
 
@@ -2727,6 +3165,8 @@ pub struct TransactionInfo {
 pub struct CreateRecoveryResult {
     #[serde(serialize_with = "ser_to_string", deserialize_with = "deser_fromstr")]
     pub psbt: Psbt,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn validate_vault_output_derivations(
@@ -2862,6 +3302,7 @@ impl DaemonControl {
         let mut destinations_checked = Vec::with_capacity(destinations.len());
         for (address, value_sat) in destinations {
             let address = self.validate_address(address.clone())?;
+            self.reject_exposed_destination(db, &address)?;
             let amount = bitcoin::Amount::from_sat(*value_sat);
             let address = self.spend_addr(&mut *db, address);
             destinations_checked.push((address, amount));
@@ -2874,15 +3315,20 @@ impl DaemonControl {
         &self,
         db: &mut Box<dyn DatabaseConnection>,
         change: Option<bitcoin::Address<bitcoin::address::NetworkUnchecked>>,
+        expected_change_base: bip32::ChildNumber,
         destinations: &[(SpendOutputAddress, bitcoin::Amount)],
+        record: SpendRecord,
     ) -> Result<SpendOutputAddress, CommandError> {
         let change_address = match change {
             Some(addr) => self.spend_addr(&mut *db, self.validate_address(addr)?),
-            None => self.next_change_addr(&mut *db)?,
+            None => self.next_change_addr_after(&mut *db, expected_change_base)?,
         };
+        let is_sizing_preview = record == SpendRecord::Discard && !destinations.is_empty();
         if self.config.main_descriptor.as_vault().is_some() {
             let last_change = db.change_index();
-            self.authorize_vault_change(&change_address, destinations, last_change)?;
+            self.authorize_vault_change(db, &change_address, destinations, last_change, record)?;
+        } else if !is_sizing_preview {
+            self.reject_exposed_destination(db, &change_address.addr)?;
         }
 
         Ok(change_address)
@@ -2930,6 +3376,7 @@ impl DaemonControl {
         db.coins(&[CoinStatus::Unconfirmed, CoinStatus::Confirmed], &[])
             .into_iter()
             .filter(|(op, _)| !held.contains(op))
+            .filter(|(_, coin)| !quantum_hardening_enabled() || !coin.is_immature)
             .filter_map(|(op, c)| {
                 if c.block_info.is_some() {
                     Some(Ok((c, None))) // confirmed coins have no ancestor info
@@ -3019,8 +3466,11 @@ impl DaemonControl {
         let CreateSpendRes {
             psbt,
             has_change,
-            warnings,
+            mut warnings,
         } = created;
+        if let Some(warning) = self.residual_exposed_warning(db, &psbt)? {
+            warnings.push(warning);
+        }
         for (addr, _) in destinations {
             self.maybe_increase_last_deriv_index(&mut *db, &addr.info);
         }
@@ -3223,7 +3673,11 @@ impl DaemonControl {
                 }
             })
             .collect();
-        if !is_cancel {
+        // RBF has no persisted record of the original coin-control exclusions.
+        // Under hardening, preserve its input set rather than silently spending
+        // excluded siblings (or other coins) to fund a bump. Insufficient funds
+        // requires the caller to construct a new spend with explicit inputs.
+        if !is_cancel && !quantum_hardening_enabled() {
             candidate_coins.extend(&confirmed_cands);
         }
         (candidate_coins, confirmed_cands)
@@ -3248,21 +3702,28 @@ impl DaemonControl {
     fn next_change_on_commit_conflict(
         &self,
         db: &mut Box<dyn DatabaseConnection>,
+        expected_change_base: bip32::ChildNumber,
         change_info: &Option<AddrInfo>,
         has_change: bool,
         fresh_change: bool,
         conflicts: &mut usize,
-    ) -> Result<Option<SpendOutputAddress>, CommandError> {
-        if has_change && fresh_change && !self.commit_change_if_next(change_info)? {
+    ) -> Result<Option<(bip32::ChildNumber, SpendOutputAddress)>, CommandError> {
+        if has_change
+            && fresh_change
+            && !self.commit_change_from(expected_change_base, change_info)?
+        {
             *conflicts += 1;
             if *conflicts >= CHANGE_COMMIT_CONFLICT_LIMIT {
                 return Err(CommandError::ChangeReservationContended);
             }
-            return Ok(Some(self.next_change_addr(&mut *db)?));
+            let base = db.change_index();
+            let next = self.next_change_addr_after(&mut *db, base)?;
+            return Ok(Some((base, next)));
         }
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_replacement_psbt(
         &self,
         getter: &mut DbTxGetter<'_>,
@@ -3271,9 +3732,10 @@ impl DaemonControl {
         fees: SpendTxFees,
         change_address: &SpendOutputAddress,
         locktime: LockTime,
+        groups: Option<&[Vec<usize>]>,
     ) -> Result<CreateSpendRes, SpendCreationError> {
         match &self.config.main_descriptor {
-            WalletDescriptor::Vault(vault) => create_spend(
+            WalletDescriptor::Vault(vault) => spend::create_spend_with_selection(
                 vault,
                 &self.secp,
                 &mut *getter,
@@ -3282,17 +3744,22 @@ impl DaemonControl {
                 fees,
                 change_address.clone(),
                 locktime,
+                false,
+                groups,
             ),
-            WalletDescriptor::Imported(imported) => imported_spend::create_imported_spend(
-                imported,
-                &self.secp,
-                &mut *getter,
-                destinations,
-                candidates,
-                fees,
-                change_address.clone(),
-                locktime,
-            ),
+            WalletDescriptor::Imported(imported) => {
+                imported_spend::create_imported_spend_with_selection(
+                    imported,
+                    &self.secp,
+                    &mut *getter,
+                    destinations,
+                    candidates,
+                    fees,
+                    change_address.clone(),
+                    locktime,
+                    groups,
+                )
+            }
         }
     }
 
@@ -3335,20 +3802,55 @@ impl DaemonControl {
             Vec::new()
         };
 
-        // If there was no previous change address, peek at the next address for the
-        // replacement. It is committed only after a successful replacement actually
-        // carries change.
-        let fresh_change = prev_change_address.is_none();
-        let mut change_address = match prev_change_address {
-            Some(addr) => self.spend_addr(&mut *db, addr),
-            None => self.next_change_addr(&mut *db)?,
+        // Peek fresh change if the previous output is missing or already exposed
+        // (for example by CPFP). Commit only after a successful replacement.
+        let exposed_change = if quantum_hardening_enabled() {
+            match prev_change_address.as_ref() {
+                Some(address) => match self.reject_exposed_destination(&mut *db, address) {
+                    Ok(()) => false,
+                    Err(CommandError::ExposedDestination) => true,
+                    Err(err) => return Err(err),
+                },
+                None => false,
+            }
+        } else {
+            false
         };
-        // If `!is_cancel`, we take the previous coins as mandatory candidates and add confirmed coins as optional.
+        let fresh_change = prev_change_address.is_none() || exposed_change;
+        let mut expected_change_base = db.change_index();
+        let mut change_address = match prev_change_address {
+            Some(addr) if !exposed_change => self.spend_addr(&mut *db, addr),
+            Some(_) | None => self.next_change_addr_after(&mut *db, expected_change_base)?,
+        };
+        // If `!is_cancel`, previous coins are mandatory. Legacy selection also
+        // offers confirmed coins; hardening preserves the original input set.
         // Otherwise, we take the previous coins as optional candidates and let coin selection find the
         // best solution that includes at least one of these. If there are insufficient funds to create the replacement
         // transaction in this way, then we set candidates in the same way as for the `!is_cancel` case.
-        let (mut candidate_coins, confirmed_cands) =
+        let (mut candidate_coins, mut confirmed_cands) =
             self.replacement_candidates(&mut *db, prev_coins, is_cancel);
+        if is_cancel && quantum_hardening_enabled() {
+            // Cancellation must still conflict with a previous input. Offer its
+            // eligible siblings too, without offering an unrelated group that
+            // could produce a transaction that does not replace the original.
+            let previous_count = candidate_coins.len();
+            let mut all = candidate_coins;
+            all.extend(&confirmed_cands);
+            let groups = self.atomic_candidate_groups(&all)?.unwrap_or_default();
+            let included: HashSet<_> = groups
+                .iter()
+                .filter(|group| group.iter().any(|i| *i < previous_count))
+                .flatten()
+                .copied()
+                .collect();
+            candidate_coins = all
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, coin)| included.contains(&i).then_some(coin))
+                .collect();
+            let offered: HashSet<_> = candidate_coins.iter().map(|coin| coin.outpoint).collect();
+            confirmed_cands.retain(|coin| !offered.contains(&coin.outpoint));
+        }
         // The replaced fee is the fee of the transaction being replaced and its descendants. Coin selection
         // will ensure that the replacement transaction additionally pays for its own weight as per
         // RBF rule 4.
@@ -3358,6 +3860,7 @@ impl DaemonControl {
         // have their own finite budget so a reservation stream cannot starve this RPC.
         let mut change_commit_conflicts = 0;
         loop {
+            let groups = self.atomic_candidate_groups(&candidate_coins)?;
             match self.create_replacement_psbt(
                 &mut *getter,
                 &destinations,
@@ -3365,6 +3868,7 @@ impl DaemonControl {
                 SpendTxFees::Rbf(feerate_vb, replaced_fee),
                 &change_address,
                 locktime,
+                groups.as_deref(),
             ) {
                 Ok(CreateSpendRes {
                     psbt,
@@ -3372,13 +3876,17 @@ impl DaemonControl {
                     warnings,
                 }) => {
                     let change_info = change_address.info;
-                    if let Some(next_change_address) = self.next_change_on_commit_conflict(
-                        &mut *db,
-                        &change_info,
-                        has_change,
-                        fresh_change,
-                        &mut change_commit_conflicts,
-                    )? {
+                    if let Some((next_base, next_change_address)) = self
+                        .next_change_on_commit_conflict(
+                            &mut *db,
+                            expected_change_base,
+                            &change_info,
+                            has_change,
+                            fresh_change,
+                            &mut change_commit_conflicts,
+                        )?
+                    {
+                        expected_change_base = next_base;
                         change_address = next_change_address;
                         continue;
                     }
@@ -3608,6 +4116,31 @@ mod tests {
             }
             self.inner
                 .commit_change_if_next(chain, descriptor, secp, index)
+        }
+
+        fn commit_change_from(
+            &self,
+            chain: coincube_core::chain::ChainId,
+            descriptor: &coincube_core::descriptors::CoincubeDescriptor,
+            secp: &bitcoin::secp256k1::Secp256k1<bitcoin::secp256k1::VerifyOnly>,
+            expected_current: bip32::ChildNumber,
+            target: bip32::ChildNumber,
+        ) -> Result<bool, ReservationError> {
+            let forced = self
+                .conflicts
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok();
+            if forced {
+                let claim = self.inner.reserve_change(chain, descriptor, secp)?;
+                assert_eq!(claim.index(), target);
+                return Ok(false);
+            }
+            self.inner
+                .commit_change_from(chain, descriptor, secp, expected_current, target)
         }
 
         fn connection(&self) -> Box<dyn DatabaseConnection> {
@@ -7701,6 +8234,202 @@ mod tests {
             ));
         }
 
+        /// A Bitcoin Vault over a SQLite database on a temp file holding the
+        /// fixture's coin and its signed spend, broadcasting through `send`.
+        fn sqlite_broadcast_control(
+            send: impl Fn(&Transaction) -> Result<(), String> + Send + Sync + 'static,
+        ) -> (
+            DaemonControl,
+            crate::database::sqlite::SqliteDb,
+            OutPoint,
+            ScriptBuf,
+            btc::Txid,
+        ) {
+            let (signers, descriptor, psbt) = vault_fixture();
+            let signed = legacy(&legacy(&psbt, &signers[0]), &signers[1]);
+            let secp = verify_only();
+            let tmp = tmp_dir();
+            std::fs::create_dir_all(&tmp).unwrap();
+            let db = crate::database::sqlite::SqliteDb::new(
+                tmp.join("coincubed.sqlite3"),
+                Some(crate::database::sqlite::FreshDbOptions::new(
+                    ChainId::Bitcoin,
+                    descriptor.clone(),
+                )),
+                &secp,
+            )
+            .unwrap();
+            let previous = signed.inputs[0].non_witness_utxo.clone().unwrap();
+            let coin = signed.unsigned_tx.input[0].previous_output;
+            {
+                let mut conn = DatabaseInterface::connection(&db);
+                conn.new_txs(std::slice::from_ref(&previous));
+                conn.new_unspent_coins(&[confirmed_coin(coin, 50_000, 3)]);
+                conn.store_spend(&signed);
+            }
+            let script = previous.output[0].script_pubkey.clone();
+            let config = crate::config::Config::new(
+                crate::config::BitcoinConfig::new(
+                    ChainId::Bitcoin,
+                    std::time::Duration::from_secs(2),
+                ),
+                None,
+                log::LevelFilter::Debug,
+                descriptor,
+                crate::datadir::DataDirectory::new(tmp.join("d")),
+            );
+            // Nothing reads the poller queue: dropping the receiver makes the
+            // post-broadcast poll request return at once.
+            let (poller_sender, _) = std::sync::mpsc::sync_channel(1);
+            let broadcaster: crate::bitcoin::DetachedBroadcaster = std::sync::Arc::new(send);
+            let control = DaemonControl::new(
+                config,
+                std::sync::Arc::new(std::sync::Mutex::new(DummyBitcoind::new())),
+                poller_sender,
+                std::sync::Arc::new(std::sync::Mutex::new(db.clone())),
+                secp,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
+            .with_detached_broadcaster(Some(broadcaster));
+            (control, db, coin, script, signed.unsigned_tx.compute_txid())
+        }
+
+        /// CDSK-51: the input script's public keys are in the durable ledger
+        /// before the transaction reaches the network, and stay there when the
+        /// network refuses it (it may still have been relayed).
+        #[test]
+        fn exposed_scripts_written_before_broadcast() {
+            // What the ledger held, read through its own connection, at the
+            // moment the transaction was handed to the network.
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let db_at_send: std::sync::Arc<
+                std::sync::Mutex<Option<crate::database::sqlite::SqliteDb>>,
+            > = Default::default();
+            let (control, db, coin, script, txid) = {
+                let seen = seen.clone();
+                let db_at_send = db_at_send.clone();
+                sqlite_broadcast_control(move |tx: &Transaction| {
+                    let db = db_at_send.lock().unwrap().clone().unwrap();
+                    let mut conn = DatabaseInterface::connection(&db);
+                    let rows = conn.exposed_scripts().unwrap();
+                    let keys = conn.exposed_pubkeys().unwrap();
+                    seen.lock().unwrap().push((tx.compute_txid(), rows, keys));
+                    Ok(())
+                })
+            };
+            *db_at_send.lock().unwrap() = Some(db.clone());
+            assert!(DatabaseInterface::connection(&db)
+                .exposed_scripts()
+                .unwrap()
+                .is_empty());
+
+            control.broadcast_spend(&txid).unwrap();
+
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "sent exactly once");
+            let (sent_txid, rows_at_send, keys_at_send) = &seen[0];
+            assert_eq!(rows_at_send.len(), 1, "{:?}", rows_at_send);
+            let row = &rows_at_send[0];
+            assert_eq!(row.script_pubkey, script);
+            assert_eq!(row.derivation_index, bip32::ChildNumber::from(3));
+            assert!(!row.is_change);
+            assert_eq!(row.first_exposed_txid, *sent_txid);
+            assert_eq!(row.source, exposure::ExposureSource::Broadcast);
+            // Every key of the 2-of-3 + recovery policy at index 3 is disclosed
+            // *before* network handoff (Additional #2).
+            assert_eq!(keys_at_send.len(), 4);
+            let mut conn = DatabaseInterface::connection(&db);
+            assert_eq!(conn.exposed_pubkeys().unwrap().len(), 4);
+            assert_eq!(conn.coins_by_outpoints(&[coin]).len(), 1);
+        }
+
+        /// A refused send leaves the exposure recorded: a transaction handed to
+        /// a node may have been relayed even when the call reports an error.
+        #[test]
+        fn exposed_scripts_written_before_a_refused_broadcast() {
+            let db_at_send: std::sync::Arc<
+                std::sync::Mutex<Option<crate::database::sqlite::SqliteDb>>,
+            > = Default::default();
+            let keys_at_send = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+            let (control, db, _, script, txid) = {
+                let db_at_send = db_at_send.clone();
+                let keys_at_send = keys_at_send.clone();
+                sqlite_broadcast_control(move |_: &Transaction| {
+                    let db = db_at_send.lock().unwrap().clone().unwrap();
+                    *keys_at_send.lock().unwrap() = DatabaseInterface::connection(&db)
+                        .exposed_pubkeys()
+                        .unwrap()
+                        .len();
+                    Err("refused".to_string())
+                })
+            };
+            *db_at_send.lock().unwrap() = Some(db.clone());
+            assert!(matches!(
+                control.broadcast_spend(&txid),
+                Err(CommandError::TxBroadcast(_))
+            ));
+            assert_eq!(*keys_at_send.lock().unwrap(), 4);
+            let mut conn = DatabaseInterface::connection(&db);
+            let rows = conn.exposed_scripts().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].script_pubkey, script);
+            assert_eq!(rows[0].source, exposure::ExposureSource::Broadcast);
+            assert_eq!(conn.exposed_pubkeys().unwrap().len(), 4);
+        }
+
+        /// PR #438 Inline #5: if a coin row was removed before `broadcast_spend`,
+        /// `record_broadcast_exposure` resolves the input from the PSBT's
+        /// authenticated prevout metadata instead of dropping it.
+        #[test]
+        fn broadcast_exposure_records_missing_coin_row_from_psbt_prevout() {
+            let (control, db, coin, script, txid) =
+                sqlite_broadcast_control(|_: &Transaction| Ok(()));
+            // Simulate an evicted unconfirmed coin row deleted before broadcast.
+            DatabaseInterface::connection(&db).remove_coins(&[coin]);
+            assert!(DatabaseInterface::connection(&db)
+                .coins_by_outpoints(&[coin])
+                .is_empty());
+
+            control.broadcast_spend(&txid).unwrap();
+            let mut conn = DatabaseInterface::connection(&db);
+            let rows = conn.exposed_scripts().unwrap();
+            assert_eq!(rows.len(), 1, "{:?}", rows);
+            assert_eq!(rows[0].script_pubkey, script);
+            assert_eq!(rows[0].source, exposure::ExposureSource::Broadcast);
+            assert_eq!(conn.exposed_pubkeys().unwrap().len(), 4);
+        }
+
+        /// A ledger that cannot be written stops the broadcast: nothing is sent
+        /// whose disclosure could not be recorded first.
+        #[test]
+        fn exposed_scripts_failure_refuses_the_broadcast() {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(0));
+            let (control, db, _, _, txid) = {
+                let sent = sent.clone();
+                sqlite_broadcast_control(move |_: &Transaction| {
+                    *sent.lock().unwrap() += 1;
+                    Ok(())
+                })
+            };
+            // A read-only ledger: every insert aborts.
+            {
+                let conn = rusqlite::Connection::open(db.path()).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_exposure BEFORE INSERT ON exposed_scripts
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .unwrap();
+            }
+            assert!(matches!(
+                control.broadcast_spend(&txid),
+                Err(CommandError::ExposureLedger(_))
+            ));
+            assert_eq!(*sent.lock().unwrap(), 0, "nothing may be sent");
+        }
+
         /// A Bitcoin wallet over the dummy backend and database that holds the
         /// fixture's coin, confirmed, and its signed spend. Nothing reads the
         /// poller queue, so the database only changes when a test changes it.
@@ -9308,6 +10037,1002 @@ mod tests {
             ))
         ));
 
+        ms.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod quantum_spend_tests {
+    use super::quantum_readiness_tests::{wallet, Wallet};
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    fn with_enabled<T>(enabled: bool, test: impl FnOnce() -> T) -> T {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ENABLED.with(|flag| flag.set(self.0));
+            }
+        }
+        let _restore = Restore(ENABLED.with(|flag| flag.replace(Some(enabled))));
+        test()
+    }
+
+    fn deposit(w: &Wallet, index: u32, sats: u64, seed: u8) -> Coin {
+        w.deposit(index, sats, seed)
+    }
+
+    fn destination(w: &Wallet) -> bitcoin::Address<address::NetworkUnchecked> {
+        w.control.change_addr_at(50.into()).addr.into_unchecked()
+    }
+
+    fn build(w: &Wallet, inputs: &[bitcoin::OutPoint]) -> CreateSpendResult {
+        w.control
+            .create_spend(&HashMap::from([(destination(w), 10_000)]), inputs, 1, None)
+            .unwrap()
+    }
+
+    fn success(result: CreateSpendResult) -> (Psbt, Vec<String>) {
+        match result {
+            CreateSpendResult::Success { psbt, warnings } => (psbt, warnings),
+            _ => panic!("expected funded spend"),
+        }
+    }
+
+    #[test]
+    fn atomic_script_grouping_and_quantum_hardening_flag() {
+        let w = wallet();
+        deposit(&w, 0, 100_000, 1);
+        deposit(&w, 0, 100_000, 2);
+        with_enabled(false, || {
+            let (psbt, warnings) = success(build(&w, &[]));
+            assert_eq!(psbt.inputs.len(), 1);
+            assert!(!warnings
+                .iter()
+                .any(|warning| warning.contains("Residual exposed coins")));
+        });
+        with_enabled(true, || {
+            let (psbt, _) = success(build(&w, &[]));
+            assert_eq!(psbt.inputs.len(), 2);
+            let change = psbt.unsigned_tx.output.last().unwrap();
+            assert_ne!(
+                change.script_pubkey,
+                psbt.inputs[0].witness_utxo.as_ref().unwrap().script_pubkey
+            );
+        });
+    }
+
+    /// PR #438 Inline #3: a spend rejected by fee limits must not commit
+    /// exposed change indices that were skipped while peeking.
+    #[test]
+    fn fee_ceiling_rejection_does_not_commit_skipped_exposed_change_index() {
+        use crate::exposure::ExposureSource;
+        use bitcoin::hashes::Hash;
+        let w = wallet();
+        deposit(&w, 0, 100_000, 91);
+        let skipped = w.control.change_addr_at(1.into());
+        w.conn()
+            .record_exposures(&[exposure::ScriptExposure {
+                script_pubkey: skipped.addr.script_pubkey(),
+                derivation_index: 1.into(),
+                is_change: true,
+                first_exposed_txid: bitcoin::Txid::from_byte_array([0x44; 32]),
+                source: ExposureSource::MempoolSpend,
+                pubkeys: Vec::new(),
+            }])
+            .unwrap();
+        let before = w.conn().change_index();
+        assert_eq!(before, 0.into());
+
+        with_enabled(true, || {
+            let err = w
+                .control
+                .create_spend_within_limits(
+                    &HashMap::from([(destination(&w), 10_000)]),
+                    &[],
+                    1,
+                    None,
+                    Some(1),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, CommandError::FeeCeilingExceeded),
+                "got {:?}",
+                err
+            );
+        });
+        assert_eq!(
+            w.conn().change_index(),
+            before,
+            "rejected spend must not commit skipped index 1"
+        );
+    }
+
+    /// PR #438 Inline #4 & Arch #2: a spend cannot pay an already-exposed
+    /// destination or send change to a script that the selected input itself
+    /// is about to disclose; a no-change spend is unaffected.
+    #[test]
+    fn spend_rejects_output_disclosed_by_selected_inputs_and_exposed_payment_dest() {
+        use crate::database::BlockInfo;
+        use bitcoin::hashes::Hash;
+        let w = wallet();
+        let change0_script = w.control.change_addr_at(0.into()).addr.script_pubkey();
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint::new(
+                    bitcoin::Txid::from_byte_array([92; 32]),
+                    0,
+                ),
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: bitcoin::Witness::new(),
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(100_000),
+                script_pubkey: change0_script,
+            }],
+        };
+        let coin = Coin {
+            outpoint: bitcoin::OutPoint::new(tx.compute_txid(), 0),
+            is_immature: false,
+            block_info: Some(BlockInfo {
+                height: 50,
+                time: 1_700_000_000,
+            }),
+            amount: bitcoin::Amount::from_sat(100_000),
+            derivation_index: 0.into(),
+            is_change: true,
+            spend_txid: None,
+            spend_block: None,
+            is_from_self: false,
+        };
+        {
+            let mut conn = w.conn();
+            conn.new_txs(std::slice::from_ref(&tx));
+            conn.new_unspent_coins(&[coin]);
+            conn.confirm_coins(&[(coin.outpoint, 50, 1_700_000_000)]);
+        }
+        let change0_addr = w.control.change_addr_at(0.into()).addr.into_unchecked();
+
+        with_enabled(true, || {
+            // Explicit change == selected input script -> rejected.
+            let err = w
+                .control
+                .create_spend(
+                    &HashMap::from([(destination(&w), 10_000)]),
+                    &[coin.outpoint],
+                    1,
+                    Some(change0_addr.clone()),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, CommandError::ExposedDestination),
+                "got {:?}",
+                err
+            );
+
+            // Payment destination == selected input script -> rejected.
+            let err = w
+                .control
+                .create_spend(
+                    &HashMap::from([(change0_addr.clone(), 10_000)]),
+                    &[coin.outpoint],
+                    1,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, CommandError::ExposedDestination),
+                "got {:?}",
+                err
+            );
+        });
+    }
+
+    /// PR #438 Inline #7: payment preview still succeeds when the fixed sizing
+    /// address (change index 0) is already exposed in the ledger.
+    #[test]
+    fn preview_spend_allows_exposed_sizing_change_address() {
+        use crate::exposure::ExposureSource;
+        use bitcoin::hashes::Hash;
+        let w = wallet();
+        deposit(&w, 0, 100_000, 93);
+        let sizing = w.control.change_addr_at(0.into());
+        w.conn()
+            .record_exposures(&[exposure::ScriptExposure {
+                script_pubkey: sizing.addr.script_pubkey(),
+                derivation_index: 0.into(),
+                is_change: true,
+                first_exposed_txid: bitcoin::Txid::from_byte_array([0x55; 32]),
+                source: ExposureSource::ConfirmedSpend,
+                pubkeys: Vec::new(),
+            }])
+            .unwrap();
+
+        with_enabled(true, || {
+            let res = w
+                .control
+                .preview_spend(
+                    &HashMap::from([(destination(&w), 10_000)]),
+                    &[],
+                    1,
+                    sizing.addr.into_unchecked(),
+                )
+                .unwrap();
+            assert!(matches!(res, CreateSpendResult::Success { .. }));
+        });
+        // Preview never advances the change index.
+        assert_eq!(w.conn().change_index(), 0.into());
+    }
+
+    #[test]
+    fn atomic_script_grouping_concurrent_change_reservations() {
+        let w = wallet();
+        deposit(&w, 0, 100_000, 80);
+        deposit(&w, 0, 100_000, 81);
+        let heir = bitcoin::Address::p2wsh(
+            &bitcoin::ScriptBuf::new(),
+            w.control.config.bitcoin_config.network,
+        )
+        .into_unchecked();
+        let barrier = std::sync::Barrier::new(4);
+        let scripts = std::thread::scope(|scope| {
+            let builders: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        with_enabled(true, || {
+                            barrier.wait();
+                            let (psbt, _) = success(
+                                w.control
+                                    .create_spend(
+                                        &HashMap::from([(heir.clone(), 10_000)]),
+                                        &[],
+                                        1,
+                                        None,
+                                    )
+                                    .unwrap(),
+                            );
+                            assert_eq!(psbt.inputs.len(), 2);
+                            psbt.unsigned_tx
+                                .output
+                                .last()
+                                .unwrap()
+                                .script_pubkey
+                                .clone()
+                        })
+                    })
+                })
+                .collect();
+            builders
+                .into_iter()
+                .map(|builder| builder.join().unwrap())
+                .collect::<HashSet<_>>()
+        });
+        assert_eq!(scripts.len(), 4);
+        assert_eq!(w.conn().change_index(), 4.into());
+    }
+
+    #[test]
+    fn residual_exposed_warning_coin_control_and_late_redeposit() {
+        let w = wallet();
+        let a = deposit(&w, 0, 100_000, 3);
+        deposit(&w, 0, 20_000, 4);
+        with_enabled(true, || {
+            let (psbt, warnings) = success(build(&w, &[a.outpoint]));
+            assert_eq!(psbt.inputs.len(), 1);
+            assert!(
+                warnings.iter().any(|w| w.contains("20000 sats")
+                    && w.contains("1 coin")
+                    && w.contains("1 script")),
+                "{:?}",
+                warnings
+            );
+        });
+        w.spend_confirmed(&a, 5);
+        deposit(&w, 0, 30_000, 6);
+        let other = deposit(&w, 1, 100_000, 7);
+        with_enabled(true, || {
+            let (_, warnings) = success(build(&w, &[other.outpoint]));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("50000 sats") && w.contains("2 coin")),
+                "{:?}",
+                warnings
+            );
+        });
+    }
+
+    #[test]
+    fn reject_exposed_explicit_change_and_quantum_hardening_flag() {
+        let w = wallet();
+        let change = w.control.change_addr_at(0.into());
+        let coin = deposit(&w, 0, 100_000, 8);
+        w.conn()
+            .record_exposures(&[exposure::ScriptExposure {
+                script_pubkey: change.addr.script_pubkey(),
+                derivation_index: 0.into(),
+                is_change: true,
+                first_exposed_txid: coin.outpoint.txid,
+                source: exposure::ExposureSource::Broadcast,
+                pubkeys: vec![],
+            }])
+            .unwrap();
+        for enabled in [false, true] {
+            with_enabled(enabled, || {
+                let res = w.control.create_spend(
+                    &HashMap::from([(destination(&w), 10_000)]),
+                    &[],
+                    1,
+                    Some(change.addr.clone().into_unchecked()),
+                );
+                if enabled {
+                    assert!(matches!(res, Err(CommandError::ExposedDestination)));
+                } else {
+                    assert!(res.is_ok());
+                }
+            });
+        }
+    }
+
+    fn expose(w: &Wallet, address: &SpendOutputAddress, txid: bitcoin::Txid) {
+        w.conn()
+            .record_exposures(&[exposure::ScriptExposure {
+                script_pubkey: address.addr.script_pubkey(),
+                derivation_index: address.info.unwrap().index,
+                is_change: address.info.unwrap().is_change,
+                first_exposed_txid: txid,
+                source: exposure::ExposureSource::Broadcast,
+                pubkeys: vec![],
+            }])
+            .unwrap();
+    }
+
+    #[test]
+    fn rbf_fresh_change_and_quantum_hardening_flag() {
+        for enabled in [false, true] {
+            with_enabled(enabled, || {
+                let w = wallet();
+                let coin = deposit(&w, 0, 100_000, 20);
+                let (original, _) = success(build(&w, &[coin.outpoint]));
+                let change = w.control.change_addr_at(1.into());
+                expose(&w, &change, coin.outpoint.txid);
+                let (replacement, _) = success(
+                    w.control
+                        .build_replacement_with_change_retries(
+                            &mut w.conn(),
+                            &mut DbTxGetter::new(&w.control.db),
+                            &original.unsigned_tx,
+                            &HashMap::from([(coin.outpoint, coin)]),
+                            false,
+                            (2, bitcoin::Amount::from_sat(1_000)),
+                        )
+                        .unwrap(),
+                );
+                assert_eq!(
+                    replacement.unsigned_tx.output.last().unwrap().script_pubkey
+                        == change.addr.script_pubkey(),
+                    !enabled
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn recovery_exposed_dest_preserves_external_heir() {
+        let w = wallet();
+        let coin = deposit(&w, 0, 100_000, 30);
+        let owned = w.control.change_addr_at(0.into());
+        expose(&w, &owned, coin.outpoint.txid);
+        with_enabled(false, || {
+            assert!(w
+                .control
+                .create_recovery(owned.addr.clone().into_unchecked(), &[], 1, Some(1))
+                .unwrap()
+                .warnings
+                .is_empty());
+        });
+        with_enabled(true, || {
+            let res = w
+                .control
+                .create_recovery(owned.addr.into_unchecked(), &[], 1, Some(1));
+            assert!(matches!(res, Err(CommandError::ExposedDestination)));
+            let external = bitcoin::Address::p2wsh(
+                &bitcoin::ScriptBuf::new(),
+                w.control.config.bitcoin_config.network,
+            );
+            let recovery = w
+                .control
+                .create_recovery(external.into_unchecked(), &[], 1, Some(1))
+                .unwrap();
+            assert_eq!(recovery.psbt.inputs.len(), 1);
+            assert!(matches!(
+                w.control
+                    .create_recovery(destination(&w), &[coin.outpoint], 1, Some(10000)),
+                Err(CommandError::OutpointNotRecoverable(..))
+            ));
+        });
+    }
+
+    #[test]
+    fn residual_exposed_warning_rbf_preserves_coin_control() {
+        for enabled in [false, true] {
+            with_enabled(enabled, || {
+                let w = wallet();
+                let coin = deposit(&w, 0, 100_000, 90);
+                deposit(&w, 0, 20_000, 91);
+                let (original, _) = success(build(&w, &[coin.outpoint]));
+                let (replacement, warnings) = success(
+                    w.control
+                        .build_replacement_with_change_retries(
+                            &mut w.conn(),
+                            &mut DbTxGetter::new(&w.control.db),
+                            &original.unsigned_tx,
+                            &HashMap::from([(coin.outpoint, coin)]),
+                            false,
+                            (2, bitcoin::Amount::from_sat(1_000)),
+                        )
+                        .unwrap(),
+                );
+                assert_eq!(replacement.unsigned_tx.input.len(), 1);
+                assert_eq!(
+                    replacement.unsigned_tx.input[0].previous_output,
+                    coin.outpoint
+                );
+                assert_eq!(
+                    replacement.unsigned_tx.output[0],
+                    original.unsigned_tx.output[0]
+                );
+                assert_eq!(
+                    warnings.iter().any(|warning| warning.contains(
+                        "Residual exposed coins: 20000 sats in 1 coin(s) on 1 script(s)"
+                    )),
+                    enabled
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn residual_exposed_warning_rbf_does_not_fund_from_excluded_inputs() {
+        for enabled in [false, true] {
+            with_enabled(enabled, || {
+                let w = wallet();
+                let coin = deposit(&w, 0, 100_000, 92);
+                deposit(&w, 0, 100_000, 93);
+                deposit(&w, 1, 100_000, 94);
+                let (original, _) = success(build(&w, &[coin.outpoint]));
+                let index = w.conn().change_index();
+                let replacement = w
+                    .control
+                    .build_replacement_with_change_retries(
+                        &mut w.conn(),
+                        &mut DbTxGetter::new(&w.control.db),
+                        &original.unsigned_tx,
+                        &HashMap::from([(coin.outpoint, coin)]),
+                        false,
+                        (2, bitcoin::Amount::from_sat(100_000)),
+                    )
+                    .unwrap();
+                if enabled {
+                    assert!(matches!(
+                        replacement,
+                        CreateSpendResult::InsufficientFunds { .. }
+                    ));
+                    assert_eq!(w.conn().change_index(), index);
+                } else {
+                    // Legacy RBF can still draw on optional confirmed coins.
+                    assert!(success(replacement).0.inputs.len() > 1);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn atomic_script_grouping_rbf_cancel_includes_eligible_siblings() {
+        for enabled in [false, true] {
+            with_enabled(enabled, || {
+                let w = wallet();
+                let coin = deposit(&w, 0, 100_000, 70);
+                let sibling = deposit(&w, 0, 100_000, 71);
+                let (original, _) = success(build(&w, &[coin.outpoint]));
+                let (cancel, _) = success(
+                    w.control
+                        .build_replacement_with_change_retries(
+                            &mut w.conn(),
+                            &mut DbTxGetter::new(&w.control.db),
+                            &original.unsigned_tx,
+                            &HashMap::from([(coin.outpoint, coin)]),
+                            true,
+                            (2, bitcoin::Amount::from_sat(1000)),
+                        )
+                        .unwrap(),
+                );
+                assert_eq!(cancel.inputs.len(), if enabled { 2 } else { 1 });
+                if enabled {
+                    assert!(cancel
+                        .unsigned_tx
+                        .input
+                        .iter()
+                        .any(|input| input.previous_output == sibling.outpoint));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn residual_exposed_warning_recovery_leaves_timelocked_sibling() {
+        let w = wallet();
+        let mature = deposit(&w, 0, 100_000, 60);
+        let timelocked = deposit(&w, 0, 50_000, 61);
+        w.conn()
+            .confirm_coins(&[(timelocked.outpoint, 100, 1_700_000_000)]);
+        let heir = bitcoin::Address::p2wsh(
+            &bitcoin::ScriptBuf::new(),
+            w.control.config.bitcoin_config.network,
+        );
+        with_enabled(true, || {
+            let recovered = w
+                .control
+                .create_recovery(heir.into_unchecked(), &[], 1, Some(10))
+                .unwrap();
+            assert_eq!(recovered.psbt.unsigned_tx.input.len(), 1);
+            assert_eq!(
+                recovered.psbt.unsigned_tx.input[0].previous_output,
+                mature.outpoint
+            );
+            assert!(recovered
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("50000 sats") && warning.contains("1 coin")));
+        });
+    }
+
+    #[test]
+    fn atomic_script_grouping_residual_exposed_warning_excludes_held_and_immature() {
+        with_enabled(true, || {
+            let w = wallet();
+            let held = deposit(&w, 0, 100_000, 40);
+            let b = deposit(&w, 0, 100_000, 41);
+            let c = deposit(&w, 0, 100_000, 42);
+            let immature = deposit(&w, 0, 50_000, 43);
+            w.conn().mark_immature_coinbase(&[immature.outpoint]);
+            let (held_spend, _) = success(build(&w, &[held.outpoint]));
+            w.control
+                .broadcast_holds
+                .hold_inputs_of(&held_spend.unsigned_tx, time::Instant::now());
+            let (psbt, warnings) = success(build(&w, &[]));
+            let selected: HashSet<_> = psbt
+                .unsigned_tx
+                .input
+                .iter()
+                .map(|i| i.previous_output)
+                .collect();
+            assert_eq!(selected, HashSet::from([b.outpoint, c.outpoint]));
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("150000 sats") && warning.contains("2 coin")),
+                "{:?}",
+                warnings
+            );
+            assert!(matches!(
+                w.control.create_spend(
+                    &HashMap::from([(destination(&w), 10000)]),
+                    &[immature.outpoint],
+                    1,
+                    None
+                ),
+                Err(CommandError::ImmatureCoinbase(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn atomic_script_grouping_rbf_excludes_immature_siblings() {
+        with_enabled(true, || {
+            let w = wallet();
+            let coin = deposit(&w, 0, 100_000, 72);
+            let immature = deposit(&w, 0, 50_000, 73);
+            w.conn().mark_immature_coinbase(&[immature.outpoint]);
+            let (original, _) = success(build(&w, &[coin.outpoint]));
+            let (replacement, warnings) = success(
+                w.control
+                    .build_replacement_with_change_retries(
+                        &mut w.conn(),
+                        &mut DbTxGetter::new(&w.control.db),
+                        &original.unsigned_tx,
+                        &HashMap::from([(coin.outpoint, coin)]),
+                        false,
+                        (2, bitcoin::Amount::from_sat(1000)),
+                    )
+                    .unwrap(),
+            );
+            assert_eq!(replacement.unsigned_tx.input.len(), 1);
+            assert_eq!(
+                replacement.unsigned_tx.input[0].previous_output,
+                coin.outpoint
+            );
+            assert!(warnings
+                .iter()
+                .any(|warning| warning.contains("50000 sats")));
+        });
+    }
+
+    #[test]
+    fn atomic_script_grouping_respects_fee_ceiling() {
+        let w = wallet();
+        deposit(&w, 0, 100_000, 44);
+        deposit(&w, 0, 100_000, 45);
+        let destinations = HashMap::from([(destination(&w), 10_000)]);
+        let legacy_fee = with_enabled(false, || {
+            let (psbt, _) = success(
+                w.control
+                    .create_spend_within_limits(&destinations, &[], 1, None, Some(10_000))
+                    .unwrap(),
+            );
+            w.control.fee_and_vsize(&psbt).unwrap().0
+        });
+        let index = w.conn().change_index();
+        with_enabled(true, || {
+            assert!(matches!(
+                w.control
+                    .create_spend_within_limits(&destinations, &[], 1, None, Some(legacy_fee)),
+                Err(CommandError::FeeCeilingExceeded)
+            ));
+        });
+        assert_eq!(w.conn().change_index(), index);
+    }
+
+    #[test]
+    fn reject_exposed_explicit_change_preserves_nonpersisted_zero_preview() {
+        let w = wallet();
+        deposit(&w, 0, 100_000, 46);
+        with_enabled(true, || {
+            let result = w
+                .control
+                .preview_spend(
+                    &HashMap::from([(destination(&w), 10000)]),
+                    &[],
+                    1,
+                    w.control.change_addr_at(0.into()).addr.into_unchecked(),
+                )
+                .unwrap();
+            assert_eq!(success(result).0.inputs.len(), 1);
+            assert_eq!(w.conn().change_index(), 0.into());
+        });
+    }
+
+    #[test]
+    fn reject_exposed_explicit_change_skips_exposed_automatic_index() {
+        for enabled in [false, true] {
+            let w = wallet();
+            let coin = deposit(&w, 0, 100_000, 82);
+            let exposed = w.control.change_addr_at(1.into());
+            expose(&w, &exposed, coin.outpoint.txid);
+            with_enabled(enabled, || {
+                let (psbt, _) = success(build(&w, &[]));
+                let expected_index = if enabled { 2 } else { 1 };
+                assert_eq!(
+                    psbt.unsigned_tx.output.last().unwrap().script_pubkey,
+                    w.control
+                        .change_addr_at(expected_index.into())
+                        .addr
+                        .script_pubkey(),
+                );
+            });
+        }
+    }
+}
+
+/// CDSK-51: the computed public-key exposure status (Quantum Readiness) that
+/// `DaemonControl` reports. The `getquantumreadiness` JSON-RPC command is
+/// tested next to its handler, over the same fixture.
+#[cfg(test)]
+pub(crate) mod quantum_readiness_tests {
+    use super::*;
+    use crate::{
+        database::{sqlite, BlockInfo},
+        exposure::{ExposureSource, ExposureStatus},
+        testutils::*,
+    };
+    use coincube_core::{chain::ChainId, descriptors::CoincubeDescriptor};
+    use miniscript::bitcoin::{
+        absolute, hashes::Hash, secp256k1, transaction, Amount, OutPoint, ScriptBuf, Sequence,
+        Transaction, TxIn, TxOut, Txid, Witness,
+    };
+    use std::str::FromStr;
+
+    const DESC: &str = "wsh(andor(pk([aabbccdd]tpubDEN9WSToTyy9ZQfaYqSKfmVqmq1VVLNtYfj3Vkqh67et57eJ5sTKZQBkHqSwPUsoSskJeaYnPttHe2VrkCsKA27kUaN9SDc5zhqeLzKa1rr/<0;1>/*),older(10000),pk([aabbccdd]tpubD8LYfn6njiA2inCoxwM7EuN3cuLVcaHAwLYeups13dpevd3nHLRdK9NdQksWXrhLQVxcUZRpnp5CkJ1FhE61WRAsHxDNAkvGkoQkAeWDYjV/<0;1>/*)))#dw4ulnrs";
+
+    pub(crate) struct Wallet {
+        pub(crate) control: DaemonControl,
+        pub(crate) db: sqlite::SqliteDb,
+        descriptor: CoincubeDescriptor,
+    }
+
+    /// A `DaemonControl` over a SQLite database on a temp file.
+    pub(crate) fn wallet() -> Wallet {
+        let descriptor = CoincubeDescriptor::from_str(DESC).unwrap();
+        let secp = secp256k1::Secp256k1::verification_only();
+        let tmp = tmp_dir();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = sqlite::SqliteDb::new(
+            tmp.join("coincubed.sqlite3"),
+            Some(sqlite::FreshDbOptions::new(
+                ChainId::Bitcoin,
+                descriptor.clone(),
+            )),
+            &secp,
+        )
+        .unwrap();
+        let config = crate::config::Config::new(
+            crate::config::BitcoinConfig::new(ChainId::Bitcoin, std::time::Duration::from_secs(2)),
+            None,
+            log::LevelFilter::Debug,
+            descriptor.clone(),
+            crate::datadir::DataDirectory::new(tmp.join("d")),
+        );
+        let (poller_sender, _) = std::sync::mpsc::sync_channel(1);
+        let control = DaemonControl::new(
+            config,
+            std::sync::Arc::new(std::sync::Mutex::new(DummyBitcoind::new())),
+            poller_sender,
+            std::sync::Arc::new(std::sync::Mutex::new(db.clone())),
+            secp,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        Wallet {
+            control,
+            db,
+            descriptor,
+        }
+    }
+
+    impl Wallet {
+        pub(crate) fn conn(&self) -> Box<dyn DatabaseConnection> {
+            DatabaseInterface::connection(&self.db)
+        }
+
+        fn descs(&self) -> [miniscript::Descriptor<miniscript::DescriptorPublicKey>; 2] {
+            [
+                self.descriptor
+                    .receive_descriptor()
+                    .as_descriptor_public_key()
+                    .clone(),
+                self.descriptor
+                    .change_descriptor()
+                    .as_descriptor_public_key()
+                    .clone(),
+            ]
+        }
+
+        /// A confirmed deposit of `sats` to the receive script at `index`.
+        pub(crate) fn deposit(&self, index: u32, sats: u64, seed: u8) -> Coin {
+            let secp = secp256k1::Secp256k1::verification_only();
+            let script = self
+                .descriptor
+                .receive_descriptor()
+                .derive(index.into(), &secp)
+                .script_pubkey();
+            let tx = transaction_paying(script, sats, seed);
+            let coin = Coin {
+                outpoint: OutPoint::new(tx.compute_txid(), 0),
+                is_immature: false,
+                block_info: Some(BlockInfo {
+                    height: 50,
+                    time: 1_700_000_000,
+                }),
+                amount: Amount::from_sat(sats),
+                derivation_index: index.into(),
+                is_change: false,
+                spend_txid: None,
+                spend_block: None,
+                is_from_self: false,
+            };
+            let mut conn = self.conn();
+            conn.new_txs(std::slice::from_ref(&tx));
+            conn.new_unspent_coins(&[coin]);
+            conn.confirm_coins(&[(coin.outpoint, 50, 1_700_000_000)]);
+            coin
+        }
+
+        /// Spend `coin` with a confirmed transaction, recording the
+        /// disclosure the way the poller does.
+        pub(crate) fn spend_confirmed(&self, coin: &Coin, seed: u8) -> Txid {
+            let tx = transaction_paying(ScriptBuf::new_op_return([seed]), 1_000, seed);
+            let txid = tx.compute_txid();
+            let mut conn = self.conn();
+            conn.new_txs(std::slice::from_ref(&tx));
+            let secp = secp256k1::Secp256k1::verification_only();
+            let exposure = exposure::spend_exposure(
+                &self.descs(),
+                coin,
+                txid,
+                ExposureSource::ConfirmedSpend,
+                &secp,
+            )
+            .unwrap();
+            exposure::record_exposures(&mut conn, &self.descs(), vec![exposure], &[], &secp)
+                .unwrap();
+            conn.spend_coins(&[(coin.outpoint, txid)]);
+            conn.confirm_spend(&[(coin.outpoint, txid, 60, 1_700_001_000)]);
+            txid
+        }
+
+        /// A poll completed.
+        pub(crate) fn synced(&self) {
+            self.conn().set_last_poll(1_700_002_000);
+        }
+    }
+
+    fn transaction_paying(script: ScriptBuf, sats: u64, seed: u8) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([seed; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(sats),
+                script_pubkey: script,
+            }],
+        }
+    }
+
+    #[test]
+    fn quantum_readiness_is_incomplete_until_the_first_sync() {
+        let w = wallet();
+        w.deposit(0, 10_000, 1);
+        // Never synced: nothing is known about what was spent before.
+        assert_eq!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::IncompleteHistory
+        );
+        w.synced();
+        assert_eq!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::Clean
+        );
+    }
+
+    #[test]
+    fn quantum_readiness_reports_the_exposed_amount_coins_and_scripts() {
+        let w = wallet();
+        let spent = w.deposit(0, 5_000, 1);
+        let same_script = w.deposit(0, 7_000, 2);
+        w.deposit(1, 11_000, 3);
+        let spend_txid = w.spend_confirmed(&spent, 4);
+        w.synced();
+
+        match w.control.quantum_readiness().unwrap() {
+            ExposureStatus::Exposed {
+                amount_sat,
+                coin_count,
+                scripts,
+            } => {
+                assert_eq!(amount_sat, 7_000);
+                assert_eq!(coin_count, 1);
+                assert_eq!(scripts.len(), 1);
+                assert_eq!(scripts[0].derivation_index, 0);
+                assert!(!scripts[0].is_change);
+                assert_eq!(scripts[0].exposure_source, ExposureSource::ConfirmedSpend);
+                assert_eq!(scripts[0].first_exposed_txid, Some(spend_txid));
+                assert_eq!(scripts[0].amount_sat, 7_000);
+                let secp = secp256k1::Secp256k1::verification_only();
+                assert_eq!(
+                    scripts[0].script_pubkey,
+                    w.descriptor
+                        .receive_descriptor()
+                        .derive(0.into(), &secp)
+                        .script_pubkey()
+                );
+            }
+            other => panic!("expected an exposed status, got {:?}", other),
+        }
+        // A coin whose spend is only in the mempool is still at risk.
+        let pending = transaction_paying(ScriptBuf::new_op_return([9]), 1_000, 9);
+        let mut conn = w.conn();
+        conn.new_txs(std::slice::from_ref(&pending));
+        conn.spend_coins(&[(same_script.outpoint, pending.compute_txid())]);
+        assert!(matches!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::Exposed {
+                amount_sat: 7_000,
+                coin_count: 1,
+                ..
+            }
+        ));
+    }
+
+    /// The acceptance rule: an incomplete history is never reported as a
+    /// clean (zero exposed) wallet, whatever the ledger holds.
+    #[test]
+    fn quantum_readiness_never_reports_zero_while_history_is_incomplete() {
+        let w = wallet();
+        let coin = w.deposit(0, 5_000, 1);
+        w.spend_confirmed(&coin, 2);
+        w.synced();
+        // Complete history and nothing at risk: clean.
+        assert_eq!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::Clean
+        );
+
+        // A pending rescan.
+        w.conn().set_rescan(1_600_000_000);
+        assert_eq!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::IncompleteHistory
+        );
+        w.conn().complete_rescan();
+        assert_eq!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::Clean
+        );
+
+        // A backfill that could not resolve every coin.
+        rusqlite::Connection::open(w.db.path())
+            .unwrap()
+            .execute(
+                "UPDATE exposure_scan SET backfill_complete = 0, backfill_unresolved = 1",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::IncompleteHistory
+        );
+
+        // A database without the ledger row at all.
+        rusqlite::Connection::open(w.db.path())
+            .unwrap()
+            .execute("DELETE FROM exposure_scan", [])
+            .unwrap();
+        assert_eq!(
+            w.control.quantum_readiness().unwrap(),
+            ExposureStatus::IncompleteHistory
+        );
+    }
+
+    /// An imported wallet whose historical scan has not completed is
+    /// incomplete too, even with nothing in the ledger.
+    #[test]
+    fn quantum_readiness_is_incomplete_for_a_partial_import() {
+        let mut db = DummyDatabase::new();
+        db.connection().set_last_poll(1_700_000_000);
+        let mut history = crate::database::ImportedHistory {
+            birthday: 0,
+            initial_lookahead: 20,
+            discovery_target: 20,
+            receive_scanned: 5,
+            change_scanned: 5,
+            history_complete: false,
+        };
+        db.set_imported_history(history.clone());
+        let ms = DummyCoincube::new(DummyBitcoind::new(), db.clone());
+        assert_eq!(
+            ms.control().quantum_readiness().unwrap(),
+            ExposureStatus::IncompleteHistory
+        );
+        history.history_complete = true;
+        db.set_imported_history(history);
+        assert_eq!(
+            ms.control().quantum_readiness().unwrap(),
+            ExposureStatus::Clean
+        );
         ms.shutdown();
     }
 }

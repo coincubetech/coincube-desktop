@@ -1332,6 +1332,7 @@ fn route_guarded_tab_result(
 ) -> Message {
     let view = match message {
         tab::Message::OpenLauncher => pane::ViewMessage::OpenLauncher,
+        tab::Message::MigrateToP2wshVault => pane::ViewMessage::MigrateToP2wshVault,
         tab::Message::OpenConnectSignIn => pane::ViewMessage::OpenConnectSignIn,
         tab::Message::OpenPlanBilling => pane::ViewMessage::OpenPlanBilling,
         tab::Message::ToggleTheme => pane::ViewMessage::ToggleTheme,

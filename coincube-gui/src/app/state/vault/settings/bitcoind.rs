@@ -3246,7 +3246,7 @@ mod tests {
             _coins_outpoints: &[OutPoint],
             _feerate_vb: u64,
             _sequence: Option<u16>,
-        ) -> Result<Psbt, DaemonError> {
+        ) -> Result<coincubed::commands::CreateRecoveryResult, DaemonError> {
             unreachable!("test daemon should not be queried")
         }
 

@@ -64,7 +64,9 @@ pub fn spend_view<'a>(
     signature_unsaved: bool,
     mcp_review: bool,
     delete: psbt::DeleteState,
+    residual: Option<&'a crate::app::state::vault::spend::ResidualGate>,
 ) -> Element<'a, Message> {
+    let save_blocked = residual.is_some_and(|gate| gate.blocks_save());
     let is_recovery = tx
         .psbt
         .unsigned_tx
@@ -81,6 +83,7 @@ pub fn spend_view<'a>(
         ),
         Column::new()
             .spacing(20)
+            .push_maybe(residual.map(residual_exposed_banner))
             .push_maybe(mcp_review.then(|| mcp_prepared_review(tx, network)))
             .push_maybe(spend_review_warnings(spend_warnings, saved))
             .push(psbt::proposal_sections(
@@ -99,13 +102,19 @@ pub fn spend_view<'a>(
                 signature_unsaved,
                 identities,
                 psbt::BodyMode::Review {
-                    allow_signing: !mcp_review,
+                    allow_signing: !mcp_review && !save_blocked,
                 },
             ))
             .push(if saved {
                 psbt::delete_section(action_scope, tx, currently_signing, delete)
             } else {
-                unsaved_spend_review_actions(action_scope, currently_signing, mcp_review).into()
+                unsaved_spend_review_actions(
+                    action_scope,
+                    currently_signing,
+                    mcp_review,
+                    save_blocked,
+                )
+                .into()
             })
             .push(Space::new().height(10)),
     )
@@ -1053,6 +1062,121 @@ fn spend_review_warnings<'a>(
     )
 }
 
+/// "bc1q9h7…x4k3m": an address shortened for the coins-left-behind list.
+fn short_address(address: &str) -> String {
+    let chars: Vec<char> = address.chars().collect();
+    if chars.len() <= 14 {
+        return address.to_string();
+    }
+    let head: String = chars[..7].iter().collect();
+    let tail: String = chars[chars.len() - 5..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Send review's residual-exposure banner (CDSK-54): the D4 warning notice
+/// with the coins left on revealed addresses, the one-click fix and the
+/// checkbox that releases Save.
+pub(crate) fn residual_exposed_banner<'a>(
+    gate: &'a crate::app::state::vault::spend::ResidualGate,
+) -> Element<'a, Message> {
+    use crate::app::state::vault::quantum_readiness::format_btc;
+    use coincube_ui::component::design::text as tt;
+    use coincube_ui::theme::notification::{self, ToastTone};
+    let count = gate.left_behind.len();
+    let title = if count == 1 {
+        localized_copy("1 coin stays on an address this payment reveals").to_string()
+    } else {
+        localized_format!(
+            "{} coins stay on addresses this payment reveals",
+            "{} monedas se quedan en direcciones que este pago revela",
+            count
+        )
+    };
+    let confirm = if count == 1 {
+        localized_copy("Leave this coin on a revealed address").to_string()
+    } else {
+        localized_format!(
+            "Leave these {} coins on revealed addresses",
+            "Dejar estas {} monedas en direcciones reveladas",
+            count
+        )
+    };
+    let coins = gate.left_behind.iter().fold(
+        coincube_ui::widget::Column::new().spacing(6),
+        |col, coin| {
+            col.push(
+                coincube_ui::widget::Row::new()
+                    .spacing(12)
+                    .push(
+                        iced::widget::text(short_address(&coin.address.to_string()))
+                            .size(12.5)
+                            .font(font::MONO_REGULAR)
+                            .width(Length::Fill),
+                    )
+                    .push(tt::body(format_btc(coin.amount.to_sat())).size(13)),
+            )
+        },
+    );
+    let mut copy = coincube_ui::widget::Column::new()
+        .spacing(2)
+        .width(Length::Fill)
+        .push(tt::label(title))
+        .push(
+            tt::body(localized_copy(
+                "Spending from an address puts its public keys on the blockchain. These coins share an address with coins you chose, so their keys will be visible too.",
+            ))
+            .size(13)
+            .style(theme::design::text::muted),
+        );
+    if !gate.left_behind.is_empty() {
+        copy = copy
+            .push(Space::new().height(8))
+            .push(coins)
+            .push(Space::new().height(10))
+            .push(
+                button::secondary_action(
+                    RESIDUAL_ADD_ID,
+                    None,
+                    localized_copy("Add these coins too"),
+                    Message::FocusAction,
+                )
+                .on_press(Message::Spend(SpendTxMessage::AddResidualExposedCoins)),
+            );
+    }
+    copy =
+        copy.push(Space::new().height(12))
+            .push(
+                checkbox(gate.confirmed)
+                    .label(confirm)
+                    .on_toggle(|confirmed| {
+                        Message::Spend(SpendTxMessage::ConfirmResidualExposed(confirmed))
+                    }),
+            );
+    let tile = Container::new(icon::warning_icon().size(18).style(|t: &theme::Theme| {
+        iced::widget::text::Style {
+            color: Some(ToastTone::Warning.color(t)),
+        }
+    }))
+    .width(28.0)
+    .height(28.0)
+    .center_x(28.0)
+    .center_y(28.0)
+    .style(|t| notification::notice_icon_tile(t, ToastTone::Warning));
+    Container::new(
+        coincube_ui::widget::Row::new()
+            .spacing(12)
+            .align_y(Alignment::Start)
+            .push(tile)
+            .push(copy),
+    )
+    .width(Length::Fill)
+    .padding([12.0, 14.0])
+    .style(|t| notification::notice(t, ToastTone::Warning))
+    .into()
+}
+
+const RESIDUAL_ADD_ID: &str = "tenshu.vault.send.residual.add";
+
 #[allow(clippy::too_many_arguments)]
 fn incomplete_spend_hint(
     feerate: &form::Value<String>,
@@ -1568,6 +1692,7 @@ fn unsaved_spend_review_actions<'a>(
     action_scope: u64,
     currently_signing: bool,
     mcp_review: bool,
+    save_blocked: bool,
 ) -> coincube_ui::widget::Row<'a, Message> {
     let continue_action: Element<'a, Message> = if mcp_review {
         button::secondary_action(
@@ -1590,6 +1715,19 @@ fn unsaved_spend_review_actions<'a>(
             }
         })
         .into()
+    } else if save_blocked {
+        // The residual-exposure gate: Save waits for its tick, and says so.
+        coincube_ui::widget::Row::new()
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(
+                coincube_ui::component::design::text::caption(localized_copy(
+                    "Confirm the warning above to save.",
+                ))
+                .size(12.5),
+            )
+            .push(psbt::save_proposal_action(action_scope, true))
+            .into()
     } else {
         psbt::save_proposal_action(action_scope, currently_signing)
     };

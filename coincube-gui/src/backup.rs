@@ -708,7 +708,7 @@ mod test {
             _coins_outpoints: &[miniscript::bitcoin::OutPoint],
             _feerate_vb: u64,
             _sequence: Option<u16>,
-        ) -> Result<miniscript::bitcoin::psbt::Psbt, DaemonError> {
+        ) -> Result<coincubed::commands::CreateRecoveryResult, DaemonError> {
             unreachable!("a backup does not ask this")
         }
 

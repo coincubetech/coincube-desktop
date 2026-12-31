@@ -566,6 +566,15 @@ impl Daemon for EmbeddedDaemon {
         .map_err(|e| DaemonError::Unexpected(format!("Rescan worker failed: {e}")))?
     }
 
+    async fn quantum_readiness(&self) -> Result<coincubed::exposure::ExposureStatus, DaemonError> {
+        self.command(|daemon| {
+            daemon
+                .quantum_readiness()
+                .map_err(|e| DaemonError::Unexpected(e.to_string()))
+        })
+        .await
+    }
+
     async fn replay_wallet_records(&self) -> Result<(), DaemonError> {
         let mut control = match self.handle.lock().await.as_ref() {
             Some(DaemonHandle::Controller { control, .. }) => control.clone(),
@@ -589,11 +598,10 @@ impl Daemon for EmbeddedDaemon {
         coins_outpoints: &[OutPoint],
         feerate_vb: u64,
         sequence: Option<u16>,
-    ) -> Result<Psbt, DaemonError> {
+    ) -> Result<coincubed::commands::CreateRecoveryResult, DaemonError> {
         self.command(|daemon| {
             daemon
                 .create_recovery(address, coins_outpoints, feerate_vb, sequence)
-                .map(|res| res.psbt)
                 .map_err(|e| DaemonError::Unexpected(e.to_string()))
         })
         .await

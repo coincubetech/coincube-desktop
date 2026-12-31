@@ -7,6 +7,7 @@ pub mod hw;
 pub mod overview;
 pub mod psbt;
 pub mod psbts;
+pub mod quantum_readiness;
 pub mod receive;
 pub mod recovery;
 pub mod settings;

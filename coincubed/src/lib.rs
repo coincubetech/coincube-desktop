@@ -4,6 +4,7 @@ pub mod config;
 pub mod connect;
 mod database;
 pub mod datadir;
+pub mod exposure;
 mod jsonrpc;
 #[cfg(feature = "test-utils")]
 pub mod mcp_test_fixture;
@@ -3516,16 +3517,21 @@ mod tests {
             let node = SilentNode::bind();
 
             // A database from a future build.
+            let future_version = crate::database::sqlite::DB_VERSION + 1;
             let data_directory = tmp_dir.join("future");
             let db_path = v8_database(&data_directory, ChainId::Bitcoin);
             rusqlite::Connection::open(&db_path)
                 .unwrap()
-                .execute("UPDATE version SET version = 11", [])
+                .execute(
+                    "UPDATE version SET version = ?1",
+                    rusqlite::params![future_version],
+                )
                 .unwrap();
             let before = (sha256_of(&db_path), listing(&data_directory));
             let config = config_for(ChainId::Bitcoin, &tmp_dir, data_directory.clone(), &node);
             match DaemonHandle::start_default(config, false) {
-                Err(StartupError::DbPreflight(PreflightError::UnsupportedVersion(11))) => {}
+                Err(StartupError::DbPreflight(PreflightError::UnsupportedVersion(v)))
+                    if v == future_version => {}
                 other => panic!("expected UnsupportedVersion, got {:?}", other.map(|_| ())),
             }
             assert_eq!((sha256_of(&db_path), listing(&data_directory)), before);
@@ -3689,13 +3695,14 @@ mod tests {
             complete_tip_init(&server);
             finish_daemon_shutdown(&server, t);
 
-            // Migrated in place: v10, identity backfilled, encoding kept.
+            // Migrated in place to the current version, identity backfilled,
+            // encoding kept.
             let stored =
                 crate::database::sqlite::preflight::read_stored_identity(&db_path).unwrap();
             assert_eq!(
                 stored,
                 StoredIdentity {
-                    version: 10,
+                    version: crate::database::sqlite::DB_VERSION,
                     chain: ChainId::Bitcoin,
                     network: bitcoin::Network::Bitcoin,
                 }

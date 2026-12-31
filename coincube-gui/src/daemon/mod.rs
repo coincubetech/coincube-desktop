@@ -204,6 +204,12 @@ pub trait Daemon: Debug {
     async fn delete_spend_tx(&self, txid: &Txid) -> Result<(), DaemonError>;
     async fn broadcast_spend_tx(&self, txid: &Txid) -> Result<(), DaemonError>;
     async fn start_rescan(&self, t: u32) -> Result<(), DaemonError>;
+    /// The Vault's computed public-key exposure (CDSK-51 `getquantumreadiness`),
+    /// shown by Vault settings' Quantum readiness group. Backends without it
+    /// fail closed, so the group reports that it couldn't check.
+    async fn quantum_readiness(&self) -> Result<coincubed::exposure::ExposureStatus, DaemonError> {
+        Err(DaemonError::NotImplemented)
+    }
     async fn replay_wallet_records(&self) -> Result<(), DaemonError> {
         Err(DaemonError::ClientNotSupported)
     }
@@ -219,7 +225,7 @@ pub trait Daemon: Debug {
         coins_outpoints: &[OutPoint],
         feerate_vb: u64,
         sequence: Option<u16>,
-    ) -> Result<Psbt, DaemonError>;
+    ) -> Result<coincubed::commands::CreateRecoveryResult, DaemonError>;
     async fn list_txs(&self, txid: &[Txid]) -> Result<model::ListTransactionsResult, DaemonError>;
     async fn get_labels(
         &self,

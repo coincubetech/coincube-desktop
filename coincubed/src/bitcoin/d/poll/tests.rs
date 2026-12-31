@@ -184,6 +184,7 @@ fn recovered_core_spent_history_replays_into_the_daemon_at_an_unchanged_database
         ],
         &Default::default(),
         &Default::default(),
+        &mut Vec::new(),
     );
     stop.send(()).unwrap();
     node.join().unwrap();

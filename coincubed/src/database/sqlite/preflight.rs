@@ -77,6 +77,12 @@ pub struct ImportedClaimState {
     pub change_index: u32,
 }
 
+/// Lowest schema version whose imported-wallet identity and discovery-window
+/// tables match the columns [`read_imported_claim_state`] reads.
+/// v10 wallets upgrade additively to v11 (exposure ledger tables only), so
+/// startup preflight must admit them before `setup_sqlite` runs migrations.
+const MIN_IMPORTED_CLAIM_DB_VERSION: i64 = 10;
+
 /// Read an imported wallet's identity and full discovery state in one short,
 /// read-only transaction. A missing, mismatched, busy or unrecovered database
 /// is a refusal; this never creates or migrates storage.
@@ -107,7 +113,7 @@ pub fn read_imported_claim_state(
             row.get::<_, i64>(0)
         })?,
     )?;
-    if version != DB_VERSION {
+    if !(MIN_IMPORTED_CLAIM_DB_VERSION..=DB_VERSION).contains(&version) {
         return Err(PreflightError::UnsupportedVersion(version));
     }
     let tip = exactly_one(

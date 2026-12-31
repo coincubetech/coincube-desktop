@@ -170,6 +170,65 @@ CREATE TABLE labels (
 );
 ";
 
+/// The exposure ledger (database version 11), created on top of [`SCHEMA`] by a fresh database
+/// and by the v10 -> v11 migration alike, so the two layouts are identical.
+///
+/// `exposed_scripts` and `exposed_pubkeys` are append-only: the triggers abort any UPDATE or
+/// DELETE, so neither an RBF replacement, an abandoned spend, a reorg nor a rescan can erase a
+/// disclosure. Nothing references them and they reference nothing, so no foreign key can
+/// cascade into them either. `exposure_scan` holds the single scan-completeness record.
+pub const EXPOSURE_LEDGER_SCHEMA: &str = "\
+/* Wallet scripts whose public keys were disclosed on chain or handed to the network. */
+CREATE TABLE exposed_scripts (
+    id INTEGER PRIMARY KEY NOT NULL,
+    script_pubkey BLOB UNIQUE NOT NULL,
+    derivation_index INTEGER NOT NULL CHECK (derivation_index BETWEEN 0 AND 2147483647),
+    is_change BOOLEAN NOT NULL CHECK (is_change IN (0,1)),
+    first_exposed_txid BLOB NOT NULL CHECK (length(first_exposed_txid) = 32),
+    exposure_source TEXT NOT NULL CHECK (exposure_source IN ('broadcast', 'mempool_spend',
+        'confirmed_spend', 'backfill_spent', 'taproot_at_rest', 'shared_pubkey')),
+    exposed_at INTEGER NOT NULL
+);
+
+/* Disclosed public keys (x-only), so a script sharing one is known to be exposed too. */
+CREATE TABLE exposed_pubkeys (
+    id INTEGER PRIMARY KEY NOT NULL,
+    xonly_pubkey BLOB UNIQUE NOT NULL CHECK (length(xonly_pubkey) = 32),
+    first_exposed_txid BLOB NOT NULL CHECK (length(first_exposed_txid) = 32),
+    exposure_source TEXT NOT NULL CHECK (exposure_source IN ('broadcast', 'mempool_spend',
+        'confirmed_spend', 'backfill_spent', 'taproot_at_rest', 'shared_pubkey')),
+    exposed_at INTEGER NOT NULL
+);
+
+/* Scan completeness of the ledger. 'backfill_complete' is 0 when the migration could not
+ * resolve every coin it found to a script ('backfill_unresolved' of them); an exposure status
+ * is then reported as incomplete history rather than as a possibly wrong amount. */
+CREATE TABLE exposure_scan (
+    id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+    ledger_started_at INTEGER NOT NULL,
+    backfill_complete BOOLEAN NOT NULL CHECK (backfill_complete IN (0,1)),
+    backfill_unresolved INTEGER NOT NULL DEFAULT 0 CHECK (backfill_unresolved >= 0)
+);
+
+/* First record wins: a second insert for a recorded script or key is skipped, whatever its
+ * conflict clause. Without this an INSERT OR REPLACE would delete the first record, and SQLite
+ * does not fire DELETE triggers for a REPLACE unless recursive triggers are enabled. */
+CREATE TRIGGER exposed_scripts_first_record_wins BEFORE INSERT ON exposed_scripts
+WHEN EXISTS (SELECT 1 FROM exposed_scripts WHERE script_pubkey = NEW.script_pubkey OR id = NEW.id)
+BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER exposed_pubkeys_first_record_wins BEFORE INSERT ON exposed_pubkeys
+WHEN EXISTS (SELECT 1 FROM exposed_pubkeys WHERE xonly_pubkey = NEW.xonly_pubkey OR id = NEW.id)
+BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER exposed_scripts_no_update BEFORE UPDATE ON exposed_scripts
+BEGIN SELECT RAISE(ABORT, 'exposed_scripts is append-only'); END;
+CREATE TRIGGER exposed_scripts_no_delete BEFORE DELETE ON exposed_scripts
+BEGIN SELECT RAISE(ABORT, 'exposed_scripts is append-only'); END;
+CREATE TRIGGER exposed_pubkeys_no_update BEFORE UPDATE ON exposed_pubkeys
+BEGIN SELECT RAISE(ABORT, 'exposed_pubkeys is append-only'); END;
+CREATE TRIGGER exposed_pubkeys_no_delete BEFORE DELETE ON exposed_pubkeys
+BEGIN SELECT RAISE(ABORT, 'exposed_pubkeys is append-only'); END;
+";
+
 /// A row in the "tip" table (database version 9 layout: `network, chain, blockheight,
 /// blockhash`). Only ever decoded from a database whose version the startup preflight and
 /// `sanity_check` have already established; the version-aware preflight in

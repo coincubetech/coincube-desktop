@@ -61,6 +61,23 @@ Rust program:
 Then the test suite can be run by using Taproot descriptors instead of P2WSH descriptors by setting
 the `USE_TAPROOT` environment variable to `1`.
 
+### Quantum spend enforcement (CDSK-53)
+
+`test_quantum_spend.py` requires the QA opt-in at both build and test time;
+ordinary builds retain legacy spending behavior and skip this file:
+
+```sh
+COINCUBE_ENABLE_QUANTUM_HARDENING=1 cargo build -p coincubed
+COINCUBE_ENABLE_QUANTUM_HARDENING=1 COINCUBED_PATH=target/debug/coincubed pytest tests/test_quantum_spend.py
+COINCUBE_ENABLE_QUANTUM_HARDENING=1 USE_TAPROOT=1 COINCUBED_PATH=target/debug/coincubed pytest tests/test_quantum_spend.py
+```
+
+Run both descriptor modes. The suite checks change previews and reservations,
+same-script atomic selection, coin-control residual warnings, late redeposits,
+CPFP-exposed change replacement, and recovery to an external heir. Taproot
+mode also requires the signer build described above. Quantum hardening does
+not prevent recovery of existing Taproot deposits to an external heir.
+
 ### BTCB2 two-chain harness
 
 `tests/test_btcb2_harness.py` brings up the Bitcoin Blake2b (BTCB2) regtest

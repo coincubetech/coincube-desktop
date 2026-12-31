@@ -222,6 +222,11 @@ impl<C: Client + Send + Sync + Debug> Daemon for Coincubed<C> {
         Ok(())
     }
 
+    async fn quantum_readiness(&self) -> Result<coincubed::exposure::ExposureStatus, DaemonError> {
+        self.call("getquantumreadiness", Option::<Request>::None)
+            .await
+    }
+
     async fn list_confirmed_txs(
         &self,
         start: u32,
@@ -245,7 +250,7 @@ impl<C: Client + Send + Sync + Debug> Daemon for Coincubed<C> {
         coins_outpoints: &[OutPoint],
         feerate_vb: u64,
         sequence: Option<u16>,
-    ) -> Result<Psbt, DaemonError> {
+    ) -> Result<CreateRecoveryResult, DaemonError> {
         let mut params = serde_json::Map::new();
         params.insert("address".to_string(), json!(address));
         params.insert("outpoints".to_string(), json!(coins_outpoints));
@@ -253,8 +258,7 @@ impl<C: Client + Send + Sync + Debug> Daemon for Coincubed<C> {
         if let Some(sequence) = sequence {
             params.insert("timelock".to_string(), json!(sequence));
         }
-        let res: CreateRecoveryResult = self.call("createrecovery", Some(params)).await?;
-        Ok(res.psbt)
+        self.call("createrecovery", Some(params)).await
     }
 
     async fn get_labels(
