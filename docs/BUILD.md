@@ -141,7 +141,7 @@ named `breez-api-key` beside the `coincube` executable (`Contents/Resources/bree
 macOS app bundle) is used only when the API has never answered.
 
 With no key from any of these, a **release-profile** build (`--release` or `--profile minimal`)
-says Spark couldn't start because it couldn't reach COINCUBE. A **debug** build falls back to the placeholder
+says Spark couldn't start because the app couldn't get its setup from COINCUBE. A **debug** build falls back to the placeholder
 `DUMMY_BREEZ_API_KEY`: the bridge starts, but Breez does not accept the placeholder. See
 [`SPARK_WALLET.md`](./SPARK_WALLET.md#breez-api-key) for the full lookup order.
 

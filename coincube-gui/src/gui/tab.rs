@@ -1604,7 +1604,8 @@ pub enum Message {
         /// runs beside the Vault's daemon start: the Loader waits for it only
         /// where it builds the App. Settled already for a Cube without a
         /// Vault, which has no daemon to start. Without a backend it settles
-        /// to the reason; that is non-fatal, and the Spark panels explain it. Dropping it aborts a load still under way.
+        /// to the reason; that is non-fatal, and the Spark panels explain it.
+        /// Dropping it aborts a load still under way.
         spark: app::breez_spark::SparkStartup,
         config: app::Config,
         datadir: CoincubeDirectory,
