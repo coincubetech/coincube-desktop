@@ -940,7 +940,7 @@ impl State for SparkReceive {
         menu: &'a Menu,
         cache: &'a Cache,
     ) -> Element<'a, crate::app::view::Message> {
-        let backend_available = self.backend.is_some();
+        let unavailable = self.backend.is_none().then_some(cache.spark_unavailable);
         let connect_signed_in = cache.connect_authenticated;
         let lightning_address = connect_signed_in
             .then_some(cache.lightning_address.as_deref())
@@ -973,7 +973,7 @@ impl State for SparkReceive {
             cache,
             head,
             SparkReceiveView {
-                backend_available,
+                unavailable,
                 method: self.method,
                 amount_input: &self.amount_input,
                 description_input: &self.description_input,

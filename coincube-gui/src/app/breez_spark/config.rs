@@ -5,15 +5,19 @@
 //! first non-empty value of these wins (see [`resolve_api_key`]):
 //!
 //! 1. `BREEZ_API_KEY` in the process environment.
-//! 2. A [`API_KEY_FILE_NAME`] file beside the executable, or in
+//! 2. The cached copy of the key the Connect API serves.
+//! 3. The Connect API, asked only when nothing is cached.
+//! 4. A [`API_KEY_FILE_NAME`] file beside the executable, or in
 //!    `Contents/Resources` when the executable sits in a macOS bundle's
 //!    `Contents/MacOS` (see [`api_key_file_candidates`]).
-//! 3. `BREEZ_API_KEY` at compile time (`option_env!`, which `build.rs`
+//! 5. `BREEZ_API_KEY` at compile time (`option_env!`, which `build.rs`
 //!    also feeds from `.env`). This is transitional: no release or
 //!    nightly package is compiled with a key any more, but a self-built
 //!    binary with the key in its build environment still works. Debug
 //!    and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, as they
 //!    always have.
+//!
+//! [`super::api_key`] gathers these at each Spark start.
 //!
 //! A release build that finds none of these gets an empty key, and
 //! [`crate::app::breez_spark::SparkClient::connect`] reports Spark as not
@@ -30,7 +34,7 @@ use coincube_spark_protocol::Network as ProtocolNetwork;
 pub const API_KEY_FILE_NAME: &str = "breez-api-key";
 
 /// Environment variable checked first, at run time and at compile time.
-const API_KEY_ENV: &str = "BREEZ_API_KEY";
+pub(super) const API_KEY_ENV: &str = "BREEZ_API_KEY";
 
 /// The placeholder debug and test builds have always fallen back to.
 #[cfg(debug_assertions)]
@@ -43,6 +47,8 @@ const MAX_API_KEY_FILE_BYTES: u64 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiKeySource {
     Environment,
+    Cache,
+    Server,
     File,
     CompileTime,
 }
@@ -51,6 +57,8 @@ impl std::fmt::Display for ApiKeySource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Environment => "the BREEZ_API_KEY environment variable",
+            Self::Cache => "the cached Connect API answer",
+            Self::Server => "the Connect API",
             Self::File => "the breez-api-key file",
             Self::CompileTime => "the compile-time BREEZ_API_KEY",
         })
@@ -71,14 +79,16 @@ pub struct SparkConfig {
 }
 
 impl SparkConfig {
-    /// Build a Spark config for the given bitcoin network, looking the API
-    /// key up as the module documentation describes.
+    /// Build a Spark config for the given bitcoin network. `api_key` is what
+    /// [`super::api_key::resolve`] found; without one it stays empty, and
+    /// the client refuses to start.
     ///
     /// Returns `Err` for networks Spark doesn't support (testnet/signet)
     /// so callers can fall back to a disconnected placeholder.
     pub fn for_network(
         network: bitcoin::Network,
         storage_dir: std::path::PathBuf,
+        api_key: Option<String>,
     ) -> Result<Self, SparkConfigError> {
         let protocol_network = match network {
             bitcoin::Network::Bitcoin => ProtocolNetwork::Mainnet,
@@ -86,46 +96,38 @@ impl SparkConfig {
             other => return Err(SparkConfigError::UnsupportedNetwork(other)),
         };
 
-        let api_key = match lookup_api_key() {
-            Some((key, source)) => {
-                tracing::debug!("Breez API key read from {}", source);
-                key
-            }
-            None => {
-                tracing::warn!(
-                    "no Breez API key: BREEZ_API_KEY is unset and there is no {} file \
-                     beside the application",
-                    API_KEY_FILE_NAME
-                );
-                String::new()
-            }
-        };
-
         Ok(Self {
-            api_key,
+            api_key: api_key.unwrap_or_default(),
             network: protocol_network,
             storage_dir,
         })
     }
 }
 
-/// Picks the API key from the three places it can come from, in order: the
-/// run-time environment, the key file, the compile-time value. Each value is
-/// trimmed, and an empty or all-whitespace value counts as absent, because
+/// The places the API key can come from, as gathered for one Spark start.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ApiKeyInputs<'a> {
+    pub environment: Option<&'a str>,
+    pub cache: Option<&'a str>,
+    pub server: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub compile_time: Option<&'a str>,
+}
+
+/// Picks the API key, in the order the module documentation gives. Each value
+/// is trimmed, and an empty or all-whitespace value counts as absent, because
 /// an exported-but-empty variable (`BREEZ_API_KEY=` in `.env`, or a CI
 /// variable that expanded to nothing) must not hide the next source.
 ///
 /// Pure, so the precedence is testable without touching the process
-/// environment or the filesystem; [`lookup_api_key`] gathers the inputs.
-pub fn resolve_api_key(
-    environment: Option<&str>,
-    file: Option<&str>,
-    compile_time: Option<&str>,
-) -> Option<(String, ApiKeySource)> {
+/// environment, the filesystem or the network.
+pub fn resolve_api_key(inputs: ApiKeyInputs<'_>) -> Option<(String, ApiKeySource)> {
     [
-        (environment, ApiKeySource::Environment),
-        (file, ApiKeySource::File),
-        (compile_time, ApiKeySource::CompileTime),
+        (inputs.environment, ApiKeySource::Environment),
+        (inputs.cache, ApiKeySource::Cache),
+        (inputs.server, ApiKeySource::Server),
+        (inputs.file, ApiKeySource::File),
+        (inputs.compile_time, ApiKeySource::CompileTime),
     ]
     .iter()
     .find_map(|&(value, source)| {
@@ -154,7 +156,7 @@ pub fn api_key_file_candidates(exe: &Path) -> Vec<PathBuf> {
 
 /// The compile-time fallback. Release builds use `option_env!` too, so a
 /// build with no key (the reproducible Linux release) still compiles.
-fn compile_time_api_key() -> Option<&'static str> {
+pub(super) fn compile_time_api_key() -> Option<&'static str> {
     let baked = option_env!("BREEZ_API_KEY").filter(|value| !value.trim().is_empty());
     #[cfg(debug_assertions)]
     {
@@ -173,7 +175,7 @@ fn read_first_api_key_file(candidates: &[PathBuf]) -> Option<String> {
 
 /// Reads the first non-empty key file that exists beside the running executable
 /// (or in `Contents/Resources` for a macOS bundle).
-fn api_key_from_file() -> Option<String> {
+pub(super) fn api_key_from_file() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     read_first_api_key_file(&api_key_file_candidates(&exe))
 }
@@ -231,21 +233,6 @@ fn read_api_key_file(path: &Path) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Gathers the three inputs of [`resolve_api_key`] from this process.
-fn lookup_api_key() -> Option<(String, ApiKeySource)> {
-    let environment = std::env::var(API_KEY_ENV).ok();
-    // Only touch the filesystem when the environment does not settle it.
-    let file = match environment.as_deref().map(str::trim) {
-        Some(value) if !value.is_empty() => None,
-        _ => api_key_from_file(),
-    };
-    resolve_api_key(
-        environment.as_deref(),
-        file.as_deref(),
-        compile_time_api_key(),
-    )
-}
-
 #[derive(Debug, Clone)]
 pub enum SparkConfigError {
     UnsupportedNetwork(bitcoin::Network),
@@ -270,20 +257,21 @@ mod tests {
     #[test]
     fn for_network_maps_bitcoin_and_regtest_to_protocol_networks() {
         let mainnet_dir = std::path::PathBuf::from("/tmp/spark-mainnet");
-        let mainnet =
-            SparkConfig::for_network(bitcoin::Network::Bitcoin, mainnet_dir.clone()).unwrap();
-        let expected = lookup_api_key().map(|(key, _)| key).unwrap_or_default();
-        assert_eq!(mainnet.api_key, expected);
-        // Debug builds always have a key, if only the placeholder.
-        #[cfg(debug_assertions)]
-        assert!(!mainnet.api_key.is_empty());
+        let mainnet = SparkConfig::for_network(
+            bitcoin::Network::Bitcoin,
+            mainnet_dir.clone(),
+            Some("key".to_string()),
+        )
+        .unwrap();
+        assert_eq!(mainnet.api_key, "key");
         assert!(matches!(mainnet.network, ProtocolNetwork::Mainnet));
         assert_eq!(mainnet.storage_dir, mainnet_dir);
 
         let regtest_dir = std::path::PathBuf::from("/tmp/spark-regtest");
         let regtest =
-            SparkConfig::for_network(bitcoin::Network::Regtest, regtest_dir.clone()).unwrap();
-        assert_eq!(regtest.api_key, expected);
+            SparkConfig::for_network(bitcoin::Network::Regtest, regtest_dir.clone(), None).unwrap();
+        // The client refuses an empty key as "not configured".
+        assert!(regtest.api_key.is_empty());
         assert!(matches!(regtest.network, ProtocolNetwork::Regtest));
         assert_eq!(regtest.storage_dir, regtest_dir);
     }
@@ -291,8 +279,9 @@ mod tests {
     #[test]
     fn for_network_rejects_testnet_and_signet() {
         for network in [bitcoin::Network::Testnet, bitcoin::Network::Signet] {
-            let err = SparkConfig::for_network(network, std::path::PathBuf::from("/tmp/spark"))
-                .unwrap_err();
+            let err =
+                SparkConfig::for_network(network, std::path::PathBuf::from("/tmp/spark"), None)
+                    .unwrap_err();
             assert!(matches!(err, SparkConfigError::UnsupportedNetwork(n) if n == network));
             assert_eq!(
                 err.to_string(),
@@ -301,55 +290,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn environment_wins_over_file_and_compile_time() {
-        assert_eq!(
-            resolve_api_key(Some("env-key"), Some("file-key"), Some("baked-key")),
-            Some(("env-key".to_string(), ApiKeySource::Environment))
-        );
+    /// Fills the sources in lookup order.
+    fn inputs(values: [Option<&str>; 5]) -> ApiKeyInputs<'_> {
+        let [environment, cache, server, file, compile_time] = values;
+        ApiKeyInputs {
+            environment,
+            cache,
+            server,
+            file,
+            compile_time,
+        }
     }
 
-    #[test]
-    fn file_wins_over_compile_time() {
-        assert_eq!(
-            resolve_api_key(None, Some("file-key"), Some("baked-key")),
-            Some(("file-key".to_string(), ApiKeySource::File))
-        );
-    }
+    const KEYS: [(&str, ApiKeySource); 5] = [
+        ("env-key", ApiKeySource::Environment),
+        ("cached-key", ApiKeySource::Cache),
+        ("served-key", ApiKeySource::Server),
+        ("file-key", ApiKeySource::File),
+        ("baked-key", ApiKeySource::CompileTime),
+    ];
 
     #[test]
-    fn compile_time_is_the_last_resort() {
-        assert_eq!(
-            resolve_api_key(None, None, Some("baked-key")),
-            Some(("baked-key".to_string(), ApiKeySource::CompileTime))
-        );
-        assert_eq!(resolve_api_key(None, None, None), None);
-    }
-
-    #[test]
-    fn empty_or_blank_values_do_not_hide_the_next_source() {
-        // `BREEZ_API_KEY=` in .env, or a CI variable that expanded to "".
-        assert_eq!(
-            resolve_api_key(Some(""), Some("file-key"), None),
-            Some(("file-key".to_string(), ApiKeySource::File))
-        );
-        assert_eq!(
-            resolve_api_key(Some("  \n"), Some("\n"), Some("baked-key")),
-            Some(("baked-key".to_string(), ApiKeySource::CompileTime))
-        );
-        assert_eq!(resolve_api_key(Some(""), Some(" "), Some("")), None);
+    fn first_source_with_a_key_wins() {
+        // Absent, exported-but-empty (`BREEZ_API_KEY=`), and blank values must
+        // all let the next source through.
+        for absent in [None, Some(""), Some("  \n")] {
+            for first in 0..=KEYS.len() {
+                let mut values = KEYS.map(|(key, _)| Some(key));
+                values[..first].fill(absent);
+                let expected = KEYS
+                    .get(first)
+                    .map(|&(key, source)| (key.to_string(), source));
+                assert_eq!(resolve_api_key(inputs(values)), expected);
+            }
+        }
     }
 
     #[test]
     fn values_are_trimmed() {
         // A key file usually ends in a newline.
         assert_eq!(
-            resolve_api_key(None, Some("file-key\n"), None),
+            resolve_api_key(inputs([None, None, None, Some(" file-key\n"), None])),
             Some(("file-key".to_string(), ApiKeySource::File))
-        );
-        assert_eq!(
-            resolve_api_key(Some(" env-key "), None, None),
-            Some(("env-key".to_string(), ApiKeySource::Environment))
         );
     }
 

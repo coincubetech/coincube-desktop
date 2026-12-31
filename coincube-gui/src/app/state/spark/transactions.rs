@@ -372,7 +372,7 @@ impl State for SparkTransactions {
         }
 
         let status = if self.backend.is_none() {
-            SparkTransactionsStatus::Unavailable
+            SparkTransactionsStatus::Unavailable(cache.spark_unavailable)
         } else if self.loading && self.payments.is_empty() {
             SparkTransactionsStatus::Loading
         } else if let Some(err) = &self.error {

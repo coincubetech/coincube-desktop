@@ -2513,6 +2513,7 @@
   "Spark is not available for this cube. Set up a Spark signer to send payments.": "Spark no está disponible para este Cube. Configura un firmante de Spark para enviar pagos.",
   "Spark is not configured for this cube yet. Set up a Spark signer and restart the app to connect the bridge.": "Spark aún no está configurado para este Cube. Configura un firmante de Spark y reinicia la aplicación para conectar el puente.",
   "Spark is not configured for this cube. Set up a Spark signer to see your payment history here.": "Spark no está configurado para este Cube. Configura un firmante de Spark para ver tu historial de pagos aquí.",
+  "Spark couldn't start: the app couldn't get its setup from COINCUBE. Check your internet connection, or try again later.": "Spark no pudo iniciarse: la aplicación no pudo obtener su configuración de COINCUBE. Comprueba tu conexión a internet o inténtalo más tarde.",
   "Spark isn't available": "Spark no está disponible",
   "Spark quoted a different rail or amount": "Spark cotizó otra vía u otro importe",
   "Spark transfer": "Transferencia por Spark",

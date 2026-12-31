@@ -70,15 +70,23 @@ The bridge carries no entitlements of its own: `rcodesign` signs it as nested co
 
 ### Breez API key
 
-The gui looks the Breez API key up **at run time** (`coincube-gui/src/app/breez_spark/config.rs`, `resolve_api_key`) and passes it to the bridge in `Init`. The first non-empty value wins:
+The gui looks the Breez API key up **at run time**, at each Spark start, and passes it to the bridge in `Init`. `breez_spark/api_key.rs` gathers the sources and `resolve_api_key` in `breez_spark/config.rs` picks between them. The first non-empty value wins:
 
 1. `BREEZ_API_KEY` in the gui's process environment.
-2. A file named `breez-api-key` beside the gui executable, or, when the executable is a macOS bundle's `Contents/MacOS/Coincube`, in `Contents/Resources/breez-api-key`. Its whole content is the key; surrounding whitespace is ignored.
-3. `BREEZ_API_KEY` at **compile time** (`option_env!`, fed from the build environment or `.env`). This is transitional: every release and nightly package (Linux, macOS and Windows) is built without a key and ships the file, but a binary someone builds with the key in its build environment still works. Debug and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, so `cargo test` and the documented test commands work without a key.
+2. The cached copy of the key the Connect API served, in `spark-api-key.json` at the data-folder root, whatever its age.
+3. The Connect API, `GET {COINCUBE_API_URL}/api/v1/config/spark`, when nothing is cached. The start waits at most 5 seconds for it; a refresh of a cached key (below) never holds a start up.
+4. A file named `breez-api-key` beside the gui executable, or, when the executable is a macOS bundle's `Contents/MacOS/Coincube`, in `Contents/Resources/breez-api-key`. Its whole content is the key; surrounding whitespace is ignored.
+5. `BREEZ_API_KEY` at **compile time** (`option_env!`, fed from the build environment or `.env`). This is transitional: every release and nightly package (Linux, macOS and Windows) is built without a key and ships the file, but a binary someone builds with the key in its build environment still works. Debug and test builds fall back further, to `DUMMY_BREEZ_API_KEY`, so `cargo test` and the documented test commands work without a key.
 
-An empty value counts as unset at every step. A release build that finds no key reports Spark as not configured (`SparkClientError::Config`) and never starts the bridge.
+**Refresh.** When the cached key is a day old, a Spark start uses it and fetches the current one in the background for the next start. A failed refresh holds the next one off for an hour. With nothing cached there is no such pause: every start asks. A cache entry from a different `COINCUBE_API_URL` is ignored. To change the key without a release, change it on the server: installs that can reach it pick the new key up within a day or two of use. One with its own `BREEZ_API_KEY` in its environment never does, and one that cannot reach the server keeps its cached or shipped key.
 
-The point of the file is that a release binary contains no key, so two builds of the same commit can match. **A package that is missing the file ships a Spark wallet that cannot start** — the same failure class as the missing-bridge regression above, and just as invisible to codesign, notarization and the bridge's own `shutdown` check, which needs no key. Any package that relies on the file therefore needs an explicit assertion that the file is present and non-empty, and that no packaged binary contains the key.
+**What the request reveals.** Spark is provisioned with every mainnet Cube, so nearly every install makes this request, with or without a Connect account. It tells the API that an IP address started Spark, and nothing else: it carries no session, device or user-agent header, and goes out on its own connection. Only a non-empty `BREEZ_API_KEY` in the environment stops it; a `breez-api-key` file does not. A duress decoy Cube shares the cache and sends the same request as any other Cube, so keep the cache out of `spark/` and out of the duress scrub's lists.
+
+An empty value counts as unset at every step. A release build that finds no key never starts the bridge.
+
+**What the user sees.** When Spark does not start, the load's reason (`SparkUnavailable` in `breez_spark/startup.rs`) reaches the panels through `Cache::spark_unavailable`. With no key from any source, every Spark panel says the app couldn't get its setup from COINCUBE, and to check the connection or try again later. The other reasons (no signer, a network Spark does not run on, a bridge that failed to start) keep the "not configured" text; the log has the details.
+
+The point of the file is that a release binary contains no key, so two builds of the same commit can match. **A package that is missing the file ships a Spark wallet that cannot start until it has reached the Connect API once** — much the same failure class as the missing-bridge regression above, and just as invisible to codesign, notarization and the bridge's own `shutdown` check, which needs no key. Any package that relies on the file therefore needs an explicit assertion that the file is present and non-empty, and that no packaged binary contains the key.
 
 ### Seed handoff (Phase 3 compromise)
 
@@ -90,7 +98,7 @@ A cleaner alternative — Breez Spark's `ExternalSigner` trait, which lets the S
 
 1. **Create a cube** the usual way.
 2. **The Spark wallet is provisioned automatically.** Spark and the Cube's other seed-derived features share a single MasterSigner (`CubeSettings::master_signer_fingerprint`). New cubes set this at creation time; existing cubes are migrated on first unlock (legacy field names are mapped via serde aliases). No separate "Spark signer" setup step is needed.
-3. **Provide the Breez API key**: set `BREEZ_API_KEY` in the environment (or `.env` in a debug build), or put it in a `breez-api-key` file beside the executable. See [Breez API key](#breez-api-key) for the lookup order. The key is passed to the bridge in its `Init` message.
+3. **The Breez API key** is fetched from the Connect API on the first Spark start, so there is nothing to set up. To use another key, set `BREEZ_API_KEY` in the environment (or `.env` in a debug build). See [Breez API key](#breez-api-key) for the lookup order. The key is passed to the bridge in its `Init` message.
 4. **Restart the cube.** The first launch spawns the bridge subprocess, runs `init`, and unlocks the Spark wallet for the session.
 
 When you open the cube, the sidebar shows **Spark**. Spark hosts Overview, Send, Receive, Transactions, and Settings panels.

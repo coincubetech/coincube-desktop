@@ -39,7 +39,8 @@ use crate::app::view::spark::{last_tx::recent_rail_section, SparkRecentTransacti
 use crate::app::view::{Message, SparkSendMessage};
 
 pub struct SparkSendView<'a> {
-    pub backend_available: bool,
+    /// Why there is no Spark wallet to use; `None` while one runs.
+    pub unavailable: Option<crate::app::breez_spark::SparkUnavailable>,
     pub cube_name: &'a str,
     pub destination_input: &'a str,
     pub amount_input: &'a str,
@@ -345,10 +346,11 @@ impl<'a> SparkSendView<'a> {
     }
 
     pub fn render(self) -> Element<'a, Message> {
-        if !self.backend_available {
+        if let Some(reason) = self.unavailable {
             return Column::new()
                 .spacing(20)
-                .push(p1_regular(localized_copy(
+                .push(p1_regular(super::unavailable_copy(
+                    reason,
                     "Spark is not available for this cube. Set up a Spark \
                      signer to send payments.",
                 )))
@@ -2866,7 +2868,7 @@ mod tests {
     }
 
     struct Fixture {
-        backend_available: bool,
+        unavailable: Option<crate::app::breez_spark::SparkUnavailable>,
         destination: String,
         amount: String,
         invoice_amount: bool,
@@ -2893,7 +2895,7 @@ mod tests {
     impl Fixture {
         fn new(phase: SparkSendPhase) -> Self {
             Self {
-                backend_available: true,
+                unavailable: None,
                 destination: String::new(),
                 amount: String::new(),
                 invoice_amount: false,
@@ -2963,7 +2965,7 @@ mod tests {
 
         fn view(&self) -> SparkSendView<'_> {
             SparkSendView {
-                backend_available: self.backend_available,
+                unavailable: self.unavailable,
                 cube_name: "Everyday",
                 destination_input: &self.destination,
                 amount_input: &self.amount,
@@ -4704,7 +4706,7 @@ mod tests {
 
         // Backend unavailable keeps its early return: no card at all.
         let unavailable = with(Fixture::new(SparkSendPhase::Idle), |f| {
-            f.backend_available = false
+            f.unavailable = Some(Default::default())
         });
         let cache = unavailable.cache();
         let mut harness = Harness::new(screen(&unavailable, &menu, &cache, false), WIDE);
@@ -4843,7 +4845,7 @@ mod tests {
             cache,
             Some(crate::app::view::spark::sub_page_head(cache, "Receive")),
             crate::app::view::spark::SparkReceiveView {
-                backend_available: true,
+                unavailable: None,
                 method,
                 amount_input: "",
                 description_input: "",

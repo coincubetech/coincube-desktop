@@ -8335,7 +8335,7 @@ mod shared_adoption_generation_tests {
                 None,
                 settings.clone(),
                 None,
-                None,
+                crate::app::breez_spark::SparkStartup::none(),
             );
             drop(startup);
             {
@@ -8772,7 +8772,7 @@ mod lock_cube_dispatch_tests {
             None,
             same_settings.clone(),
             None,
-            None,
+            crate::app::breez_spark::SparkStartup::none(),
         );
         drop(loading_task);
         first_pane

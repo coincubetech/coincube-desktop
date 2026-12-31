@@ -66,7 +66,7 @@ impl SparkSettings {
         let status = if backend.is_some() {
             SparkSettingsStatus::Loading
         } else {
-            SparkSettingsStatus::Unavailable
+            SparkSettingsStatus::Unavailable(Default::default())
         };
         Self {
             backend,
@@ -214,7 +214,13 @@ impl State for SparkSettings {
         cache: &'a Cache,
     ) -> Element<'a, crate::app::view::Message> {
         let view = SparkSettingsView {
-            status: self.status.clone(),
+            // The App knows the reason; the panel only that it has no backend.
+            status: match &self.status {
+                SparkSettingsStatus::Unavailable(_) => {
+                    SparkSettingsStatus::Unavailable(cache.spark_unavailable)
+                }
+                status => status.clone(),
+            },
             stable_balance_active: self.stable_balance_active,
             stable_balance_saving: self.stable_balance_saving,
             auto_convert: self.auto_convert.clone(),
@@ -252,7 +258,7 @@ impl State for SparkSettings {
         _wallet: Option<Arc<crate::app::wallet::Wallet>>,
     ) -> Task<Message> {
         let Some(backend) = self.backend.clone() else {
-            self.status = SparkSettingsStatus::Unavailable;
+            self.status = SparkSettingsStatus::Unavailable(Default::default());
             return Task::none();
         };
         self.status = SparkSettingsStatus::Loading;
@@ -477,7 +483,7 @@ mod tests {
         let panel = SparkSettings::new(None);
 
         assert!(panel.backend.is_none());
-        assert!(matches!(panel.status, SparkSettingsStatus::Unavailable));
+        assert!(matches!(panel.status, SparkSettingsStatus::Unavailable(_)));
         assert_eq!(panel.stable_balance_active, None);
         assert!(!panel.stable_balance_saving);
     }
@@ -489,7 +495,7 @@ mod tests {
 
         let _ = State::reload(&mut panel, None, None);
 
-        assert!(matches!(panel.status, SparkSettingsStatus::Unavailable));
+        assert!(matches!(panel.status, SparkSettingsStatus::Unavailable(_)));
     }
 
     #[test]

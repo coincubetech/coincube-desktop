@@ -487,7 +487,7 @@ fn stdio_client_unsigned_transaction_reaches_native_review_on_every_chain() {
             let (root, wallet, daemon) = super::tests::fixture_on_chain(chain);
             wait_for_synthetic_wallet(daemon.as_ref()).await;
             let cube = CubeSettings::new_with_raw_id(CUBE.into(), "Disposable".into(), chain);
-            let (mut app, startup) = App::new_inner(crate::app::Cache::default(), wallet.clone(), None, None,
+            let (mut app, startup) = App::new_inner(crate::app::Cache::default(), wallet.clone(), None, Err(Default::default()),
                 crate::app::Config::new(false), daemon.clone(), CoincubeDirectory::new(root.clone()), None, cube, None);
             drop(startup);
             session::open_without_pin(CUBE);

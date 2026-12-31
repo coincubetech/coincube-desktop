@@ -993,6 +993,9 @@ pub(crate) enum OtherReceiveAddress {
 }
 
 pub(crate) struct SparkAddressRequest {
+    /// Where the cached Breez API key lives. The wallet itself runs on a
+    /// temporary directory.
+    root: CoincubeDirectory,
     signer: MasterSigner,
     source_identity: Option<String>,
     generation: AppGeneration,
@@ -1023,6 +1026,7 @@ impl ScopedDestination {
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         self.spark_cancel = Some(cancel);
         Ok(SparkAddressRequest {
+            root: self.root.clone(),
             signer,
             source_identity: match &source.wallet {
                 WalletIdentity::Spark(identity) => Some(identity.clone()),
@@ -1049,6 +1053,7 @@ impl ScopedDestination {
 impl SparkAddressRequest {
     pub(crate) async fn run(self) -> SparkAddressReply {
         let Self {
+            root,
             signer,
             source_identity,
             generation,
@@ -1057,21 +1062,23 @@ impl SparkAddressRequest {
         let result = tokio::select! {
             biased;
             _ = cancelled => Err(Refusal::Stale),
-            result = Self::receive(signer, source_identity) => result,
+            result = Self::receive(&root, signer, source_identity) => result,
         };
         SparkAddressReply { generation, result }
     }
 
     async fn receive(
+        root: &CoincubeDirectory,
         signer: MasterSigner,
         source_identity: Option<String>,
     ) -> Result<OtherReceiveAddress, Refusal> {
-        use crate::app::breez_spark::{SparkClient, SparkConfig};
+        use crate::app::breez_spark::{api_key, SparkClient, SparkConfig};
         // The normal wallet may already be open. The SDK's reusable Bitcoin
         // deposit address is registered with the operator and is recovered by
         // the regular wallet on sync. Neither address needs this scratch DB.
         let scratch = tempfile::tempdir().map_err(|_| Refusal::SparkUnavailable)?;
-        let config = SparkConfig::for_network(Network::Bitcoin, scratch.path().to_owned())
+        let api_key = api_key::resolve(root.path()).await.map(|(key, _)| key);
+        let config = SparkConfig::for_network(Network::Bitcoin, scratch.path().to_owned(), api_key)
             .map_err(|_| Refusal::SparkUnavailable)?;
         let mnemonic = signer.mnemonic_str();
         drop(signer);

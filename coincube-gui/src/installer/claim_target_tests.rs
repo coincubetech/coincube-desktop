@@ -278,7 +278,7 @@ async fn a_fork_installer_is_never_handed_the_callers_signer_or_spark_clients() 
     let (signer, spark) = running_cube_handles();
     let (source, _) = source("Savings");
 
-    let (installer, _) = Installer::try_new_for_chain(
+    let (mut installer, _) = Installer::try_new_for_chain(
         temp_root("clients"),
         ChainId::BitcoinBlake2b,
         UserFlow::ClaimBlake2b {
@@ -318,6 +318,14 @@ async fn a_fork_installer_is_never_handed_the_callers_signer_or_spark_clients() 
         "the source Cube keeps its signer for the return trip"
     );
     assert!(parked.spark_backend.is_some());
+
+    // A source Cube without Spark gets its reason back with it.
+    let reason = crate::app::breez_spark::SparkUnavailable::NoApiKey;
+    installer.set_spark_unavailable(reason);
+    let parked = installer.source_cube.as_mut().expect("the parked source");
+    assert!(parked.spark().is_ok());
+    parked.spark_backend = None;
+    assert_eq!(parked.spark().err(), Some(reason));
 }
 
 /// The account gate is re-checked at admission. A card press, or a rail item
@@ -1563,7 +1571,7 @@ async fn completing_copy_setup_returns_to_the_source_without_a_claim_handoff() {
     assert_eq!(tab.copy_owner(), Some(owner));
     let messages = tab_outputs(
         tab.update(crate::gui::tab::Message::Install(Message::CubeSaved(
-            Ok((target.clone(), None, None)),
+            Ok((target.clone(), None, Err(Default::default()))),
             None,
             None,
         ))),
