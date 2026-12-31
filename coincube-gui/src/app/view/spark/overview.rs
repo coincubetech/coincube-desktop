@@ -44,8 +44,8 @@ use crate::app::view::{FiatAmountConverter, SparkOverviewMessage};
 /// High-level status of the Spark backend for the current cube.
 #[derive(Debug, Clone)]
 pub enum SparkStatus {
-    /// No Spark signer configured for this cube (or bridge spawn failed).
-    Unavailable,
+    /// The Cube has no running Spark wallet, and why.
+    Unavailable(crate::app::breez_spark::SparkUnavailable),
     /// First `get_info` is still in flight.
     Loading,
     /// Bridge returned a balance snapshot.
@@ -404,9 +404,10 @@ pub fn spark_assets(balance_sats: u64, usdb_units: u128) -> Vec<SparkAsset> {
 impl<'a> SparkOverviewView<'a> {
     pub fn render(self) -> Element<'a, SparkOverviewMessage> {
         match &self.status {
-            SparkStatus::Unavailable => Column::new()
+            SparkStatus::Unavailable(reason) => Column::new()
                 .spacing(20)
-                .push(p1_regular(localized_copy(
+                .push(p1_regular(super::unavailable_copy(
+                    *reason,
                     "Spark is not configured for this cube yet. Set up a Spark \
                      signer and restart the app to connect the bridge.",
                 )))
@@ -1558,7 +1559,12 @@ mod tests {
                 assert!(!missing_quote.contains("Stable"));
                 let unavailable = capture::inspect(
                     "spark-bridge-unavailable",
-                    synthetic_overview(SparkStatus::Unavailable, &[], None, None),
+                    synthetic_overview(
+                        SparkStatus::Unavailable(Default::default()),
+                        &[],
+                        None,
+                        None,
+                    ),
                     outer,
                     appearance,
                     theme,

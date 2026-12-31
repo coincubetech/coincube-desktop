@@ -1174,7 +1174,7 @@ mod tests {
             None,
             app.cube_settings().clone(),
             None,
-            None,
+            crate::app::breez_spark::SparkStartup::none(),
         );
         drop(startup);
         loader.stop();

@@ -141,7 +141,7 @@ impl SparkOverview {
             cache.fiat_price.as_ref().and_then(|p| p.try_into().ok());
 
         let status = if self.backend.is_none() {
-            SparkStatus::Unavailable
+            SparkStatus::Unavailable(cache.spark_unavailable)
         } else if self.loading && self.snapshot.is_none() {
             SparkStatus::Loading
         } else if let Some(snapshot) = &self.snapshot {

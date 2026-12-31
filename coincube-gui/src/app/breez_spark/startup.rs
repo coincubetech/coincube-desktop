@@ -25,9 +25,24 @@ use tokio::sync::watch;
 
 use crate::app::wallets::SparkBackend;
 
-/// What a Spark load produced: its backend, or `None` when the Cube has no
-/// Spark wallet or the bridge failed (the App then opens without Spark).
-pub type SparkOutcome = Option<Arc<SparkBackend>>;
+/// Why a Cube has no running Spark wallet. The panels choose their message
+/// from it; the details are in the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SparkUnavailable {
+    /// The Cube has no Spark signer on this device.
+    #[default]
+    NoSigner,
+    /// No source had a Breez API key (see [`super::api_key`]).
+    NoApiKey,
+    /// Spark does not run on the Cube's network.
+    UnsupportedNetwork,
+    /// The signer would not open, or the bridge did not start.
+    StartFailed,
+}
+
+/// What a Spark load produced: its backend, or why there is none (the App
+/// then opens without Spark).
+pub type SparkOutcome = Result<Arc<SparkBackend>, SparkUnavailable>;
 
 /// One Spark load, shared by everyone waiting on it. See the module docs.
 #[derive(Clone)]
@@ -54,8 +69,8 @@ impl std::fmt::Debug for SparkStartup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match self.outcome() {
             None => "loading",
-            Some(Some(_)) => "loaded",
-            Some(None) => "unavailable",
+            Some(Ok(_)) => "loaded",
+            Some(Err(_)) => "unavailable",
         };
         f.debug_tuple("SparkStartup").field(&state).finish()
     }
@@ -81,7 +96,7 @@ impl SparkStartup {
 
     /// No Spark wallet.
     pub fn none() -> Self {
-        Self::ready(None)
+        Self::ready(Err(SparkUnavailable::NoSigner))
     }
 
     /// Run `load` as its own task on the current Tokio runtime, so it does
@@ -119,8 +134,13 @@ impl SparkStartup {
     /// Wait for the load here, for a caller with nothing to overlap it with.
     pub async fn finish(self) -> Self {
         self.settled().await;
-        // `self` still holds the load, so it cannot have been abandoned.
-        Self::ready(self.outcome().flatten())
+        Self::ready(self.settled_outcome())
+    }
+
+    /// The outcome of a load known to have settled. One that ended without an
+    /// answer (its task panicked) counts as failed.
+    pub fn settled_outcome(&self) -> SparkOutcome {
+        self.outcome().unwrap_or(Err(SparkUnavailable::StartFailed))
     }
 }
 
@@ -142,9 +162,12 @@ mod tests {
     #[tokio::test]
     async fn a_ready_startup_is_settled_at_once() {
         let startup = SparkStartup::none();
-        assert!(matches!(startup.outcome(), Some(None)));
+        assert!(matches!(startup.outcome(), Some(Err(_))));
         startup.settled().await;
-        assert!(matches!(startup.finish().await.outcome(), Some(None)));
+        assert!(matches!(
+            startup.finish().await.outcome(),
+            Some(Err(SparkUnavailable::NoSigner))
+        ));
     }
 
     #[tokio::test]
@@ -156,7 +179,7 @@ mod tests {
             SparkStartup::spawn(async move {
                 loads.fetch_add(1, Ordering::SeqCst);
                 let _ = gate.await;
-                None
+                Err(SparkUnavailable::StartFailed)
             })
         };
         let retry = startup.clone();
@@ -164,8 +187,8 @@ mod tests {
         assert!(startup.outcome().is_none(), "still loading");
         release.send(()).unwrap();
         retry.settled().await;
-        assert!(matches!(startup.outcome(), Some(None)));
-        assert!(matches!(retry.outcome(), Some(None)));
+        assert!(matches!(startup.outcome(), Some(Err(_))));
+        assert!(matches!(retry.outcome(), Some(Err(_))));
         assert_eq!(loads.load(Ordering::SeqCst), 1, "never a second bridge");
     }
 
@@ -177,7 +200,7 @@ mod tests {
             SparkStartup::spawn(async move {
                 let _flag = flag;
                 std::future::pending::<()>().await;
-                None
+                Err(SparkUnavailable::StartFailed)
             })
         };
         let retry = startup.clone();
@@ -196,13 +219,16 @@ mod tests {
         let (release, gate) = tokio::sync::oneshot::channel::<()>();
         let startup = SparkStartup::spawn(async move {
             let _ = gate.await;
-            None
+            Err(SparkUnavailable::NoApiKey)
         });
         let finishing = tokio::spawn(startup.finish());
         tokio::task::yield_now().await;
         assert!(!finishing.is_finished());
         release.send(()).unwrap();
         let finished = finishing.await.unwrap();
-        assert!(matches!(finished.outcome(), Some(None)));
+        assert!(matches!(
+            finished.outcome(),
+            Some(Err(SparkUnavailable::NoApiKey))
+        ));
     }
 }

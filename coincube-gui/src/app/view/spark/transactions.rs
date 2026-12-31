@@ -40,7 +40,8 @@ use crate::app::view::FiatAmountConverter;
 /// Tri-state the panel can be in while the bridge talks.
 #[derive(Debug, Clone)]
 pub enum SparkTransactionsStatus {
-    Unavailable,
+    /// The Cube has no running Spark wallet, and why.
+    Unavailable(crate::app::breez_spark::SparkUnavailable),
     Loading,
     Error(String),
     Loaded(Vec<PaymentSummary>),
@@ -73,11 +74,14 @@ impl<'a> SparkTransactionsView<'a> {
         );
 
         match self.status {
-            SparkTransactionsStatus::Unavailable => {
-                content = content.push(Column::new().spacing(10).push(p1_regular(localized_copy(
-                    "Spark is not configured for this cube. Set up a Spark \
+            SparkTransactionsStatus::Unavailable(reason) => {
+                content = content.push(Column::new().spacing(10).push(p1_regular(
+                    super::unavailable_copy(
+                        reason,
+                        "Spark is not configured for this cube. Set up a Spark \
                              signer to see your payment history here.",
-                ))));
+                    ),
+                )));
                 return content.into();
             }
             SparkTransactionsStatus::Loading => {

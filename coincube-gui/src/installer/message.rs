@@ -32,7 +32,7 @@ pub type CubeSaveResult = Result<
     (
         CubeSettings,
         Option<crate::app::cube_signer::CubeSigner>,
-        Option<std::sync::Arc<crate::app::wallets::SparkBackend>>,
+        crate::app::breez_spark::SparkOutcome,
     ),
     String,
 >;

@@ -118,9 +118,9 @@ pub struct Loader {
     pub cube_encryption_key: Option<Arc<crate::services::connect::crypto::CubeEncryptionKey>>,
     /// The Spark load the unlock started, running beside this Loader's
     /// daemon start (see [`app::breez_spark::SparkStartup`]). The App is
-    /// built once it has settled; it settles to `None` when the Cube has no
-    /// Spark signer or the bridge failed, and panels that depend on Spark
-    /// then show a "Spark unavailable" placeholder. A Retry keeps the same
+    /// built once it has settled; without a backend it settles
+    /// to the reason ([`app::breez_spark::SparkUnavailable`]), which the
+    /// Spark panels then explain. A Retry keeps the same
     /// load; dropping the Loader aborts one still under way.
     pub(crate) spark: app::breez_spark::SparkStartup,
     /// A Vault that finished loading before Spark, waiting for it.
@@ -430,7 +430,7 @@ impl Loader {
                         })
                         || cube_encryption_key.is_none()
                         || cube_signer.is_some()
-                        || !matches!(spark.outcome(), Some(None))
+                        || !matches!(spark.outcome(), Some(Err(_)))
                         || backup.is_some()
                         || wallet_settings.is_none()) =>
             {
@@ -921,7 +921,7 @@ impl Loader {
 
     /// The Vault held for Spark, once Spark has settled.
     pub(crate) fn release_held_for_spark(&mut self) -> Option<Message> {
-        self.spark.outcome()?;
+        let _settled = self.spark.outcome()?;
         self.held_for_spark.0.take()
     }
 
@@ -1308,6 +1308,8 @@ pub async fn load_application(
     .unwrap_or_default();
     // Both last poll fields start with the same value.
     let cache = Cache {
+        // Set in `App::new_inner`.
+        spark_unavailable: Default::default(),
         app_generation: crate::app::cache::AppGeneration::next(),
         unswept_notice: None,
         node_history: crate::app::node_history::Status::default(),
@@ -2947,7 +2949,7 @@ mod tests {
             None,
             cube_settings(),
             None,
-            None,
+            app::breez_spark::SparkStartup::none(),
         )
         .0
     }
@@ -3367,7 +3369,7 @@ mod chain_identity_tests {
                 Some(wallet()),
                 cube(chain),
                 None,
-                None,
+                app::breez_spark::SparkStartup::none(),
             );
             match &loader.step {
                 Step::Error(e) => assert_eq!(e.to_string(), BTCB2_DORMANT_REASON, "{:?}", chain),
@@ -3396,7 +3398,7 @@ mod chain_identity_tests {
             None,
             cube(ChainId::Signet),
             None,
-            None,
+            app::breez_spark::SparkStartup::none(),
         );
         assert!(matches!(&loader.step, Step::Error(e) if matches!(**e, Error::Unexpected(_))));
         // The agreeing case is untouched.
@@ -3409,7 +3411,7 @@ mod chain_identity_tests {
             None,
             cube(ChainId::Signet),
             None,
-            None,
+            app::breez_spark::SparkStartup::none(),
         );
         assert!(matches!(&loader.step, Step::Connecting));
     }
@@ -3485,7 +3487,7 @@ mod chain_identity_tests {
             Some(w.clone()),
             cube(ChainId::Bitcoin),
             None,
-            None,
+            app::breez_spark::SparkStartup::none(),
         );
         let mut stream = into_stream(task).expect("initial task must yield loaded error");
         let first_msg = match stream.next().await {

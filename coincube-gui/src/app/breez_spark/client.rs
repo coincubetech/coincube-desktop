@@ -413,8 +413,8 @@ impl SparkClient {
     ) -> Result<Self, SparkClientError> {
         if config.api_key.is_empty() {
             return Err(SparkClientError::Config(
-                "no Breez API key: set BREEZ_API_KEY, or ship a breez-api-key file \
-                 beside the application"
+                "no Breez API key: check that this computer can reach the COINCUBE API, or \
+                 set BREEZ_API_KEY"
                     .to_string(),
             ));
         }

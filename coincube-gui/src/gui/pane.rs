@@ -347,7 +347,7 @@ impl Pane {
                         signer: std::sync::Arc::new(crate::signer::Signer::new(signer)),
                     };
                     let root = app.datadir().clone();
-                    let (installer, task) = crate::installer::Installer::try_new_for_chain(
+                    let (mut installer, task) = crate::installer::Installer::try_new_for_chain(
                         root.clone(),
                         crate::chain::ChainId::BitcoinBlake2b,
                         crate::installer::UserFlow::ClaimBlake2b {
@@ -363,6 +363,7 @@ impl Pane {
                         app.authenticated_coincube_client(),
                     )
                     .map_err(|error| error.to_string())?;
+                    installer.set_spark_unavailable(app.spark_unavailable());
                     let owner = app.cache().app_generation;
                     Ok((installer, task, owner))
                 })())
