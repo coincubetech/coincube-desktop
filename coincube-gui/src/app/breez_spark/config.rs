@@ -80,8 +80,8 @@ pub struct SparkConfig {
 
 impl SparkConfig {
     /// Build a Spark config for the given bitcoin network. `api_key` is what
-    /// [`super::api_key::resolve`] found; without one it stays empty, which
-    /// the client reports as Spark not being configured.
+    /// [`super::api_key::resolve`] found; without one it stays empty, and
+    /// the client refuses to start.
     ///
     /// Returns `Err` for networks Spark doesn't support (testnet/signet)
     /// so callers can fall back to a disconnected placeholder.

@@ -802,5 +802,12 @@ mod tests {
         assert_eq!(unavailable.0, "✗");
         assert_eq!(unavailable.1, color::RED);
         assert_eq!(unavailable.2, "Unavailable");
+        assert!(unavailable.3.contains("No Spark signer"));
+
+        let no_key = bridge_status_copy(&SparkSettingsStatus::Unavailable(
+            SparkUnavailable::NoApiKey,
+        ));
+        assert_eq!(no_key.2, "Unavailable");
+        assert!(no_key.3.contains("did not serve a Breez API key"));
     }
 }

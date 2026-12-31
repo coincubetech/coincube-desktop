@@ -1603,10 +1603,8 @@ pub enum Message {
         /// The Spark load the unlock started as its own task, so that it
         /// runs beside the Vault's daemon start: the Loader waits for it only
         /// where it builds the App. Settled already for a Cube without a
-        /// Vault, which has no daemon to start. It settles to `None` if the
-        /// Cube has no Spark signer or the bridge failed to spawn or to
-        /// handshake; that is non-fatal, and surfaces as "Spark unavailable"
-        /// in the Spark panels. Dropping it aborts a load still under way.
+        /// Vault, which has no daemon to start. Without a backend it settles
+        /// to the reason; that is non-fatal, and the Spark panels explain it. Dropping it aborts a load still under way.
         spark: app::breez_spark::SparkStartup,
         config: app::Config,
         datadir: CoincubeDirectory,
@@ -5067,8 +5065,7 @@ impl Tab {
                 false,
                 app.authenticated_coincube_client(),
             ) {
-                Ok((mut install, _)) => {
-                    install.set_spark_unavailable(app.spark_unavailable());
+                Ok((install, _)) => {
                     let client = match review {
                         app::local_mcp::Message::ReviewPairedProposal(id) => Some(id.as_str()),
                         _ => None,
@@ -7339,7 +7336,7 @@ impl Tab {
     /// [`app::breez_spark::SparkStartup`]). The load spawns the bridge
     /// subprocess (coincube-spark-bridge) and performs the init handshake
     /// with the Cube's mnemonic. Failures are non-fatal: they are logged and
-    /// settle to `None`, so the Cube opens without Spark and the Spark panels
+    /// settle to the reason, so the Cube opens without Spark and the Spark panels
     /// show a placeholder.
     ///
     /// The task owns its own `Zeroizing` copy of the PIN, for the seed

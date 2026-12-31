@@ -118,9 +118,9 @@ pub struct Loader {
     pub cube_encryption_key: Option<Arc<crate::services::connect::crypto::CubeEncryptionKey>>,
     /// The Spark load the unlock started, running beside this Loader's
     /// daemon start (see [`app::breez_spark::SparkStartup`]). The App is
-    /// built once it has settled; it settles to `None` when the Cube has no
-    /// Spark signer or the bridge failed, and panels that depend on Spark
-    /// then show a "Spark unavailable" placeholder. A Retry keeps the same
+    /// built once it has settled; without a backend it settles
+    /// to the reason ([`app::breez_spark::SparkUnavailable`]), which the
+    /// Spark panels then explain. A Retry keeps the same
     /// load; dropping the Loader aborts one still under way.
     pub(crate) spark: app::breez_spark::SparkStartup,
     /// A Vault that finished loading before Spark, waiting for it.
@@ -921,9 +921,7 @@ impl Loader {
 
     /// The Vault held for Spark, once Spark has settled.
     pub(crate) fn release_held_for_spark(&mut self) -> Option<Message> {
-        if self.spark.outcome().is_none() {
-            return None;
-        }
+        let _settled = self.spark.outcome()?;
         self.held_for_spark.0.take()
     }
 
