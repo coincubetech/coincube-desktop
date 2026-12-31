@@ -33,8 +33,8 @@ pub(crate) fn unavailable_copy(
     use crate::app::breez_spark::SparkUnavailable;
     localized_copy(match reason {
         SparkUnavailable::NoApiKey => {
-            "Spark couldn't start: the app couldn't reach COINCUBE to set it up. Check your \
-             internet connection, then restart the app."
+            "Spark couldn't start: the app couldn't get its setup from COINCUBE. Check your \
+             internet connection, or try again later."
         }
         SparkUnavailable::NoSigner
         | SparkUnavailable::UnsupportedNetwork
@@ -903,7 +903,7 @@ mod unavailable_tests {
 
     #[test]
     fn each_panel_says_why_spark_did_not_start() {
-        const NO_KEY: &str = "Spark couldn't start: the app couldn't reach COINCUBE";
+        const NO_KEY: &str = "Spark couldn't start: the app couldn't get its setup";
         for (panel, menu, not_set_up) in panels() {
             let no_key = shown(panel.as_ref(), &menu, SparkUnavailable::NoApiKey);
             assert!(no_key.contains(NO_KEY), "{:?}", menu);
