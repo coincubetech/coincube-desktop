@@ -65,8 +65,9 @@ dir "C:\Program Files\COINCUBE\bin"                      # coincube.exe + coincu
 ```
 
 Every package also carries `breez-api-key` (macOS: in `Contents/Resources`; Windows: beside
-`coincube.exe`). Its binaries contain no Breez key and read it from that file at run time, so a
-package without it has a Spark wallet that reports "not configured". The release jobs check that
+`coincube.exe`). Its binaries contain no Breez key. At run time they prefer the key the Connect API
+serves and fall back to that file, so a package without it has a Spark wallet that reports
+"not configured" until it has reached the API once. The release jobs check that
 the file is present and holds the key and that no other file contains it
 (`contrib/check_release_key_file.py`). The Linux binaries are built by
 `contrib/release/linux/build.sh` and packaged by `contrib/release/linux/package.sh`; the manual

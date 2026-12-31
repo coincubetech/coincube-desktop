@@ -7,9 +7,10 @@
 //! accompanying standalone workspace.
 //!
 //! Public API:
-//! - [`config::SparkConfig`]: finds the Breez API key at run time
-//!   (`BREEZ_API_KEY`, then a `breez-api-key` file beside the executable,
-//!   then the transitional compile-time value).
+//! - [`config::SparkConfig`]: what the bridge needs to start, and the order
+//!   the Breez API key's sources are tried in.
+//! - [`api_key`]: gathers those sources at each start, fetching the key from
+//!   the Connect API and caching it.
 //! - [`assets::SparkAsset`]: placeholder asset registry — BTC and
 //!   Lightning only for now.
 //! - [`client::SparkClient`]: cloneable subprocess handle, async
@@ -19,6 +20,7 @@
 //!   file, or a signer the caller already holds — builds a
 //!   [`SparkConfig`], and hands the mnemonic to the bridge.
 
+pub mod api_key;
 pub mod assets;
 pub mod client;
 pub mod config;
@@ -82,6 +84,9 @@ pub async fn load_spark_client(
             _ => SparkLoadError::SignerError(e.to_string()),
         })?;
 
+    // Before the mnemonic is extracted: a first start may wait for the API.
+    let api_key = api_key::resolve(datadir).await.map(|(key, _)| key);
+
     // Extract the mnemonic as a Zeroizing<String> so the buffer is
     // scrubbed after the bridge has accepted it.
     let mnemonic: Zeroizing<String> = signer.mnemonic_str();
@@ -100,7 +105,7 @@ pub async fn load_spark_client(
         )));
     }
 
-    let config = SparkConfig::for_network(network, storage_dir)
+    let config = SparkConfig::for_network(network, storage_dir, api_key)
         .map_err(|e| SparkLoadError::Config(e.to_string()))?;
 
     let client = SparkClient::connect(config, mnemonic.as_str())
