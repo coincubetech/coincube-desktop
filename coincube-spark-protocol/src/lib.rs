@@ -1079,20 +1079,14 @@ pub struct ConversionQuote {
     /// about the slippage cap with no adjustment; see [`SwapAmount::Exact`].
     pub amount_in: AssetAmount,
     /// Estimated amount received. The least the conversion will deliver
-    /// depends on the SDK's path (`flashnet.rs` at `a38117d`):
+    /// depends on the SDK's path:
     ///
-    /// - a swap, which is an exact input in both directions (S3b). This is
-    ///   not a floor: the SDK prices an exact input again when it is sent and
-    ///   signs that price less [`Self::max_slippage_bps`] as the minimum. Out
-    ///   of USDB this figure already has the cap taken off the simulated
-    ///   output; out of bitcoin it is the simulated output. The bridge
-    ///   refuses a swap whose price moved against the user by more than the
-    ///   cap since this estimate, so the least it delivers is about this
-    ///   figure less the cap out of USDB, and less twice the cap out of
-    ///   bitcoin;
-    /// - toward a target (a pay-from conversion): this is the simulated
-    ///   output, and the minimum is the target, about this figure less
-    ///   [`Self::max_slippage_bps`].
+    /// - a swap: this is not a floor. The bridge prepares it again just
+    ///   before sending, spending at most [`Self::amount_in`], and refuses a
+    ///   price that moved against the user by more than
+    ///   [`Self::max_slippage_bps`] since this estimate. The SDK then prices
+    ///   it once more and signs that less the cap as the minimum;
+    /// - toward a target (a pay-from conversion): the minimum is the target.
     ///
     /// Below the minimum the conversion fails and is refunded.
     pub amount_out: AssetAmount,

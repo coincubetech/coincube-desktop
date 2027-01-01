@@ -10,18 +10,18 @@
 //!   USDB amount, and the SDK prepares `AmountIn` ([`usdb_request`]).
 //! - **Out of bitcoin** the SDK takes only a USDB target. The sats are turned
 //!   into a target by auto-convert's own sizing ([`fitted_quote`]): a probe
-//!   prices the pool, the target is scaled to the sats and re-prepared until
-//!   the quote fits. The checked prepare then spends exactly the quoted sats
-//!   ([`auto_convert::exact_input`]).
+//!   prices the route, and the target is scaled to the sats and re-prepared
+//!   until the quote fits.
 //!
-//! Both directions are therefore exact inputs at send time, and the SDK
-//! re-prices them then: it simulates the swap again and signs that output
-//! less the slippage cap as the minimum (`resolve_conversion` for `AmountIn`
-//! in `flashnet.rs` at the pin). The cap alone bounds slippage against the
-//! price at send, not against the estimate the user reviewed. So [`execute`]
-//! re-prices the swap just before sending it and refuses one whose price has
-//! moved against the user by more than the cap since the estimate
-//! ([`within_cap`]).
+//! The SDK prices both again when they are sent (`OrchestraTokenConverter::
+//! convert` at the pin). An exact input then buys at that price less the
+//! slippage cap at worst. A target is sized again instead, and at the pin the
+//! SDK puts no limit on the sats it then spends (breez/spark-sdk `bc599918`,
+//! not in a tag yet, adds one). So [`execute`] prepares the swap again just
+//! before sending it, shrinks a target that now costs more than the reviewed
+//! sats ([`re_prepared`]), and refuses a price that has moved against the user
+//! by more than the cap since the estimate ([`within_cap`]). Only a move in
+//! the moment between that prepare and the SDK's own sizing is uncovered.
 //!
 //! Every refusal before the SDK is asked to execute is
 //! [`Refusal::BadRequest`]: nothing was sent. Once `send_payment` is called,
@@ -67,7 +67,8 @@ use coincube_spark_protocol::{
 use tokio::sync::Mutex;
 
 use crate::auto_convert::{
-    self, fitted_quote, AutoConvert, Converter, Limits, SdkConverter, Shortfall, SwapEnd,
+    self, fitted_quote, output_minimum, AutoConvert, Converter, Limits, SdkConverter, Shortfall,
+    SwapEnd,
 };
 use crate::sdk_adapter::USDB_MAINNET_TOKEN_IDENTIFIER;
 
@@ -116,7 +117,7 @@ pub struct UsdbLimits {
 }
 
 /// The SDK calls a swap needs, on top of auto-convert's bitcoin → USDB
-/// quote ([`Converter::quote`], checked and exact-input). The server
+/// quote ([`Converter::quote`], checked). The server
 /// implements it on [`SdkConverter`]; tests use a fake.
 #[async_trait]
 pub trait SwapBackend: Converter<Prepared = PrepareSendPaymentResponse> {
@@ -155,7 +156,7 @@ pub fn usdb_request(
                 from_token_identifier: USDB_MAINNET_TOKEN_IDENTIFIER.to_string(),
             },
             max_slippage_bps: Some(max_slippage_bps),
-            // The SDK default: 30 s to see the converted sats arrive.
+            // The SDK default: 60 s to see the converted sats arrive.
             completion_timeout_secs: None,
         }),
         fee_policy: None,
@@ -240,8 +241,7 @@ pub fn checked_usdb_prepare(
 /// The smallest bitcoin amount auto-convert's sizing can convert when the
 /// pool's minimum input is `min_sats` ([`auto_convert::clears_min_input`]),
 /// about 0.2% above it. A swap reports this as its minimum, and refuses
-/// anything below it, because a quote under the minimum fails in a form the
-/// bridge can't read.
+/// anything below it, since auto-convert's sizing couldn't quote it.
 ///
 /// A binary search: whether a budget clears only grows with the budget, and
 /// twice the minimum plus a few sats always clears. A minimum too large for
@@ -390,7 +390,8 @@ async fn prepare_from_usdb<B: SwapBackend>(
             "The SDK raised this swap above the USDB the Spark wallet holds.".to_string(),
         ));
     }
-    refuse_small_output(estimate.amount_out, limits.min_to_sats, "bitcoin")?;
+    let min_out = output_minimum(limits.min_from_units, limits.min_to_sats);
+    refuse_small_output(estimate.amount_out, min_out, "bitcoin")?;
     let quote = ConversionQuote {
         amount_in: usdb(estimate.amount_in),
         amount_out: bitcoin(estimate.amount_out),
@@ -452,15 +453,18 @@ async fn prepare_from_bitcoin<B: SwapBackend>(
                 "This buys less USDB than the smallest swap the pool delivers.".to_string(),
             ),
             Shortfall::Failed { reason, .. } => Refusal::Sdk(reason),
-            // Only auto-convert's switch cancels; a swap has none.
-            Shortfall::Cancelled => Refusal::Sdk("the swap was cancelled".to_string()),
+            // Sizing sends nothing and has no switch to cancel it.
+            Shortfall::Settling { .. } | Shortfall::Cancelled => {
+                Refusal::Sdk("the swap was cancelled".to_string())
+            }
         })?;
     let estimate = checked_estimate(&quote.prepared, WalletAsset::Bitcoin, max_slippage_bps)
         .map_err(Refusal::Sdk)?;
-    refuse_small_output(estimate.amount_out, limits.min_to_units, "USDB")?;
+    let min_out = output_minimum(limits.min_from_sats, limits.min_to_units);
+    refuse_small_output(estimate.amount_out, min_out, "USDB")?;
     let conversion_quote = ConversionQuote {
-        // Fitted to the sats asked for, so at most that, and exactly what the
-        // send spends.
+        // Fitted to the sats asked for, so at most that. [`execute`] keeps
+        // the send within it.
         amount_in: bitcoin(quote.sats_in),
         amount_out: usdb(estimate.amount_out),
         fee: bitcoin(estimate.fee),
@@ -520,29 +524,43 @@ fn within_cap(reviewed: (u128, u128), fresh: (u128, u128), max_slippage_bps: u32
     Some(fresh_side >= reviewed_side)
 }
 
-/// The price of `swap` now: the input and output of a fresh prepare of the
-/// same conversion.
-async fn current_price<B: SwapBackend>(
+/// Prepares allowed to bring a swap out of bitcoin back within its reviewed
+/// sats before it is sent.
+const REFIT_ROUNDS: usize = 3;
+
+/// `swap` prepared again at the price now, spending at most the reviewed
+/// input.
+///
+/// Out of bitcoin the prepare targets USDB, and the SDK spends whatever that
+/// target costs when it is sent. If the reviewed target now costs more than
+/// the reviewed sats, it is shrunk to fit them: the user gets a little less
+/// USDB, which [`within_cap`] bounds, rather than spending more bitcoin.
+async fn re_prepared<B: SwapBackend>(
     backend: &B,
     swap: &PreparedSwap,
-) -> Result<(u128, u128), String> {
-    let prepared = match swap.from {
-        WalletAsset::Usdb => backend.quote_usdb(swap.amount_in).await?,
-        // Out of bitcoin the SDK takes a USDB target: the reviewed output.
-        // Only the price is compared, so the sats it quotes needn't match.
-        WalletAsset::Bitcoin => backend.quote(swap.amount_out).await?.prepared,
-    };
-    let estimate = checked_estimate(&prepared, swap.from, swap.max_slippage_bps)?;
-    Ok((estimate.amount_in, estimate.amount_out))
+) -> Result<PrepareSendPaymentResponse, String> {
+    if swap.from == WalletAsset::Usdb {
+        return backend.quote_usdb(swap.amount_in).await;
+    }
+    let mut target = swap.prepared.amount;
+    for _ in 0..REFIT_ROUNDS {
+        let quote = backend.quote(target).await?;
+        if quote.sats_in <= swap.amount_in {
+            return Ok(quote.prepared);
+        }
+        target = auto_convert::shrunk_target(target, quote.sats_in, swap.amount_in)
+            .ok_or("the price could not be read")?;
+    }
+    Err("the price keeps moving".to_string())
 }
 
 /// Send a prepared swap. Returns the id of its Activity row and its status.
 ///
-/// Before sending, the swap is re-priced ([`within_cap`]) and its input
-/// checked against a fresh balance read. Either refusal is
-/// [`Refusal::BadRequest`]: nothing was sent. The prepare that is sent is
-/// the reviewed one, so a swap out of bitcoin spends exactly the reviewed
-/// sats.
+/// Before sending, the swap is prepared again at the price now
+/// ([`re_prepared`]), that price is checked against the reviewed one
+/// ([`within_cap`]), and the input against a fresh balance read. Any refusal
+/// is [`Refusal::BadRequest`]: nothing was sent. The new prepare is what is
+/// sent.
 ///
 /// A swap out of USDB holds `auto_convert`'s passes and receives while it is
 /// sent, so the bitcoin it delivers isn't converted back
@@ -558,14 +576,21 @@ pub async fn execute<B: SwapBackend>(
     emit: &(dyn Fn(ProtocolEvent) + Send + Sync),
 ) -> Result<(String, SwapStatus), Refusal> {
     let not_sent = |reason: String| Refusal::BadRequest(format!("{reason} Nothing was sent."));
-    let fresh = current_price(backend, &swap).await.map_err(|e| {
+    let unpriced = |e: String| {
         not_sent(format!(
             "Could not check the price again before swapping: {e}."
         ))
-    })?;
+    };
+    let fresh = re_prepared(backend, &swap).await.map_err(unpriced)?;
+    let estimate = checked_estimate(&fresh, swap.from, swap.max_slippage_bps).map_err(unpriced)?;
+    if estimate.amount_in > swap.amount_in {
+        return Err(not_sent(
+            "This swap would now convert more than the estimate. Get a new estimate.".to_string(),
+        ));
+    }
     match within_cap(
         (swap.amount_in, swap.amount_out),
-        fresh,
+        (estimate.amount_in, estimate.amount_out),
         swap.max_slippage_bps,
     ) {
         Some(true) => {}
@@ -605,7 +630,7 @@ pub async fn execute<B: SwapBackend>(
             ))
         })?;
     }
-    let sent = backend.execute(swap.prepared).await;
+    let sent = backend.execute(fresh).await;
     if let Some(auto_convert) = guard {
         let end = match &sent {
             // A self-transfer answers with the receive that delivered it.
@@ -667,13 +692,12 @@ fn protocol_status(status: &ConversionStatus) -> SwapStatus {
 /// A payment's conversion status, never reported done before the SDK says
 /// so.
 ///
-/// From the payment's `conversion_details` when it has them. A
-/// self-transfer has none at the pin: only a conversion for an ongoing
-/// payment (`sdk/payments/conversion.rs`) and Stable Balance write the
-/// metadata they come from (`persist/sqlite.rs`). So the row's own AMM
-/// `conversion_info`, written by `update_payment_conversion_info` in
-/// `flashnet.rs`, is next. A cross-chain provider's status is not a
-/// conversion status here. Without either it is `Pending`.
+/// From the payment's `conversion_details` when it has them. A swap's row has
+/// them once its two legs are linked (`link_self_transfer` in
+/// `token_conversion/legs.rs` at the pin); rows converted before SDK 0.30.0
+/// never do. So the row's own AMM `conversion_info` is next, which the SDK
+/// also uses for conversions through Orchestra. A cross-chain provider's
+/// status is not a conversion status here. Without either it is `Pending`.
 ///
 /// `Completed` also needs the payment itself to be completed: until then it
 /// is `Pending`, and on a payment that failed (a transfer the wallet never
@@ -706,8 +730,8 @@ fn side_asset(side: &ConversionSide) -> Option<WalletAsset> {
 
 /// Both sides of the BTC ⇄ USDB AMM step in `details`, if there is one.
 /// The SDK builds steps only for payments with `conversion_details`
-/// (`enrich_payment_conversions` at the pin), so a self-transfer's row has
-/// none.
+/// (`enrich_payment_conversions` at the pin), so a self-transfer made before
+/// SDK 0.30.0 has none.
 fn amm_amounts(details: &ConversionDetails) -> Option<ConversionAmounts> {
     details.conversions.iter().find_map(|step| {
         if step.provider != ConversionProvider::Amm {
@@ -734,7 +758,7 @@ fn amm_amounts(details: &ConversionDetails) -> Option<ConversionAmounts> {
 /// own (a swap's or auto-convert's row, or a refund), or SDK
 /// `conversion_details` that aren't a cross-chain provider's alone (a send
 /// funded by a conversion). The status is [`swap_status`]. The amounts come
-/// only from an SDK BTC ⇄ USDB step; none are made up, so a swap's row
+/// only from an SDK BTC ⇄ USDB step; none are made up, so a row without one
 /// reports `None` and Activity shows the row's own amount.
 pub fn conversion_summary(payment: &Payment) -> Option<PaymentConversionSummary> {
     let row_info = row_conversion_info(payment.details.as_ref());
@@ -939,8 +963,8 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use breez_sdk_spark::{
-        Conversion, ConversionAsset, ConversionChain, FeePolicy, PaymentMethod, PaymentType,
-        TokenMetadata, TokenTransactionType,
+        Conversion, ConversionAsset, ConversionChain, FeePolicy, PaymentMethod,
+        PaymentTokenMetadata, PaymentType, TokenTransactionType,
     };
     use coincube_spark_protocol::{AutoConvertBreaker, AutoConvertState};
 
@@ -1033,6 +1057,12 @@ mod tests {
             *self.sats_per_usdb.lock().unwrap() = sats_per_usdb;
         }
 
+        /// What `usdb_target` costs now, padded by the cap.
+        fn sats_for(&self, usdb_target: u128) -> u128 {
+            let base = (usdb_target * self.price()).div_ceil(ONE_USDB);
+            base + (base * u128::from(CAP)).div_ceil(10_000)
+        }
+
         fn quote_failure(&self) -> Result<(), String> {
             match self.fail_quote.lock().unwrap().take() {
                 Some(reason) => Err(reason),
@@ -1060,9 +1090,8 @@ mod tests {
         ) -> Result<auto_convert::Quote<Self::Prepared>, String> {
             self.record(Call::Quote(usdb_target));
             self.quote_failure()?;
-            let base = (usdb_target * self.price()).div_ceil(ONE_USDB);
-            let sats_in = base + (base * u128::from(CAP)).div_ceil(10_000);
-            let mut prepared = PrepareSendPaymentResponse {
+            let sats_in = self.sats_for(usdb_target);
+            let prepared = PrepareSendPaymentResponse {
                 payment_method: SendPaymentMethod::SparkAddress {
                     address: OWN.to_string(),
                     fee: 0,
@@ -1081,9 +1110,8 @@ mod tests {
                 }),
                 fee_policy: FeePolicy::FeesExcluded,
             };
-            // What `SdkConverter::quote` hands back: checked, exact input.
+            // What `SdkConverter::quote` hands back: checked, not altered.
             let sats_in = auto_convert::checked_sats_in_at(&prepared, OWN, CAP)?;
-            auto_convert::exact_input(&mut prepared);
             Ok(auto_convert::Quote { sats_in, prepared })
         }
 
@@ -1134,7 +1162,13 @@ mod tests {
 
         async fn execute(&self, prepared: PrepareSendPaymentResponse) -> Result<Payment, String> {
             let estimate = prepared.conversion_estimate.expect("a conversion");
-            self.record(Call::Execute(estimate.amount_in));
+            // Out of bitcoin the SDK sizes the input again for the prepared
+            // amount, whatever the estimate said (`uses_amount_in`).
+            let spends = match estimate.options.conversion_type {
+                ConversionType::FromBitcoin => self.sats_for(prepared.amount),
+                ConversionType::ToBitcoin { .. } => estimate.amount_in,
+            };
+            self.record(Call::Execute(spends));
             let reports = self.reports_during_send.lock().unwrap().take();
             if let Some((auto_convert, receipts)) = reports {
                 for receipt in &receipts {
@@ -1193,8 +1227,8 @@ mod tests {
         .expect("an orchestra conversion")
     }
 
-    fn usdb_metadata() -> TokenMetadata {
-        TokenMetadata {
+    fn usdb_metadata() -> PaymentTokenMetadata {
+        PaymentTokenMetadata {
             identifier: USDB_MAINNET_TOKEN_IDENTIFIER.to_string(),
             issuer_public_key: "02issuer".to_string(),
             name: "USDB".to_string(),
@@ -1554,7 +1588,10 @@ mod tests {
     #[tokio::test]
     async fn a_usdb_quote_below_the_minimum_output_is_refused() {
         let mut fake = FakeSdk::new();
-        fake.usdb_limits.min_to_sats = Some(10_000);
+        fake.usdb_limits = UsdbLimits {
+            min_from_units: None,
+            min_to_sats: Some(10_000),
+        };
         let refusal = prepare(&fake, exact(WalletAsset::Usdb, 10 * ONE_USDB), CAP)
             .await
             .err()
@@ -1566,8 +1603,7 @@ mod tests {
     // ---- prepare: out of bitcoin ----
 
     /// The sats are turned into a USDB target: a probe prices the pool, then
-    /// the scaled target is re-prepared until it fits the sats. What is held
-    /// spends exactly the quoted sats.
+    /// the scaled target is re-prepared until it fits the sats.
     #[tokio::test]
     async fn a_bitcoin_swap_derives_a_usdb_target_then_re_prepares_it() {
         let fake = FakeSdk::new();
@@ -1598,8 +1634,10 @@ mod tests {
         assert_eq!(quote.max_slippage_bps, 50);
         assert_eq!(quote.amount_adjustment, None);
         assert_eq!(swap.amount_in, quote.amount_in.amount);
-        // Exact input: the prepared amount is the estimate's output.
-        assert_eq!(swap.prepared.amount, quote.amount_out.amount);
+        // The prepare is held as the SDK returned it, for the target. Raising
+        // it to the estimate's output would make the send spend more.
+        assert_eq!(swap.prepared.amount, target);
+        assert!(fake.sats_for(quote.amount_out.amount) > typed);
         assert_eq!(
             limits,
             ConversionLimits {
@@ -1727,29 +1765,70 @@ mod tests {
         );
     }
 
-    /// Out of bitcoin the reviewed prepare is what is sent, so exactly the
-    /// reviewed sats are spent even if the re-price quotes others.
+    /// Out of bitcoin the SDK spends what the USDB target costs when it is
+    /// sent. When that rose since the estimate, the target is shrunk, so the
+    /// send never spends more than the reviewed sats.
     #[tokio::test]
-    async fn a_bitcoin_swap_spends_exactly_the_reviewed_sats() {
+    async fn a_bitcoin_swap_never_spends_more_than_the_reviewed_sats() {
+        for (price, shrunk) in [(1_000, false), (1_002, true), (1_004, true), (990, false)] {
+            let fake = FakeSdk::new();
+            let Prepared { swap, quote, .. } =
+                prepared(&fake, exact(WalletAsset::Bitcoin, 100_000)).await;
+            let target = swap.prepared.amount;
+            fake.set_price(price);
+            if shrunk {
+                assert!(fake.sats_for(target) > quote.amount_in.amount);
+            }
+            fake.calls.lock().unwrap().clear();
+            assert_eq!(
+                execute(&fake, swap, None, &|_| {}).await,
+                Ok(("recv-1".to_string(), SwapStatus::Completed))
+            );
+            let calls = fake.calls();
+            assert_eq!(calls[0], Call::Quote(target));
+            assert_eq!(calls.len(), if shrunk { 4 } else { 3 }, "{calls:?}");
+            let Some(Call::Execute(spent)) = calls.last() else {
+                panic!("not sent: {calls:?}");
+            };
+            assert!(*spent <= quote.amount_in.amount, "{price}: spent {spent}");
+            // Shrunk no further than it has to be.
+            assert!(*spent >= quote.amount_in.amount * 985 / 1_000, "{spent}");
+        }
+    }
+
+    /// Selling every sat still goes through after a small move, which would
+    /// otherwise cost more than the wallet holds.
+    #[tokio::test]
+    async fn swapping_all_bitcoin_survives_a_small_price_move() {
         let fake = FakeSdk::new();
-        let Prepared { swap, quote, .. } =
-            prepared(&fake, exact(WalletAsset::Bitcoin, 100_000)).await;
-        let target = swap.amount_out;
-        // Cheaper bitcoin by 0.2%: within the cap.
-        fake.set_price(1_002);
-        fake.calls.lock().unwrap().clear();
-        assert_eq!(
-            execute(&fake, swap, None, &|_| {}).await,
-            Ok(("recv-1".to_string(), SwapStatus::Completed))
-        );
-        assert_eq!(
-            fake.calls(),
-            vec![
-                Call::Quote(target),
-                Call::Balances,
-                Call::Execute(quote.amount_in.amount)
-            ]
-        );
+        let max = SwapAmount::Max {
+            from: WalletAsset::Bitcoin,
+        };
+        let Prepared { swap, .. } = prepared(&fake, max).await;
+        fake.set_price(1_003);
+        assert!(fake.sats_for(swap.prepared.amount) > 200_000);
+        assert!(execute(&fake, swap, None, &|_| {}).await.is_ok());
+    }
+
+    /// Orchestra states a minimum for both sides but enforces the input's, so
+    /// a swap at the minimum the form shows is not refused for its output.
+    #[tokio::test]
+    async fn a_swap_at_the_stated_input_minimum_is_accepted() {
+        let mut fake = FakeSdk::new();
+        fake.btc_limits = Limits {
+            min_from_sats: Some(1_000),
+            min_to_units: Some(ONE_USDB),
+        };
+        fake.usdb_limits = UsdbLimits {
+            min_from_units: Some(ONE_USDB),
+            min_to_sats: Some(1_000),
+        };
+        for amount in [
+            exact(WalletAsset::Bitcoin, least_bitcoin_input(1_000)),
+            exact(WalletAsset::Usdb, ONE_USDB),
+        ] {
+            prepared(&fake, amount).await;
+        }
     }
 
     /// A price that moved against the user by more than the cap since the
@@ -1910,7 +1989,7 @@ mod tests {
     }
 
     /// The SDK can answer an error after the pool ran a USDB swap
-    /// (`flashnet.rs` at the pin), with the swap's bitcoin reported as an
+    /// with the swap's bitcoin reported as an
     /// ordinary receive either while it was sent or after the error. Neither
     /// is auto-converted.
     #[tokio::test]

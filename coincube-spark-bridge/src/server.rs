@@ -21,16 +21,17 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use breez_sdk_spark::{
-    AmountAdjustmentReason, CheckLightningAddressRequest, ClaimDeferredReason, ClaimDepositOutcome,
-    ClaimDepositRequest, ConversionEstimate, ConversionOptions, ConversionType,
-    CrossChainAddressDetails, CrossChainAddressFamily, CrossChainRouteFilter, CrossChainRoutePair,
-    EventListener, GetInfoRequest, GetInfoResponse, InputType,
-    LightningAddressInfo as SdkLightningAddressInfo, ListPaymentsRequest,
-    ListUnclaimedDepositsRequest, LnurlPayRequest, MaxFee, MaxOnchainFee, OnchainConfirmationSpeed,
-    PaymentDetails, PaymentRequest, PaymentStatus, PrepareLnurlPayRequest, PrepareLnurlPayResponse,
-    PrepareSendPaymentRequest, PrepareSendPaymentResponse, ReceivePaymentMethod,
-    ReceivePaymentRequest, RegisterLightningAddressRequest, SdkEvent, SendOnchainFeeQuote,
-    SendPaymentMethod, SendPaymentOptions, SendPaymentRequest, SparkAsset, TokenBalance,
+    AmountAdjustmentReason, Bolt11InvoiceDescription, CheckLightningAddressRequest,
+    ClaimDeferredReason, ClaimDepositOutcome, ClaimDepositRequest, ConversionEstimate,
+    ConversionOptions, ConversionType, CrossChainAddressDetails, CrossChainAddressFamily,
+    CrossChainAmount, CrossChainRouteFilter, CrossChainRoutePair, EventListener, GetInfoRequest,
+    GetInfoResponse, InputType, LightningAddressInfo as SdkLightningAddressInfo,
+    ListPaymentsRequest, ListUnclaimedDepositsRequest, LnurlPayRequest, MaxFee, MaxOnchainFee,
+    OnchainConfirmationSpeed, PaymentDetails, PaymentRequest, PaymentStatus,
+    PrepareLnurlPayRequest, PrepareLnurlPayResponse, PrepareSendPaymentRequest,
+    PrepareSendPaymentResponse, ReceivePaymentMethod, ReceivePaymentRequest,
+    RegisterLightningAddressRequest, SdkEvent, SendOnchainFeeQuote, SendPaymentMethod,
+    SendPaymentOptions, SendPaymentRequest, SparkAsset, TokenBalance,
 };
 use coincube_spark_protocol::{
     AmountAdjustment, AssetAmount, AutoConvertState, CheckLightningAddressAvailableOk,
@@ -1077,7 +1078,7 @@ fn usdb_to_bitcoin_conversion() -> ConversionOptions {
         },
         // The cap the gui shows, on every conversion the bridge asks for.
         max_slippage_bps: Some(CONVERSION_MAX_SLIPPAGE_BPS),
-        // SDK default: 30 s to see the converted sats.
+        // SDK default: 60 s to see the converted sats.
         completion_timeout_secs: None,
     }
 }
@@ -2039,11 +2040,28 @@ fn fee_and_method(
     }
 }
 
-fn family_str(family: CrossChainAddressFamily) -> &'static str {
+/// The wire name of a family Desktop sends to, or `None` for one it doesn't.
+///
+/// The SDK also recognises XRP and Zcash addresses (0.29.0). Neither is
+/// offered: the gui has no confirmation for those chains, and an exchange's
+/// XRP address usually needs a destination tag, which the SDK doesn't carry;
+/// a payment without it can be lost.
+fn family_str(family: CrossChainAddressFamily) -> Option<&'static str> {
     match family {
-        CrossChainAddressFamily::Evm => "evm",
-        CrossChainAddressFamily::Solana => "solana",
-        CrossChainAddressFamily::Tron => "tron",
+        CrossChainAddressFamily::Evm => Some("evm"),
+        CrossChainAddressFamily::Solana => Some("solana"),
+        CrossChainAddressFamily::Tron => Some("tron"),
+        CrossChainAddressFamily::Xrp | CrossChainAddressFamily::Zcash => None,
+    }
+}
+
+/// The amount a payment link asks for, in the asset's base units. `None` for
+/// a decimal one (Solana Pay and Tron links since 0.32.0): its scale depends
+/// on the asset, which isn't known here. Nothing is sent by this figure.
+fn base_units(amount: Option<&CrossChainAmount>) -> Option<u128> {
+    match amount? {
+        CrossChainAmount::BaseUnits { amount } => Some(*amount),
+        CrossChainAmount::Decimal { .. } => None,
     }
 }
 
@@ -2080,7 +2098,9 @@ fn details_from_protocol(
         address_family: family_from_str(&destination.family)?,
         contract_address: destination.contract_address.clone(),
         chain_id: destination.chain_id,
-        amount: destination.amount,
+        amount: destination
+            .amount
+            .map(|amount| CrossChainAmount::BaseUnits { amount }),
     })
 }
 
@@ -2124,7 +2144,10 @@ async fn handle_get_cross_chain_routes(
     // Not a cross-chain address — an ordinary BOLT11/Spark/on-chain
     // destination. Not an error: this is exactly how the Send panel decides
     // which flow to run, so it must be able to ask about any input.
-    let Some(details) = parse_cross_chain_input(&sdk, &params.input).await else {
+    let parsed = parse_cross_chain_input(&sdk, &params.input)
+        .await
+        .and_then(|details| Some((family_str(details.address_family)?, details)));
+    let Some((family, details)) = parsed else {
         return Response::ok(
             id,
             OkPayload::GetCrossChainRoutes(coincube_spark_protocol::CrossChainRoutesOk {
@@ -2136,10 +2159,10 @@ async fn handle_get_cross_chain_routes(
 
     let address = coincube_spark_protocol::CrossChainAddress {
         address: details.address.clone(),
-        family: family_str(details.address_family).to_string(),
+        family: family.to_string(),
         contract_address: details.contract_address.clone(),
         chain_id: details.chain_id,
-        amount: details.amount,
+        amount: base_units(details.amount.as_ref()),
     };
 
     // Unset delivery method: routes paid from the Spark balance, the only
@@ -2695,7 +2718,9 @@ async fn handle_receive_bolt11(
 
     let request = ReceivePaymentRequest {
         payment_method: ReceivePaymentMethod::Bolt11Invoice {
-            description: params.description,
+            description: Bolt11InvoiceDescription::Memo {
+                memo: params.description,
+            },
             amount_sats: params.amount_sat,
             expiry_secs: params.expiry_secs,
             payment_hash: None,
@@ -3157,9 +3182,10 @@ async fn handle_claim_deposit(
             onchain: MaxOnchainFee::NetworkRecommended {
                 leeway_sat_per_vbyte: 5,
             },
-            // 0.27.0: an optional share of the deposit on top. None keeps the
-            // ceiling what it was: on-chain only.
+            // An optional share of the deposit (0.27.0) or fixed amount
+            // (0.32.0) on top. None keeps the ceiling on-chain only.
             proportional_ppm: None,
+            fixed_sats: None,
         }),
     };
 
@@ -4591,6 +4617,7 @@ mod cross_chain_tests {
             contract_address: Some("0xabc".to_string()),
             decimals: 6,
             exact_out_eligible: true,
+            requested_amount: None,
             accepted_assets: sources
                 .into_iter()
                 .map(|asset| breez_sdk_spark::CrossChainAcceptedAsset {
@@ -4749,9 +4776,12 @@ mod cross_chain_tests {
     fn address_families_map_to_stable_wire_strings() {
         // The gui branches on these strings and shows them to the user; they
         // are wire contract, not debug output.
-        assert_eq!(family_str(CrossChainAddressFamily::Evm), "evm");
-        assert_eq!(family_str(CrossChainAddressFamily::Solana), "solana");
-        assert_eq!(family_str(CrossChainAddressFamily::Tron), "tron");
+        assert_eq!(family_str(CrossChainAddressFamily::Evm), Some("evm"));
+        assert_eq!(family_str(CrossChainAddressFamily::Solana), Some("solana"));
+        assert_eq!(family_str(CrossChainAddressFamily::Tron), Some("tron"));
+        // Recognised by the SDK, not offered by Desktop.
+        assert_eq!(family_str(CrossChainAddressFamily::Xrp), None);
+        assert_eq!(family_str(CrossChainAddressFamily::Zcash), None);
     }
 
     #[test]
@@ -4808,7 +4838,7 @@ mod cross_chain_tests {
             CrossChainAddressFamily::Solana,
             CrossChainAddressFamily::Tron,
         ] {
-            assert_eq!(family_from_str(family_str(family)), Some(family));
+            assert_eq!(family_str(family).and_then(family_from_str), Some(family));
         }
     }
 
@@ -5663,7 +5693,7 @@ mod auto_convert_handler_tests {
         let mut usdb = received("usdb", 12_500_000);
         usdb.method = breez_sdk_spark::PaymentMethod::Token;
         usdb.details = Some(PaymentDetails::Token {
-            metadata: breez_sdk_spark::TokenMetadata {
+            metadata: breez_sdk_spark::PaymentTokenMetadata {
                 identifier: crate::sdk_adapter::USDB_MAINNET_TOKEN_IDENTIFIER.to_string(),
                 issuer_public_key: "02issuer".to_string(),
                 name: "USDB".to_string(),
@@ -5851,8 +5881,8 @@ mod auto_convert_handler_tests {
 mod payment_summary_tests {
     use breez_sdk_spark::{
         ConversionInfo, ConversionPurpose, ConversionStatus, Payment, PaymentDetails,
-        PaymentMethod, PaymentStatus, PaymentType, SparkHtlcDetails, SparkHtlcStatus,
-        TokenMetadata,
+        PaymentMethod, PaymentStatus, PaymentTokenMetadata, PaymentType, SparkHtlcDetails,
+        SparkHtlcStatus,
     };
 
     use super::payment_to_summary;
@@ -5878,8 +5908,8 @@ mod payment_summary_tests {
         }
     }
 
-    fn token_metadata(ticker: &str, decimals: u32) -> TokenMetadata {
-        TokenMetadata {
+    fn token_metadata(ticker: &str, decimals: u32) -> PaymentTokenMetadata {
+        PaymentTokenMetadata {
             identifier: format!("btkn1{ticker}"),
             issuer_public_key: "02issuer".to_string(),
             name: ticker.to_string(),
@@ -6111,6 +6141,7 @@ mod usdb_balance_tests {
                 decimals,
                 max_supply: u128::MAX,
                 is_freezable: false,
+                extra_metadata: None,
             },
         }
     }
