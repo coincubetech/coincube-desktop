@@ -704,6 +704,16 @@ fn a_spark_payment_whose_conversion_is_settling_offers_no_retry() {
     assert!(view.contains(text));
     assert!(!view.contains("Try again"));
     assert!(view.contains("Pay from another wallet"));
+
+    // In Spanish too, where the message is translated only when shown.
+    use coincube_ui::locale::{notice, render_in, Language};
+    render_in(Language::Spanish, || {
+        let spanish = notice(text.into());
+        assert_ne!(spanish, text);
+        let view = inspect(p.spark_pay_action_body("synthetic", "invoice", Some(10000), None));
+        assert!(view.contains(&spanish));
+        assert!(!view.contains(text));
+    });
 }
 
 #[test]

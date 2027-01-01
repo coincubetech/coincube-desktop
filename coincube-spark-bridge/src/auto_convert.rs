@@ -815,6 +815,9 @@ pub(crate) async fn fitted_quote<C: Converter>(
     let mut best: Option<(u128, Quote<C::Prepared>)> = None;
     // The smallest target known to cost more than the budget.
     let mut too_dear: Option<u128> = None;
+    // A target refused as below the minimum. Rounding down to a cent can put
+    // it there when the next cent still fits the budget, so that is tried.
+    let mut too_small: Option<u128> = None;
     for _ in 0..SIZING_ROUNDS {
         if target == 0 || min_out.is_some_and(|min| target < min) {
             return best.map(|(_, quote)| quote).ok_or(Shortfall::TooSmall);
@@ -823,7 +826,15 @@ pub(crate) async fn fitted_quote<C: Converter>(
             Ok(quote) => quote,
             // A closer fit isn't worth failing over.
             Err(_) if best.is_some() => break,
-            Err(reason) if reason.contains(BELOW_MINIMUM) => return Err(Shortfall::TooSmall),
+            Err(reason) if reason.contains(BELOW_MINIMUM) => {
+                let next = target + USDB_CENT_UNITS;
+                if too_small.is_some() || too_dear.is_some_and(|limit| next >= limit) {
+                    return Err(Shortfall::TooSmall);
+                }
+                too_small = Some(target);
+                target = next;
+                continue;
+            }
             Err(reason) => return Err(not_sent(reason)),
         };
         let sats_in = quote.sats_in;
@@ -847,7 +858,14 @@ pub(crate) async fn fitted_quote<C: Converter>(
         if best.as_ref().is_some_and(|(fit, _)| next <= *fit) {
             break;
         }
+        // Nothing between what is too small and what costs too much.
+        if best.is_none() && too_small.is_some_and(|limit| next <= limit) {
+            return Err(Shortfall::TooSmall);
+        }
         target = next;
+    }
+    if best.is_none() && too_small.is_some() {
+        return Err(Shortfall::TooSmall);
     }
     best.map(|(_, quote)| quote).ok_or_else(|| {
         not_sent(format!(
@@ -2446,6 +2464,33 @@ mod tests {
         }
         assert!(waited >= 6, "2,000-2,005 always wait");
         assert!(converted > 0, "{waited} waited");
+    }
+
+    /// With the one-cent fee floor, 1,007 sats are first sized at a target
+    /// costing 995, under the 1,000 minimum. The next cent costs 1,005 and
+    /// fits, so it converts. At 1,004 that cent costs too much, so it waits.
+    #[tokio::test]
+    async fn a_target_rounded_under_the_minimum_tries_the_next_cent() {
+        for (budget, spends) in [(1_007u64, Some(1_005)), (1_004, None)] {
+            let dir = TempDir::new();
+            let ac = Mutex::new(enabled(&dir));
+            let mut pool = FakePool::new(100_000);
+            pool.fee_floor_units = 10_000;
+            pool.refuse_below_min_input = true;
+
+            process(&ac, Some(&pool), &[receipt("a", budget)]).await;
+            let spent: Vec<_> = pool.sends().iter().map(|t| pool.sats_for(*t)).collect();
+            assert_eq!(
+                spent,
+                Vec::from_iter(spends),
+                "{budget}: {:?}",
+                pool.calls()
+            );
+            let ac = ac.lock().await;
+            assert_eq!(ac.failures.consecutive, 0, "{budget}");
+            let waits = if spends.is_some() { 0 } else { budget };
+            assert_eq!(ac.saved.pending_sats, waits, "{budget}");
+        }
     }
 
     /// A probe refused at every size is one ordinary failure, after a bounded

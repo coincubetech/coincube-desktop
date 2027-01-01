@@ -3777,7 +3777,7 @@ impl P2PPanel {
                 // Another try could convert more USDB, so none is offered.
                 let settling = coincube_spark_protocol::is_conversion_still_settling(msg);
                 let text = if settling {
-                    msg.clone()
+                    coincube_ui::locale::notice(msg.clone())
                 } else {
                     format!("Spark payment failed: {}", msg)
                 };

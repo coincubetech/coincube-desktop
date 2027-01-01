@@ -1326,6 +1326,21 @@ mod tests {
         }
     }
 
+    /// The warning that another transfer could convert more USDB is read in
+    /// Spanish too, both sentences of it.
+    #[test]
+    fn a_settling_transfer_warns_in_spanish() {
+        use crate::app::view::global_home::TransferError;
+        use coincube_ui::locale::{notice, render_in, Language};
+        let line = report_transfer(&TransferError::ConversionSettling);
+        assert_eq!(
+            render_in(Language::Spanish, || notice(line)),
+            format!(
+                "No se envió tu transferencia — Es posible que tu USDB aún se esté convirtiendo a bitcoin. Revisa Actividad antes de transferir de nuevo, porque otra transferencia ahora podría convertir más USDB. (Ref.: {CC_XFER_BROADCAST})"
+            )
+        );
+    }
+
     /// A spent Spark handle needs "go back", not "try again" — pressing a
     /// retry re-submits a handle the backend has already consumed.
     #[test]
