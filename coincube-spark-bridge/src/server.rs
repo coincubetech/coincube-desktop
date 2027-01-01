@@ -220,7 +220,14 @@ struct ServerState {
     /// The wallet's own Spark address, the destination of every
     /// auto-convert self-transfer. Read from the SDK once.
     own_spark_address: Arc<OnceCell<String>>,
+    /// When a payment last ended with its USDB possibly still converting.
+    /// The conversion is listed only from the next sync, so sends funded
+    /// from USDB wait out [`USDB_LISTED_AFTER`] first.
+    usdb_converting_at: std::sync::Mutex<Option<Instant>>,
 }
+
+/// Longer than the SDK's sync interval (60 s), with room for the sync itself.
+const USDB_LISTED_AFTER: Duration = Duration::from_secs(150);
 
 impl ServerState {
     fn new(event_tx: tokio::sync::mpsc::UnboundedSender<Frame>) -> Self {
@@ -236,6 +243,7 @@ impl ServerState {
             auto_convert: std::sync::OnceLock::new(),
             wake_auto_convert: std::sync::OnceLock::new(),
             own_spark_address: Arc::new(OnceCell::new()),
+            usdb_converting_at: std::sync::Mutex::new(None),
         }
     }
 }
@@ -504,7 +512,18 @@ impl EventListener for BridgeEventListener {
         let protocol_event = match event {
             SdkEvent::Synced => {
                 let _ = self.wake_swap_status.send(());
+                // Receives waiting for a conversion to end: look again.
+                if self.auto_convert.lock().await.has_unchecked() {
+                    let _ = self.wake_auto_convert.send(());
+                }
                 Some(ProtocolEvent::Synced)
+            }
+            // 0.32.0: the delivery of the wallet's own swap or auto-convert
+            // reports as an ordinary incoming payment. Nobody paid the user,
+            // so it only refreshes lists: as a receive it would complete the
+            // Receive screen or a deposit claim Home is waiting on.
+            SdkEvent::PaymentSucceeded { payment } if swap::is_self_transfer(&payment) => {
+                Some(ProtocolEvent::PaymentUpdated { id: payment.id })
             }
             SdkEvent::PaymentSucceeded { payment } => {
                 if let Some(receipt) = auto_convert::eligible_receive(&payment) {
@@ -1872,6 +1891,9 @@ fn route_accepts_btc(route: &CrossChainRoutePair) -> bool {
 /// offers BTC-funded routes this is always true today, but it's computed rather
 /// than hardcoded so that adding token sources later can't silently start
 /// telling the gui a token send is safe to retry.
+///
+/// A send topped up from USDB isn't safe either, whatever its route: the
+/// retry would convert the top-up again ([`handle_prepare_cross_chain`]).
 fn route_is_retry_safe(route: &CrossChainRoutePair) -> bool {
     route_accepts_btc(route)
 }
@@ -2334,7 +2356,7 @@ async fn handle_prepare_cross_chain(
                 fee_amount: *fee_amount,
                 source_transfer_fee_sats: fee_sat,
                 expires_at: expires_at.clone(),
-                retry_safe,
+                retry_safe: retry_safe && prepare.conversion_estimate.is_none(),
             };
 
             // Same pending map as a regular prepare, so `send_payment` routes
@@ -2500,8 +2522,9 @@ async fn handle_send_payment(
     // failure: the provider derives its BTC-leg `TransferId` from this prepare's
     // swap id, so re-sending the identical quote dedups at the Spark protocol
     // level instead of paying a second time (see `derive_btc_leg_transfer_id` in
-    // the SDK). A regular send has no such retry path, and a success consumes
-    // the handle either way. The `PREPARE_TTL` sweep evicts a retained-but-
+    // the SDK). Not one topped up from USDB: nothing dedups the top-up, so a
+    // re-send would convert it again. A regular send has no such retry path,
+    // and a success consumes the handle either way. The `PREPARE_TTL` sweep evicts a retained-but-
     // abandoned prepare after five minutes.
     let peeked = {
         let guard = state.pending_prepares.lock().await;
@@ -2531,9 +2554,13 @@ async fn handle_send_payment(
     };
 
     if let Some(prepare) = peeked {
-        let retain_on_failure =
-            prepare.token_identifier.is_some() || prepare.conversion_estimate.is_some();
-        let response = execute_regular_send(id, sdk, prepare, params.idempotency_key).await;
+        let retain_on_failure = resendable_after_failure(&prepare);
+        let response =
+            match usdb_send_refusal(&state, &sdk, prepare.conversion_estimate.as_ref()).await {
+                Some(reason) => Response::err(id, ErrorKind::BadRequest, reason),
+                None => execute_regular_send(id, sdk, prepare, params.idempotency_key).await,
+            };
+        note_usdb_converting(&state, &response);
         let succeeded = matches!(
             &response.result,
             coincube_spark_protocol::ResponseResult::Ok(_)
@@ -2546,10 +2573,107 @@ async fn handle_send_payment(
 
     if let Some((_inserted_at, prepare)) = state.pending_lnurl_prepares.lock().await.remove(&handle)
     {
-        return execute_lnurl_send(id, sdk, prepare, params.idempotency_key).await;
+        if let Some(reason) =
+            usdb_send_refusal(&state, &sdk, prepare.conversion_estimate.as_ref()).await
+        {
+            return Response::err(id, ErrorKind::BadRequest, reason);
+        }
+        let response = execute_lnurl_send(id, sdk, prepare, params.idempotency_key).await;
+        note_usdb_converting(&state, &response);
+        return response;
     }
 
     missing_send_prepare(id, &handle)
+}
+
+/// Whether a failed send may be sent again under the same handle: a
+/// cross-chain send whose provider quote dedups it, and no USDB top-up.
+fn resendable_after_failure(prepare: &PrepareSendPaymentResponse) -> bool {
+    matches!(
+        prepare.payment_method,
+        SendPaymentMethod::CrossChainAddress { .. }
+    ) && prepare.conversion_estimate.is_none()
+}
+
+/// Remember a payment that ended with its USDB possibly still converting.
+fn note_usdb_converting(state: &ServerState, response: &Response) {
+    if let coincube_spark_protocol::ResponseResult::Err(error) = &response.result {
+        // `Sdk` only: a refusal to send converted nothing itself.
+        if error.kind == ErrorKind::Sdk
+            && coincube_spark_protocol::is_conversion_still_settling(&error.message)
+        {
+            *state
+                .usdb_converting_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+}
+
+/// Whether USDB was just sent into a conversion that may not be listed yet.
+fn usdb_just_converting(state: &ServerState) -> bool {
+    state
+        .usdb_converting_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < USDB_LISTED_AFTER)
+}
+
+/// Why a send funded from USDB must not go out now, if so. `None` for any
+/// other send.
+///
+/// Two reasons. An earlier USDB conversion may still be settling: its bitcoin
+/// is on the way, and converting more would repeat it. Every screen sends
+/// through here, so none can convert twice by offering a retry. Or the
+/// reviewed price no longer holds ([`swap::reviewed_price_holds`]).
+async fn usdb_send_refusal(
+    state: &ServerState,
+    sdk: &SdkHandle,
+    estimate: Option<&ConversionEstimate>,
+) -> Option<String> {
+    let estimate = estimate.filter(|estimate| {
+        matches!(
+            estimate.options.conversion_type,
+            ConversionType::ToBitcoin { .. }
+        )
+    })?;
+    let cap = estimate
+        .options
+        .max_slippage_bps
+        .unwrap_or(CONVERSION_MAX_SLIPPAGE_BPS);
+    if usdb_just_converting(state) {
+        return Some(coincube_spark_protocol::CONVERSION_STILL_SETTLING.to_string());
+    }
+    match auto_convert::usdb_unsettled(sdk).await {
+        Ok(false) => {}
+        Ok(true) => return Some(coincube_spark_protocol::CONVERSION_STILL_SETTLING.to_string()),
+        Err(e) => {
+            return Some(format!(
+                "Could not check for a USDB conversion in progress: {e}. Nothing was sent."
+            ))
+        }
+    }
+    let backend =
+        SdkConverter::new(sdk.clone(), Arc::clone(&state.own_spark_address)).at_slippage(cap);
+    swap::reviewed_price_holds(&backend, estimate, cap)
+        .await
+        .err()
+}
+
+/// A failed send's answer. When the USDB conversion it needed may still be
+/// settling, the payment was not made and a retry could convert twice: that
+/// gets its own message, which the gui recognises
+/// ([`coincube_spark_protocol::CONVERSION_STILL_SETTLING`]).
+fn send_failed(id: u64, operation: &str, error: &str) -> Response {
+    if auto_convert::may_be_converting(error) {
+        tracing::warn!("{operation} not made, its conversion may be settling: {error}");
+        return Response::err(
+            id,
+            ErrorKind::Sdk,
+            coincube_spark_protocol::CONVERSION_STILL_SETTLING,
+        );
+    }
+    Response::err(id, ErrorKind::Sdk, format!("{operation} failed: {error}"))
 }
 
 fn missing_send_prepare(id: u64, handle: &str) -> Response {
@@ -2625,7 +2749,7 @@ async fn execute_regular_send(
             amount_sat,
             fee_sat,
         ),
-        Err(e) => Response::err(id, ErrorKind::Sdk, format!("send_payment failed: {e}")),
+        Err(e) => send_failed(id, "send_payment", &e.to_string()),
     }
 }
 
@@ -2696,7 +2820,7 @@ async fn execute_lnurl_send(
             amount_sat,
             fee_sat,
         ),
-        Err(e) => Response::err(id, ErrorKind::Sdk, format!("lnurl_pay failed: {e}")),
+        Err(e) => send_failed(id, "lnurl_pay", &e.to_string()),
     }
 }
 
@@ -5628,6 +5752,55 @@ mod auto_convert_handler_tests {
         ));
     }
 
+    /// A sync is when a conversion may have ended, so it wakes the worker for
+    /// the receives waiting on that.
+    #[tokio::test]
+    async fn a_sync_wakes_the_worker_for_receives_waiting_to_be_checked() {
+        let dir = TempDir::new();
+        let (listener, ac, _frames, mut wakes) = listener(&dir);
+        ac.lock().await.set_enabled(true).unwrap();
+        listener
+            .on_event(SdkEvent::PaymentSucceeded {
+                payment: received("p", 4_000),
+            })
+            .await;
+        assert!(wakes.try_recv().is_ok());
+        listener.on_event(SdkEvent::Synced).await;
+        assert!(wakes.try_recv().is_ok());
+    }
+
+    /// 0.32.0 reports the delivery of the wallet's own swap. It is no
+    /// payment: the gui only refreshes, and auto-convert doesn't count it.
+    #[tokio::test]
+    async fn a_swaps_own_delivery_is_an_update_not_a_receive() {
+        let dir = TempDir::new();
+        let (listener, ac, mut frames, mut wakes) = listener(&dir);
+        ac.lock().await.set_enabled(true).unwrap();
+        let mut payment = received("swap", 4_000);
+        payment.details = Some(PaymentDetails::Spark {
+            invoice_details: None,
+            htlc_details: None,
+            conversion_info: Some(breez_sdk_spark::ConversionInfo::Amm {
+                pool_id: "orchestra:q1".into(),
+                conversion_id: "c1".into(),
+                status: breez_sdk_spark::ConversionStatus::Completed,
+                fee: None,
+                purpose: Some(breez_sdk_spark::ConversionPurpose::SelfTransfer),
+                amount_adjustment: None,
+                degradation: None,
+            }),
+        });
+        listener
+            .on_event(SdkEvent::PaymentSucceeded { payment })
+            .await;
+        assert!(matches!(
+            frames.try_recv(),
+            Ok(Frame::Event(ProtocolEvent::PaymentUpdated { id })) if id == "swap"
+        ));
+        assert!(wakes.try_recv().is_err());
+        assert_eq!(ac.lock().await.pending_sats(), 0);
+    }
+
     /// 0.28.0: a settled payment's late details reach the gui as an update
     /// only: not counted as a receive and not waking the worker.
     #[tokio::test]
@@ -5767,6 +5940,12 @@ mod auto_convert_handler_tests {
     #[async_trait]
     impl auto_convert::Converter for HeldSend {
         type Prepared = ();
+        async fn unsettled(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+            Ok(true)
+        }
         async fn limits(&self) -> Result<auto_convert::Limits, String> {
             Ok(auto_convert::Limits {
                 min_from_sats: Some(1_000),
@@ -6283,6 +6462,47 @@ mod usdb_balance_tests {
 #[cfg(test)]
 mod sent_payment_tests {
     use super::*;
+
+    /// Until the next sync lists it, a conversion that may be settling is
+    /// known only from the payment's own answer.
+    #[test]
+    fn a_settling_answer_holds_the_next_usdb_funded_send() {
+        let (event_tx, _frames) = tokio::sync::mpsc::unbounded_channel();
+        let state = ServerState::new(event_tx);
+        note_usdb_converting(&state, &send_failed(1, "send_payment", "no route"));
+        // The refusal itself must not extend the hold.
+        let refused = Response::err(
+            1,
+            ErrorKind::BadRequest,
+            coincube_spark_protocol::CONVERSION_STILL_SETTLING,
+        );
+        note_usdb_converting(&state, &refused);
+        assert!(!usdb_just_converting(&state));
+        let settling = send_failed(1, "send_payment", "Conversion pending: q1");
+        note_usdb_converting(&state, &settling);
+        assert!(usdb_just_converting(&state));
+        *state.usdb_converting_at.lock().unwrap() = Instant::now().checked_sub(USDB_LISTED_AFTER);
+        assert!(!usdb_just_converting(&state));
+    }
+
+    /// A payment whose conversion is still settling was not made, and trying
+    /// again would convert twice: the gui recognises that by its exact text.
+    #[test]
+    fn a_send_whose_conversion_is_still_settling_gets_its_own_answer() {
+        for error in [
+            "Error: Conversion pending: Orchestra quote q1 has not settled",
+            "Timeout waiting for conversion to complete: timed out",
+            "Deposit failed: connection reset",
+        ] {
+            let answer = serde_json::to_value(send_failed(1, "send_payment", error)).unwrap();
+            assert_eq!(
+                answer["err"]["message"],
+                coincube_spark_protocol::CONVERSION_STILL_SETTLING
+            );
+        }
+        let answer = serde_json::to_value(send_failed(1, "lnurl_pay", "no route")).unwrap();
+        assert_eq!(answer["err"]["message"], "lnurl_pay failed: no route");
+    }
     use coincube_spark_protocol::ResponseResult;
 
     /// The SDK answers a reused idempotency key with the stored payment,

@@ -29,14 +29,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use breez_sdk_spark::{
     default_storage_path, ConversionOptions, ConversionType, FetchConversionLimitsRequest,
-    GetInfoRequest, Network as SparkNetwork, Payment, PaymentDetails, PaymentMethod,
-    PaymentRequest, PaymentStatus, PaymentType, PrepareSendPaymentRequest,
-    PrepareSendPaymentResponse, PublicKey, ReceivePaymentMethod, ReceivePaymentRequest,
-    SendPaymentMethod, SendPaymentRequest, SqliteStorage, Storage,
+    GetInfoRequest, GetPaymentRequest, ListPaymentsRequest, Network as SparkNetwork, Payment,
+    PaymentDetails, PaymentMethod, PaymentRequest, PaymentStatus, PaymentType,
+    PrepareSendPaymentRequest, PrepareSendPaymentResponse, PublicKey, ReceivePaymentMethod,
+    ReceivePaymentRequest, SdkError, SendPaymentMethod, SendPaymentRequest, SqliteStorage, Storage,
 };
 use coincube_spark_protocol::{
     AutoConvertBreaker, AutoConvertState, Event as ProtocolEvent, CONVERSION_MAX_SLIPPAGE_BPS,
@@ -82,9 +83,54 @@ const STILL_SETTLING: [&str; 2] = [
     "Timeout waiting for conversion to complete: ",
 ];
 
-/// How the SDK's `ConversionAmountOutOfRange` starts for an amount under the
-/// provider's minimum. The SDK documents this text as stable.
+/// Whether a send's error says its conversion was sent and is still settling.
+/// The conversion ends later, in the background. A payment it was meant to
+/// fund was not made: the SDK pays only once the converted funds are in.
+pub(crate) fn still_settling(reason: &str) -> bool {
+    STILL_SETTLING.iter().any(|text| reason.contains(text))
+}
+
+/// How the SDK reports a deposit that failed. It can have gone out anyway, so
+/// the SDK keeps following the order (`convert` in
+/// `token_conversion/orchestra.rs` at the pin).
+const DEPOSIT_FAILED: &str = "Deposit failed: ";
+
+/// Whether a payment's error leaves USDB that may still be converting, so
+/// that paying again could convert twice.
+pub(crate) fn may_be_converting(reason: &str) -> bool {
+    still_settling(reason) || reason.contains(DEPOSIT_FAILED)
+}
+
+/// How the SDK refuses a conversion whose final quote no longer covers the
+/// target. It checks before it deposits anything (`convert` in
+/// `token_conversion/orchestra.rs` at the pin), so nothing was sent.
+const PRICE_MOVED: &str = "The price moved: ";
+
+/// Whether a send's error says the price moved before anything was sent.
+pub(crate) fn price_moved(reason: &str) -> bool {
+    reason.contains(PRICE_MOVED)
+}
+
+/// How long an unsettled conversion holds back new receives
+/// ([`Converter::unsettled`]): as long as the SDK follows one
+/// (`IN_FLIGHT_ABANDONED_SECS` at the pin). After that it never tags a
+/// refund, so waiting longer would tell nothing.
+const UNSETTLED_SECS: u64 = 24 * 60 * 60;
+
+/// How [`quote_error`] starts for an amount under the provider's minimum.
 const BELOW_MINIMUM: &str = "Conversion amount is below the minimum";
+
+/// A failed prepare as text, marked when the amount was under the minimum.
+fn quote_error(error: &SdkError) -> String {
+    match error {
+        SdkError::ConversionAmountOutOfRange {
+            reason,
+            too_small: true,
+            ..
+        } if !reason.contains(BELOW_MINIMUM) => format!("{BELOW_MINIMUM}: {reason}"),
+        error => error.to_string(),
+    }
+}
 
 /// Receives remembered so a repeated `PaymentSucceeded` isn't counted twice.
 const SEEN_PAYMENTS: usize = 256;
@@ -119,6 +165,13 @@ struct Saved {
     /// what such a bridge writes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unresolved_swap: bool,
+    /// The receives in `pending_sats` not checked yet ([`checked_receives`]).
+    /// Nothing converts until each is known not to be a conversion's refund.
+    ///
+    /// Added within version 1, like `unresolved_swap`. A bridge from before
+    /// it converts them unchecked, as it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unchecked: Vec<Receipt>,
 }
 
 impl Default for Saved {
@@ -129,6 +182,7 @@ impl Default for Saved {
             breaker: AutoConvertBreaker::Ready,
             pending_sats: 0,
             unresolved_swap: false,
+            unchecked: Vec::new(),
         }
     }
 }
@@ -259,7 +313,7 @@ impl SeenPayments {
 }
 
 /// One incoming bitcoin payment that counts toward auto-convert.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub payment_id: String,
     pub sats: u64,
@@ -273,6 +327,10 @@ pub struct Receipt {
 /// left out, not only an AMM leg. So none of these can start a conversion:
 /// a send, a token receive (the USDB a conversion delivers), a conversion's
 /// own legs, a refunded conversion, or a cross-chain leg.
+///
+/// A refund of bitcoin can be reported before the SDK tags it as one, so a
+/// receive that counts here is checked again before it is converted
+/// ([`checked_receives`]).
 pub fn eligible_receive(payment: &Payment) -> Option<Receipt> {
     if payment.payment_type != PaymentType::Receive
         || payment.status != PaymentStatus::Completed
@@ -463,6 +521,48 @@ pub trait Converter: Send + Sync {
     /// nothing moved, because the SDK can time out waiting for a conversion
     /// that still completes.
     async fn send(&self, prepared: Self::Prepared) -> Result<(), String>;
+    /// Whether bitcoin sent into a conversion may still come back as a
+    /// refund: one sent within [`UNSETTLED_SECS`] hasn't ended. The SDK tags
+    /// a refund before it marks the conversion ended.
+    async fn unsettled(&self) -> Result<bool, String>;
+    /// Whether the payment still counts ([`eligible_receive`]), read anew.
+    async fn still_counts(&self, payment_id: &str) -> Result<bool, String>;
+}
+
+/// Whether `payment` is bitcoin sent into a conversion that hasn't ended.
+fn is_unsettled_leg(payment: &Payment) -> bool {
+    matches!(payment.details, Some(PaymentDetails::Spark { .. }))
+        && crate::swap::is_open_sent_leg(payment)
+}
+
+/// Whether `payment` is USDB sent into a conversion that hasn't ended.
+fn is_unsettled_usdb_leg(payment: &Payment) -> bool {
+    matches!(payment.details, Some(PaymentDetails::Token { .. }))
+        && crate::swap::is_open_sent_leg(payment)
+}
+
+/// Whether a payment sent within [`UNSETTLED_SECS`] matches `leg`. An
+/// unsettled conversion's sent leg has no parent, so the SDK lists it, from
+/// the first sync after it was sent.
+async fn sent_recently(sdk: &SdkHandle, leg: fn(&Payment) -> bool) -> Result<bool, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    sdk.sdk
+        .list_payments(ListPaymentsRequest {
+            type_filter: Some(vec![PaymentType::Send]),
+            from_timestamp: Some(now.saturating_sub(UNSETTLED_SECS)),
+            ..Default::default()
+        })
+        .await
+        .map(|response| response.payments.iter().any(leg))
+        .map_err(|e| e.to_string())
+}
+
+/// Whether USDB sent into a conversion may still arrive as bitcoin.
+pub(crate) async fn usdb_unsettled(sdk: &SdkHandle) -> Result<bool, String> {
+    sent_recently(sdk, is_unsettled_usdb_leg).await
 }
 
 /// [`Converter`] on the Spark SDK.
@@ -566,7 +666,7 @@ impl Converter for SdkConverter {
                 self.max_slippage_bps,
             ))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| quote_error(&e))?;
         let sats_in = checked_sats_in_at(&prepared, own_address, self.max_slippage_bps)?;
         Ok(Quote { sats_in, prepared })
     }
@@ -583,6 +683,21 @@ impl Converter for SdkConverter {
             })
             .await
             .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn unsettled(&self) -> Result<bool, String> {
+        sent_recently(&self.sdk, is_unsettled_leg).await
+    }
+
+    async fn still_counts(&self, payment_id: &str) -> Result<bool, String> {
+        self.sdk
+            .sdk
+            .get_payment(GetPaymentRequest {
+                payment_id: payment_id.to_string(),
+            })
+            .await
+            .map(|response| eligible_receive(&response.payment).is_some())
             .map_err(|e| e.to_string())
     }
 }
@@ -619,6 +734,8 @@ fn not_sent(reason: String) -> Shortfall {
 /// change takes the gate first, so a switch either lands before the check
 /// and stops the send, or waits until the send has finished: Off is never
 /// acknowledged while a conversion it would have stopped can still start.
+///
+/// A price that moved before anything was sent gets one new quote.
 async fn convert<C: Converter>(
     converter: &C,
     budget_sats: u64,
@@ -626,20 +743,29 @@ async fn convert<C: Converter>(
     auto_convert: &Mutex<AutoConvert>,
     epoch: u64,
 ) -> Result<u128, Shortfall> {
-    let quote = fitted_quote(converter, budget_sats, limits).await?;
-    let gate = auto_convert.lock().await.send_gate();
-    let _sending = gate.lock().await;
-    if !auto_convert.lock().await.still_wanted(epoch) {
-        return Err(Shortfall::Cancelled);
-    }
-    converter.send(quote.prepared).await.map_err(|reason| {
-        if STILL_SETTLING.iter().any(|text| reason.contains(text)) {
-            Shortfall::Settling { reason }
-        } else {
-            Shortfall::Failed { reason, sent: true }
+    let mut requoted = false;
+    loop {
+        let quote = fitted_quote(converter, budget_sats, limits).await?;
+        let gate = auto_convert.lock().await.send_gate();
+        let sending = gate.lock().await;
+        if !auto_convert.lock().await.still_wanted(epoch) {
+            return Err(Shortfall::Cancelled);
         }
-    })?;
-    Ok(quote.sats_in)
+        let Err(reason) = converter.send(quote.prepared).await else {
+            return Ok(quote.sats_in);
+        };
+        drop(sending);
+        if still_settling(&reason) {
+            return Err(Shortfall::Settling { reason });
+        }
+        if !price_moved(&reason) {
+            return Err(Shortfall::Failed { reason, sent: true });
+        }
+        if requoted {
+            return Err(not_sent(reason));
+        }
+        requoted = true;
+    }
 }
 
 /// A prepared bitcoin → USDB conversion whose sats fit `budget_sats`. Also
@@ -923,6 +1049,7 @@ impl AutoConvert {
                 enabled: true,
                 breaker: AutoConvertBreaker::Ready,
                 pending_sats: 0,
+                unchecked: Vec::new(),
                 unresolved_swap: self.swaps_in_flight > 0,
                 ..self.saved.clone()
             }
@@ -930,6 +1057,7 @@ impl AutoConvert {
             Saved {
                 enabled: false,
                 pending_sats: 0,
+                unchecked: Vec::new(),
                 unresolved_swap: false,
                 ..self.saved.clone()
             }
@@ -973,12 +1101,39 @@ impl AutoConvert {
             self.held_receives.push(receipt.clone());
             return false;
         }
-        let next = Saved {
-            pending_sats: self.saved.pending_sats.saturating_add(receipt.sats),
-            ..self.saved.clone()
-        };
-        self.adopt(next);
+        self.adopt(self.counting(std::slice::from_ref(receipt)));
         true
+    }
+
+    /// The saved state with `receipts` pending, to be checked before they are
+    /// converted.
+    fn counting(&self, receipts: &[Receipt]) -> Saved {
+        let mut next = self.saved.clone();
+        for receipt in receipts {
+            next.pending_sats = next.pending_sats.saturating_add(receipt.sats);
+            next.unchecked.push(receipt.clone());
+        }
+        next
+    }
+
+    /// Whether receives wait to be checked, so a sync should wake a pass.
+    pub fn has_unchecked(&self) -> bool {
+        self.saved.enabled && !self.saved.unchecked.is_empty()
+    }
+
+    /// `receipts` were checked, and `not_receives` among them turned out to
+    /// be a conversion's own: those are no longer pending.
+    fn record_checked(&mut self, receipts: &[Receipt], not_receives: &[Receipt]) {
+        let mut next = self.saved.clone();
+        next.unchecked.retain(|receipt| !receipts.contains(receipt));
+        for receipt in not_receives {
+            tracing::info!(
+                "{} sats came from a conversion, not a payment; they stay bitcoin",
+                receipt.sats
+            );
+            next.pending_sats = next.pending_sats.saturating_sub(receipt.sats);
+        }
+        self.adopt(next);
     }
 
     /// The gate a switch change takes before changing anything, so it can't
@@ -1067,25 +1222,20 @@ impl AutoConvert {
         if self.swaps_in_flight > 0 {
             return false;
         }
-        let held = std::mem::take(&mut self.held_receives)
-            .iter()
-            .fold(0u64, |sum, receipt| sum.saturating_add(receipt.sats));
-        let counted = if self.unresolved_swap {
-            if held > 0 {
+        let held = std::mem::take(&mut self.held_receives);
+        let mut next = if self.unresolved_swap {
+            if !held.is_empty() {
                 tracing::info!(
-                    "{held} sats received while a swap was sent may be its own bitcoin; they \
-                     won't be converted"
+                    "{} receive(s) while a swap was sent may be its own bitcoin; they won't be \
+                     converted",
+                    held.len()
                 );
             }
-            0
+            self.saved.clone()
         } else {
-            held
+            self.counting(&held)
         };
-        let next = Saved {
-            pending_sats: self.saved.pending_sats.saturating_add(counted),
-            unresolved_swap: self.saved.enabled && self.unresolved_swap,
-            ..self.saved.clone()
-        };
+        next.unresolved_swap = self.saved.enabled && self.unresolved_swap;
         if next != self.saved || self.unsaved {
             self.adopt(next);
         }
@@ -1174,12 +1324,72 @@ impl AutoConvert {
                         reason: reason.to_string(),
                     },
                     pending_sats: 0,
+                    unchecked: Vec::new(),
                     ..self.saved.clone()
                 });
                 Some(failures)
             }
         }
     }
+}
+
+/// Check the receives counted since the last pass, so a conversion's refund
+/// is never converted again. Returns whether a pass may go on.
+///
+/// Orchestra refunds bitcoin with a plain transfer. The SDK tags it as a
+/// refund only when it next looks at the order, so the wallet can report it
+/// as an ordinary receive first. Converting that would repeat a conversion
+/// that keeps stalling, or convert the bitcoin of a swap the user made. So:
+///
+/// - while a conversion's outcome is open ([`Converter::unsettled`]), new
+///   receives wait, and each SDK sync wakes a pass to look again;
+/// - then each receive is read again, and one that turned out to be a
+///   conversion's own no longer counts.
+///
+/// The receives are read from the state before the conversions are, so a
+/// refund among them belongs to a conversion that is seen open or has ended.
+/// Two narrow cases get past that, each at most once per refund: a swap
+/// refunded before the first sync after it was sent, whose sent leg isn't
+/// listed yet, and a deposit the SDK reported as failed that went out anyway,
+/// whose leg carries no conversion until the order ends.
+/// If anything can't be read they keep waiting: bitcoin stays bitcoin.
+async fn checked_receives<C: Converter>(auto_convert: &Mutex<AutoConvert>, converter: &C) -> bool {
+    let (receipts, epoch) = {
+        let ac = auto_convert.lock().await;
+        (ac.saved.unchecked.clone(), ac.epoch)
+    };
+    if receipts.is_empty() {
+        return true;
+    }
+    match converter.unsettled().await {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::info!("auto-convert waits: a conversion is still settling");
+            return false;
+        }
+        Err(e) => {
+            tracing::warn!("auto-convert waits: could not read the open conversions: {e}");
+            return false;
+        }
+    }
+    let mut not_receives = Vec::new();
+    for receipt in &receipts {
+        match converter.still_counts(&receipt.payment_id).await {
+            Ok(true) => {}
+            Ok(false) => not_receives.push(receipt.clone()),
+            Err(e) => {
+                tracing::warn!("auto-convert waits: could not read a received payment: {e}");
+                return false;
+            }
+        }
+    }
+    let mut ac = auto_convert.lock().await;
+    if ac.epoch != epoch {
+        // The switch changed meanwhile, which dropped the receives.
+        return false;
+    }
+    ac.record_checked(&receipts, &not_receives);
+    ac.may_convert()
 }
 
 /// Convert what is pending, if it is enough. Run after
@@ -1201,6 +1411,9 @@ pub async fn convert_pending<C: Converter>(
     if !auto_convert.lock().await.may_convert() {
         return;
     }
+    if !checked_receives(auto_convert, converter).await {
+        return;
+    }
 
     let failed = |reason: String| async move {
         let mut ac = auto_convert.lock().await;
@@ -1218,6 +1431,10 @@ pub async fn convert_pending<C: Converter>(
     };
     let (budget_sats, epoch) = {
         let mut ac = auto_convert.lock().await;
+        if ac.has_unchecked() {
+            // Received since the check. Its own wake-up runs the next pass.
+            return;
+        }
         match ac.take(balance_sats, limits.min_from_sats) {
             Ok(Step::Convert { budget_sats }) => (budget_sats, ac.epoch),
             Ok(Step::Idle | Step::Defer) => return,
@@ -1246,8 +1463,8 @@ pub async fn convert_pending<C: Converter>(
         }
         Err(Shortfall::TooSmall) => ac.give_back(budget_sats),
         // Neither a success nor a failure yet. The sats stay out of the
-        // pending total, so they can't be converted twice; a refund carries
-        // conversion info and doesn't count as a receive.
+        // pending total, so they can't be converted twice. If they are
+        // refunded, `checked_receives` keeps them from counting again.
         Err(Shortfall::Settling { reason }) => {
             tracing::info!("auto-convert sent {budget_sats} sats, still settling: {reason}");
         }
@@ -1338,7 +1555,8 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use breez_sdk_spark::{
-        ConversionEstimate, ConversionInfo, FeePolicy, SparkHtlcDetails, SparkHtlcStatus,
+        ConversionEstimate, ConversionInfo, ConversionStatus, FeePolicy, SparkHtlcDetails,
+        SparkHtlcStatus,
     };
 
     const OWN: &str = "spark1ownaddressfortests";
@@ -1425,6 +1643,10 @@ mod tests {
         /// Sats each send spent: the target's cost, sized again at the send
         /// as the SDK does.
         spent: StdMutex<Vec<u128>>,
+        /// A conversion sent earlier hasn't ended.
+        unsettled: StdMutex<bool>,
+        /// Payments the SDK has since tagged as a conversion's.
+        tagged: StdMutex<Vec<String>>,
     }
 
     impl FakePool {
@@ -1444,6 +1666,8 @@ mod tests {
                 refuse_below_min_input: false,
                 calls: StdMutex::new(Vec::new()),
                 spent: StdMutex::new(Vec::new()),
+                unsettled: StdMutex::new(false),
+                tagged: StdMutex::new(Vec::new()),
             }
         }
 
@@ -1484,6 +1708,18 @@ mod tests {
     #[async_trait]
     impl Converter for FakePool {
         type Prepared = u128;
+
+        async fn unsettled(&self) -> Result<bool, String> {
+            Ok(*self.unsettled.lock().unwrap())
+        }
+        async fn still_counts(&self, payment_id: &str) -> Result<bool, String> {
+            Ok(!self
+                .tagged
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == payment_id))
+        }
 
         async fn limits(&self) -> Result<Limits, String> {
             self.calls.lock().unwrap().push(Call::Limits);
@@ -1526,6 +1762,13 @@ mod tests {
     #[async_trait]
     impl Converter for Arc<FakePool> {
         type Prepared = u128;
+
+        async fn unsettled(&self) -> Result<bool, String> {
+            self.as_ref().unsettled().await
+        }
+        async fn still_counts(&self, payment_id: &str) -> Result<bool, String> {
+            self.as_ref().still_counts(payment_id).await
+        }
         async fn limits(&self) -> Result<Limits, String> {
             self.as_ref().limits().await
         }
@@ -1758,6 +2001,7 @@ mod tests {
                 "enabled": true,
                 "breaker": { "status": "ready" },
                 "pending_sats": 400,
+                "unchecked": [{ "payment_id": "a", "sats": 400 }],
             })
         );
     }
@@ -1852,6 +2096,13 @@ mod tests {
         #[async_trait]
         impl Converter for Unpadded<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.0.limits().await
             }
@@ -1931,6 +2182,127 @@ mod tests {
             assert_eq!(ac.failures.consecutive, 0);
             assert_eq!(ac.saved.pending_sats, 0, "not converted twice");
         }
+    }
+
+    /// Orchestra's refund can be reported as an ordinary receive before the
+    /// SDK tags it. It waits while the conversion is open and never converts
+    /// again; a real payment that arrived meanwhile converts once it ends.
+    #[tokio::test]
+    async fn the_refund_of_a_slow_conversion_is_not_converted_again() {
+        let dir = TempDir::new();
+        let ac = Mutex::new(enabled(&dir));
+        let pool = FakePool::new(100_000);
+        pool.fail_send
+            .lock()
+            .unwrap()
+            .push_back("Conversion pending: q1 has not settled".into());
+        process(&ac, Some(&pool), &[receipt("first", 50_000)]).await;
+        assert_eq!(pool.sends().len(), 1);
+
+        *pool.unsettled.lock().unwrap() = true;
+        let arrived = [receipt("refund", 50_000), receipt("paid", 5_000)];
+        process(&ac, Some(&pool), &arrived).await;
+        assert_eq!(pool.sends().len(), 1, "held while the conversion is open");
+        assert!(ac.lock().await.has_unchecked());
+        // A restart keeps them waiting.
+        assert!(AutoConvert::load(&dir.0).has_unchecked());
+
+        *pool.unsettled.lock().unwrap() = false;
+        pool.tagged.lock().unwrap().push("refund".into());
+        convert_pending(&ac, &pool, &|_| {}).await;
+        let spent = pool.spent.lock().unwrap().clone();
+        assert_eq!(spent.len(), 1);
+        assert!(spent[0] <= 5_000, "only the payment: {spent:?}");
+        let ac = ac.lock().await;
+        assert!(!ac.has_unchecked());
+        assert_eq!(ac.pending_sats(), 0);
+        assert!(ac.state().enabled);
+    }
+
+    /// The SDK's last quote can miss the target before anything is sent: one
+    /// new quote, then the sats go back to wait.
+    #[tokio::test]
+    async fn a_price_that_moved_before_sending_keeps_the_sats() {
+        const MOVED: &str = "The price moved: the quote delivers at least 1, below the 2 required";
+        let dir = TempDir::new();
+        let ac = Mutex::new(enabled(&dir));
+        let pool = FakePool::new(100_000);
+        pool.fail_send.lock().unwrap().push_back(MOVED.into());
+        process(&ac, Some(&pool), &[receipt("a", 5_000)]).await;
+        assert_eq!(pool.sends().len(), 2, "quoted again");
+        assert_eq!(pool.spent.lock().unwrap().len(), 1);
+        assert_eq!(ac.lock().await.pending_sats(), 0);
+
+        for _ in 0..2 {
+            pool.fail_send.lock().unwrap().push_back(MOVED.into());
+        }
+        process(&ac, Some(&pool), &[receipt("b", 5_000)]).await;
+        assert_eq!(pool.spent.lock().unwrap().len(), 1);
+        assert_eq!(ac.lock().await.pending_sats(), 5_000, "nothing was sent");
+    }
+
+    #[test]
+    fn only_bitcoin_sent_into_an_open_conversion_is_unsettled() {
+        let leg = |payment_type, status| {
+            let mut leg = payment(payment_type, PaymentMethod::Spark, 1_000);
+            leg.details = Some(PaymentDetails::Spark {
+                invoice_details: None,
+                htlc_details: None,
+                conversion_info: Some(amm(status)),
+            });
+            leg
+        };
+        for (status, open) in [
+            (ConversionStatus::Pending, true),
+            (ConversionStatus::RefundNeeded, true),
+            (ConversionStatus::Completed, false),
+            (ConversionStatus::Refunded, false),
+            (ConversionStatus::Failed, false),
+        ] {
+            assert!(!is_unsettled_leg(&leg(
+                PaymentType::Receive,
+                status.clone()
+            )));
+            assert_eq!(is_unsettled_leg(&leg(PaymentType::Send, status)), open);
+        }
+        assert!(!is_unsettled_leg(&payment(
+            PaymentType::Send,
+            PaymentMethod::Spark,
+            1_000
+        )));
+        // The same for USDB, told apart from bitcoin.
+        let bitcoin = leg(PaymentType::Send, ConversionStatus::Pending);
+        let mut usdb = bitcoin.clone();
+        usdb.details = Some(PaymentDetails::Token {
+            metadata: breez_sdk_spark::PaymentTokenMetadata {
+                identifier: USDB_MAINNET_TOKEN_IDENTIFIER.to_string(),
+                issuer_public_key: String::new(),
+                name: "USDB".to_string(),
+                ticker: "USDB".to_string(),
+                decimals: 6,
+                max_supply: u128::MAX,
+                is_freezable: false,
+            },
+            tx_hash: String::new(),
+            tx_type: breez_sdk_spark::TokenTransactionType::Transfer,
+            invoice_details: None,
+            conversion_info: Some(amm(ConversionStatus::Pending)),
+        });
+        assert!(is_unsettled_usdb_leg(&usdb) && !is_unsettled_leg(&usdb));
+        assert!(is_unsettled_leg(&bitcoin) && !is_unsettled_usdb_leg(&bitcoin));
+    }
+
+    /// Read from the SDK's typed error, so a reworded reason still counts.
+    #[test]
+    fn a_too_small_amount_is_recognised_by_the_sdk_error_type() {
+        let error = |too_small| SdkError::ConversionAmountOutOfRange {
+            reason: "reworded".into(),
+            too_small,
+            bound_amount: None,
+            docs_url: String::new(),
+        };
+        assert!(quote_error(&error(true)).contains(BELOW_MINIMUM));
+        assert!(!quote_error(&error(false)).contains(BELOW_MINIMUM));
     }
 
     /// An amount the provider says is too small waits for the next receive.
@@ -2322,6 +2694,13 @@ mod tests {
         #[async_trait]
         impl Converter for OffDuringQuote<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.pool.limits().await
             }
@@ -2368,6 +2747,13 @@ mod tests {
         #[async_trait]
         impl Converter for FlipsTheSwitch<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.pool.limits().await
             }
@@ -2414,6 +2800,13 @@ mod tests {
         #[async_trait]
         impl Converter for ReceivesMidSend<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.pool.limits().await
             }
@@ -2968,6 +3361,7 @@ mod tests {
                 "breaker": { "status": "ready" },
                 "pending_sats": 3_000,
                 "unresolved_swap": true,
+                "unchecked": [{ "payment_id": "before", "sats": 3_000 }],
             })
         );
         let mut ac = AutoConvert::load(&dir.0);

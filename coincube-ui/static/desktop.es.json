@@ -724,6 +724,8 @@
   "Continue to amount": "Continuar al importe",
   "Continue to key selection": "Continuar a la selección de claves",
   "Conversion": "Conversión",
+  "Not paid yet": "Aún sin pagar",
+  "Nothing was paid. Your USDB may still be converting to bitcoin. Check Activity before you pay again, because paying again now could convert more USDB.": "No se pagó nada. Es posible que tu USDB aún se esté convirtiendo a bitcoin. Revisa Actividad antes de pagar de nuevo, porque otro pago ahora podría convertir más USDB.",
   "Conversion didn't go through": "La conversión no se completó",
   "Conversion fee": "Comisión de conversión",
   "Converted to USDB": "Convertido a USDB",

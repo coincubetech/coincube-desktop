@@ -313,6 +313,10 @@ fn is_transient_spark_error(raw: &str) -> bool {
 /// guidance and fall back to a truncated first line for everything
 /// else.
 fn friendly_spark_pay_error(raw: &str) -> String {
+    // Shown whole: it says not to pay again yet.
+    if coincube_spark_protocol::is_conversion_still_settling(raw) {
+        return coincube_spark_protocol::CONVERSION_STILL_SETTLING.to_string();
+    }
     let lower = raw.to_lowercase();
     if lower.contains("insufficient") {
         return "Spark wallet has insufficient funds for this trade.".to_string();
@@ -3770,16 +3774,22 @@ impl P2PPanel {
                     .into()
             }
             SparkPayPhase::Error(msg) => {
+                // Another try could convert more USDB, so none is offered.
+                let settling = coincube_spark_protocol::is_conversion_still_settling(msg);
+                let text = if settling {
+                    msg.clone()
+                } else {
+                    format!("Spark payment failed: {}", msg)
+                };
                 let mut col = column![
-                    p2_regular(format!("Spark payment failed: {}", msg))
-                        .style(theme::text::warning),
+                    p2_regular(text).style(theme::text::warning),
                     row![
-                        button::primary(None, "Try again")
+                        (!settling).then(|| button::primary(None, "Try again")
                             .on_press(view::Message::P2P(P2PMessage::SparkPayPrepare {
                                 order_id: order_id.to_string(),
                                 invoice: invoice.to_string(),
                             }))
-                            .width(Length::Fill),
+                            .width(Length::Fill)),
                         button::transparent(None, "Pay from another wallet")
                             .on_press(view::Message::P2P(P2PMessage::ToggleQrFallback(true)))
                             .width(Length::Fill),

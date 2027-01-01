@@ -52,10 +52,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use breez_sdk_spark::{AmountAdjustmentReason, ConversionProvider};
+use breez_sdk_spark::{AmountAdjustmentReason, ConversionProvider, PaymentType};
 use breez_sdk_spark::{
-    ConversionDetails, ConversionEstimate, ConversionInfo, ConversionOptions, ConversionSide,
-    ConversionStatus, ConversionType, FetchConversionLimitsRequest, GetInfoRequest,
+    ConversionDetails, ConversionEstimate, ConversionInfo, ConversionOptions, ConversionPurpose,
+    ConversionSide, ConversionStatus, ConversionType, FetchConversionLimitsRequest, GetInfoRequest,
     GetPaymentRequest, Payment, PaymentDetails, PaymentRequest, PaymentStatus,
     PrepareSendPaymentRequest, PrepareSendPaymentResponse, SendPaymentMethod, SendPaymentRequest,
 };
@@ -524,6 +524,51 @@ fn within_cap(reviewed: (u128, u128), fresh: (u128, u128), max_slippage_bps: u32
     Some(fresh_side >= reviewed_side)
 }
 
+/// Check, right before a payment funded from USDB is sent, that converting the
+/// reviewed USDB still buys the reviewed bitcoin, within the cap. The error
+/// says nothing was sent.
+///
+/// The SDK sizes the USDB again when it sends, to whatever the payment costs
+/// by then, limited only by the balance. Its slippage cap counts from that
+/// new size, not from what the user reviewed, so a prepare confirmed minutes
+/// later could spend well over the reviewed USDB. Only a move in the moment
+/// after this check is left uncovered.
+pub async fn reviewed_price_holds<B: SwapBackend>(
+    backend: &B,
+    reviewed: &ConversionEstimate,
+    max_slippage_bps: u32,
+) -> Result<(), String> {
+    let fresh = backend
+        .quote_usdb(reviewed.amount_in)
+        .await
+        .map_err(|e| format!("Could not check the price again: {e}. Nothing was sent."))?;
+    let fresh = checked_estimate(&fresh, WalletAsset::Usdb, max_slippage_bps)
+        .map_err(|e| format!("Could not check the price again: {e}. Nothing was sent."))?;
+    // An estimate for an exact input is the output less the cap, and one for
+    // a payment's target is the whole output (`estimate` in
+    // `token_conversion/orchestra.rs` at the pin). Compare whole outputs.
+    let whole_out = 10_000u128
+        .checked_sub(u128::from(max_slippage_bps))
+        .filter(|kept| *kept > 0)
+        .and_then(|kept| Some(fresh.amount_out.checked_mul(10_000)?.div_ceil(kept)));
+    let holds = whole_out.and_then(|out| {
+        within_cap(
+            (reviewed.amount_in, reviewed.amount_out),
+            (fresh.amount_in, out),
+            max_slippage_bps,
+        )
+    });
+    match holds {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!(
+            "The price has moved by more than {} since you reviewed this payment. Nothing was \
+             sent. Review it again.",
+            percent(max_slippage_bps)
+        )),
+        None => Err("Could not compare the price with the review. Nothing was sent.".to_string()),
+    }
+}
+
 /// Prepares allowed to bring a swap out of bitcoin back within its reviewed
 /// sats before it is sent.
 const REFIT_ROUNDS: usize = 3;
@@ -648,7 +693,13 @@ pub async fn execute<B: SwapBackend>(
             emit(ProtocolEvent::AutoConvertStateChanged { state: after });
         }
     }
-    let payment = sent.map_err(Refusal::Sdk)?;
+    let payment = sent.map_err(|e| {
+        if auto_convert::price_moved(&e) {
+            not_sent("The price moved before the swap could start. Get a new estimate.".to_string())
+        } else {
+            Refusal::Sdk(e)
+        }
+    })?;
     let status = swap_status(&payment);
     Ok((payment.id, status))
 }
@@ -773,7 +824,32 @@ pub fn conversion_summary(payment: &Payment) -> Option<PaymentConversionSummary>
     converted.then(|| PaymentConversionSummary {
         status: swap_status(payment),
         amounts,
+        is_leg: matches!(row_info, Some(ConversionInfo::Amm { .. })),
     })
+}
+
+/// Whether the payment is funds sent into a conversion that hasn't ended.
+pub fn is_open_sent_leg(payment: &Payment) -> bool {
+    payment.payment_type == PaymentType::Send
+        && matches!(
+            row_conversion_info(payment.details.as_ref()),
+            Some(ConversionInfo::Amm {
+                status: ConversionStatus::Pending | ConversionStatus::RefundNeeded,
+                ..
+            })
+        )
+}
+
+/// Whether the row is itself one side of a conversion between the wallet's
+/// own balances (a swap or an auto-convert), not a payment one funded.
+pub fn is_self_transfer(payment: &Payment) -> bool {
+    matches!(
+        row_conversion_info(payment.details.as_ref()),
+        Some(ConversionInfo::Amm {
+            purpose: Some(ConversionPurpose::SelfTransfer),
+            ..
+        })
+    )
 }
 
 fn is_terminal(status: SwapStatus) -> bool {
@@ -810,8 +886,8 @@ impl SwapTracker {
 /// for each whose status changed. A finished one is no longer followed. A
 /// swap that can't be read is kept for the next pass.
 ///
-/// The SDK sends no event for a conversion's own legs (its
-/// `TokenConversionMiddleware` at the pin), and a swap's row is one, so the
+/// The SDK sends no event for a conversion's own legs, except the delivery of
+/// one that completed (its `TokenConversionMiddleware` at the pin), so the
 /// bridge reads them itself on every sync.
 pub async fn refresh<B: SwapBackend>(
     tracker: &Mutex<SwapTracker>,
@@ -964,7 +1040,7 @@ mod tests {
 
     use breez_sdk_spark::{
         Conversion, ConversionAsset, ConversionChain, FeePolicy, PaymentMethod,
-        PaymentTokenMetadata, PaymentType, TokenTransactionType,
+        PaymentTokenMetadata, TokenTransactionType,
     };
     use coincube_spark_protocol::{AutoConvertBreaker, AutoConvertState};
 
@@ -1074,6 +1150,13 @@ mod tests {
     #[async_trait]
     impl Converter for FakeSdk {
         type Prepared = PrepareSendPaymentResponse;
+
+        async fn unsettled(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+            Ok(true)
+        }
 
         async fn limits(&self) -> Result<Limits, String> {
             self.record(Call::Limits);
@@ -1913,6 +1996,45 @@ mod tests {
         assert!(fake.executed());
     }
 
+    /// One the SDK raises before it deposits anything says so.
+    #[tokio::test]
+    async fn a_price_that_moved_before_the_deposit_sent_nothing() {
+        let fake = FakeSdk::new();
+        let Prepared { swap, .. } = prepared(&fake, exact(WalletAsset::Bitcoin, 20_000)).await;
+        *fake.execute_answer.lock().unwrap() =
+            Some(Err("The price moved: the quote delivers at least 1".into()));
+        let Err(Refusal::BadRequest(reason)) = execute(&fake, swap, None, &|_| {}).await else {
+            panic!("expected a refusal");
+        };
+        assert!(reason.contains("Nothing was sent"), "{reason}");
+    }
+
+    /// A payment funded from USDB is stopped when its USDB no longer buys the
+    /// reviewed bitcoin, since the SDK would spend more USDB instead.
+    #[tokio::test]
+    async fn a_usdb_funded_send_is_checked_against_its_review() {
+        let fake = FakeSdk::new();
+        // As the SDK's estimate for a payment: the whole output.
+        let reviewed = ConversionEstimate {
+            options: usdb_request(OWN, 1, CAP).conversion_options.unwrap(),
+            amount_in: 10 * ONE_USDB,
+            amount_out: 10_000,
+            fee: 0,
+            amount_adjustment: None,
+        };
+        for (price, holds) in [(1_000, true), (997, true), (1_050, true), (970, false)] {
+            fake.set_price(price);
+            let checked = reviewed_price_holds(&fake, &reviewed, CAP).await;
+            assert_eq!(checked.is_ok(), holds, "{price}: {checked:?}");
+        }
+        fake.set_price(1_000);
+        *fake.fail_quote.lock().unwrap() = Some("offline".into());
+        let reason = reviewed_price_holds(&fake, &reviewed, CAP)
+            .await
+            .unwrap_err();
+        assert!(reason.contains("Nothing was sent"), "{reason}");
+    }
+
     #[tokio::test]
     async fn a_swap_answered_before_its_payment_completes_is_pending() {
         let fake = FakeSdk::new();
@@ -2310,6 +2432,7 @@ mod tests {
             Some(PaymentConversionSummary {
                 status: SwapStatus::Completed,
                 amounts: None,
+                is_leg: true,
             })
         );
         // A refund is its own row.
@@ -2322,8 +2445,36 @@ mod tests {
             Some(PaymentConversionSummary {
                 status: SwapStatus::Refunded,
                 amounts: None,
+                is_leg: true,
             })
         );
+    }
+
+    /// A swap's sent leg is listed until it is delivered or refunded.
+    #[test]
+    fn a_swaps_open_sent_leg_is_marked_as_a_conversion_of_its_own() {
+        let sent = |purpose| {
+            let mut leg = sats_receive("sent", 20_000, Some(ConversionStatus::RefundNeeded));
+            leg.payment_type = PaymentType::Send;
+            if let Some(PaymentDetails::Spark {
+                conversion_info: Some(ConversionInfo::Amm { purpose: own, .. }),
+                ..
+            }) = &mut leg.details
+            {
+                *own = Some(purpose);
+            }
+            conversion_summary(&leg).expect("a conversion")
+        };
+        let swap = sent(ConversionPurpose::SelfTransfer);
+        assert!(swap.is_leg);
+        assert_eq!(swap.status, SwapStatus::RefundNeeded);
+        // The USDB sent to fund a payment is one too: the payment itself
+        // hasn't been made.
+        let funding = sent(ConversionPurpose::OngoingPayment {
+            payment_request: "lnbc1".into(),
+        });
+        assert!(funding.is_leg);
+        assert_eq!(funding.status, SwapStatus::RefundNeeded);
     }
 
     #[test]
@@ -2347,6 +2498,7 @@ mod tests {
                     from: usdb(10 * ONE_USDB),
                     to: bitcoin(9_950),
                 }),
+                is_leg: false,
             })
         );
 
@@ -2358,6 +2510,7 @@ mod tests {
             Some(PaymentConversionSummary {
                 status: SwapStatus::Pending,
                 amounts: None,
+                is_leg: false,
             })
         );
 

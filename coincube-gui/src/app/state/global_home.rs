@@ -2507,17 +2507,7 @@ impl GlobalHome {
         Task::perform(
             async move { spark.send_payment(handle, None).await },
             move |result| {
-                let result = result.map(|_| ()).map_err(|error| match error {
-                    SparkClientError::OutcomeUnknown { .. } | SparkClientError::Protocol(_) => {
-                        TransferError::BroadcastOutcomeUnknown {
-                            detail: error.to_string(),
-                        }
-                    }
-                    _ => TransferError::BroadcastFailed {
-                        from: WalletKind::Spark,
-                        detail: error.to_string(),
-                    },
-                });
+                let result = result.map(|_| ()).map_err(spark_transfer_error);
                 Message::View(view::Message::Home(HomeMessage::TransferFinished {
                     generation,
                     direction,
@@ -4570,11 +4560,59 @@ impl GlobalHome {
     }
 }
 
+/// What a failed send out of Spark means for the transfer.
+fn spark_transfer_error(error: SparkClientError) -> TransferError {
+    match &error {
+        SparkClientError::OutcomeUnknown { .. } | SparkClientError::Protocol(_) => {
+            TransferError::BroadcastOutcomeUnknown {
+                detail: error.to_string(),
+            }
+        }
+        SparkClientError::BridgeError { message, .. }
+            if coincube_spark_protocol::is_conversion_still_settling(message) =>
+        {
+            TransferError::ConversionSettling
+        }
+        // Refused before anything was sent, such as when the price moved
+        // since the review: the transfer has to be set up again.
+        SparkClientError::BridgeError { message, .. } if message.contains("Nothing was sent.") => {
+            tracing::warn!("Spark transfer refused before sending: {message}");
+            TransferError::PreparationExpired
+        }
+        _ => TransferError::BroadcastFailed {
+            from: WalletKind::Spark,
+            detail: error.to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use coincube_core::miniscript::bitcoin::{OutPoint, Txid};
     use std::str::FromStr;
+
+    #[test]
+    fn a_spark_send_that_may_still_be_converting_is_not_a_failure_to_retry() {
+        let refused = |message: &str| {
+            spark_transfer_error(SparkClientError::BridgeError {
+                kind: coincube_spark_protocol::ErrorKind::Sdk,
+                message: message.into(),
+            })
+        };
+        assert!(matches!(
+            refused(coincube_spark_protocol::CONVERSION_STILL_SETTLING),
+            TransferError::ConversionSettling
+        ));
+        assert!(matches!(
+            refused("The price has moved. Nothing was sent. Review it again."),
+            TransferError::PreparationExpired
+        ));
+        assert!(matches!(
+            refused("send_payment failed: no route"),
+            TransferError::BroadcastFailed { .. }
+        ));
+    }
 
     const MAINNET_ADDR: &str = "bc1qvrl2849aggm6qry9ea7xqp2kk39j8vaa8r3cwg";
 

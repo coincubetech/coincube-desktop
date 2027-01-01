@@ -670,6 +670,9 @@ impl From<&TransferError> for UserError {
             }
             TransferFailurePoint::WhileSending => "Your funds were not moved.",
             TransferFailurePoint::OutcomeUnknown => "Your transfer may have been sent.",
+            TransferFailurePoint::WhileConverting => {
+                "Your USDB may still be converting to bitcoin."
+            }
         };
         let and_then = |next: &str| format!("{reassurance} {next}");
 
@@ -746,6 +749,14 @@ impl From<&TransferError> for UserError {
             TransferError::BroadcastOutcomeUnknown { .. } => (
                 "Transfer status unknown".to_string(),
                 and_then("Check Activity in the sending Cube before starting another transfer."),
+                CC_XFER_BROADCAST,
+                false,
+            ),
+            TransferError::ConversionSettling => (
+                "Your transfer wasn't sent".to_string(),
+                and_then(
+                    "Check Activity before you transfer again, because another transfer now could convert more USDB.",
+                ),
                 CC_XFER_BROADCAST,
                 false,
             ),
@@ -1193,6 +1204,7 @@ mod tests {
             T::BroadcastOutcomeUnknown {
                 detail: "detail".into(),
             },
+            T::ConversionSettling,
         ];
         for w in wallets {
             all.push(T::WalletUnavailable(w));
@@ -1264,7 +1276,9 @@ mod tests {
                     e,
                     u.guidance
                 ),
-                TransferFailurePoint::WhileSending | TransferFailurePoint::OutcomeUnknown => {
+                TransferFailurePoint::WhileSending
+                | TransferFailurePoint::OutcomeUnknown
+                | TransferFailurePoint::WhileConverting => {
                     assert!(
                         !u.guidance.contains("Nothing was sent"),
                         "{:?} was submitted — it must not claim nothing was sent: {:?}",
@@ -1290,6 +1304,7 @@ mod tests {
             T::InvalidFeerate,
             T::DestinationRejected { detail: "x".into() },
             T::BroadcastOutcomeUnknown { detail: "x".into() },
+            T::ConversionSettling,
         ] {
             let u: UserError = (&e).into();
             assert!(!u.retryable, "{:?} should not offer a retry", e);
