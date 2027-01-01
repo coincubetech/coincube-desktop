@@ -87,6 +87,10 @@ pub enum SparkSendPhase {
     Sent(SendPaymentOk),
     /// Any step failed. Carries the user-visible message.
     Error(String),
+    /// The payment was not made, because a USDB conversion may still be
+    /// settling. Kept apart from [`Self::Error`]: "Try again" could convert a
+    /// second time.
+    ConversionSettling,
     /// A *cross-chain* send failed. Kept apart from [`Self::Error`] because the
     /// safe next step depends on the route *and* the quote: a retry re-sends the
     /// **same** prepared quote — dedup-safe via the provider's swap id — while
@@ -1663,6 +1667,12 @@ impl SparkSend {
     fn record_send_rejection(&mut self, reason: String) {
         self.pending_send = None;
         self.accepted_send = None;
+        // `contains`: a late answer carries the client's own prefix.
+        if coincube_spark_protocol::is_conversion_still_settling(&reason) {
+            self.cross_chain_prepare = None;
+            self.phase = SparkSendPhase::ConversionSettling;
+            return;
+        }
         if reason == coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH {
             self.tampered_request = Some(self.destination_input.trim().to_string());
             self.recipient_receipt = None;
@@ -2019,6 +2029,15 @@ impl SparkSend {
                     },
                 )),
                 Err(e) => {
+                    // No re-send on any rail, whatever the route's policy: a
+                    // USDB conversion may be settling, or the bridge refused
+                    // before sending, which starts over from the review.
+                    let not_sent = matches!(
+                        &e,
+                        SparkClientError::BridgeError { message, .. }
+                            if coincube_spark_protocol::is_conversion_still_settling(message)
+                                || message.contains("Nothing was sent.")
+                    );
                     let msg = match e {
                         SparkClientError::BridgeError { ref message, .. }
                             if message == coincube_spark_protocol::RECIPIENT_BINDING_MISMATCH =>
@@ -2027,6 +2046,7 @@ impl SparkSend {
                         }
                         _ => e.to_string(),
                     };
+                    let policy = policy.filter(|_| !not_sent);
                     Message::View(crate::app::view::Message::SparkSend(match policy {
                         Some(p) => SparkSendMessage::CrossChainSendFailed(msg, p),
                         None => SparkSendMessage::SendFailed(msg),
@@ -6233,6 +6253,28 @@ mod tests {
         let _ = send(&mut panel, SparkSendMessage::SendFailed("nope".to_string()));
         assert!(matches!(panel.phase, SparkSendPhase::Error(_)));
         assert!(panel.pending_send.is_none());
+    }
+
+    /// The conversion a payment needed is still running: not a failure to try
+    /// again, on time or late, and no cross-chain quote is kept to re-send.
+    #[test]
+    fn a_send_whose_conversion_is_still_settling_offers_no_retry() {
+        let text = coincube_spark_protocol::CONVERSION_STILL_SETTLING;
+        let late = SparkClientError::BridgeError {
+            kind: ErrorKind::Sdk,
+            message: text.to_string(),
+        }
+        .to_string();
+        for message in [
+            SparkSendMessage::SendFailed(text.to_string()),
+            SparkSendMessage::ReconcileFinished(ReconcileOutcome::DefinitelyFailed(late)),
+        ] {
+            let mut panel = unknown_outcome_panel(RetryGuard::None);
+            let _ = send(&mut panel, message);
+            assert!(matches!(panel.phase, SparkSendPhase::ConversionSettling));
+            assert!(panel.pending_send.is_none());
+            assert!(panel.cross_chain_prepare.is_none());
+        }
     }
 
     /// A same-key retry of a payment that ended `Failed`: the SDK hands back

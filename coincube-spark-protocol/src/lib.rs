@@ -322,8 +322,8 @@ pub enum Method {
     /// `BadRequest`.
     ///
     /// An [`ErrorKind::Sdk`] error can come after the SDK has sent the input
-    /// to the pool: at `a38117d` it gives up waiting for the output after
-    /// 30 s and returns an error, and the output can still arrive. So the gui
+    /// to the provider: it gives up waiting for the output after about 60 s
+    /// and returns an error, and the output can still arrive. So the gui
     /// treats an `Sdk` error as an unknown outcome too, and reconciles from
     /// Activity before it offers another swap. A retry can't be made safe
     /// with an idempotency key, because the bridge drops the key for any
@@ -476,6 +476,19 @@ pub struct SendPaymentParams {
     /// gated by [`CrossChainQuote::retry_safe`] and the panel's retry policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+}
+
+/// Error text for a send that was not made because a USDB conversion may still
+/// be settling: the one it needed, or an earlier one. Definite about the
+/// payment, but not a plain failure: trying again could convert twice.
+pub const CONVERSION_STILL_SETTLING: &str =
+    "Nothing was paid. Your USDB may still be converting to bitcoin. Check Activity before you \
+     pay again, because paying again now could convert more USDB.";
+
+/// Whether a send's error text is [`CONVERSION_STILL_SETTLING`], with or
+/// without the prefix a client adds to it.
+pub fn is_conversion_still_settling(message: &str) -> bool {
+    message.contains(CONVERSION_STILL_SETTLING)
 }
 
 pub const RECIPIENT_BINDING_MISMATCH: &str =
@@ -1079,20 +1092,15 @@ pub struct ConversionQuote {
     /// about the slippage cap with no adjustment; see [`SwapAmount::Exact`].
     pub amount_in: AssetAmount,
     /// Estimated amount received. The least the conversion will deliver
-    /// depends on the SDK's path (`flashnet.rs` at `a38117d`):
+    /// depends on the SDK's path:
     ///
-    /// - a swap, which is an exact input in both directions (S3b). This is
-    ///   not a floor: the SDK prices an exact input again when it is sent and
-    ///   signs that price less [`Self::max_slippage_bps`] as the minimum. Out
-    ///   of USDB this figure already has the cap taken off the simulated
-    ///   output; out of bitcoin it is the simulated output. The bridge
-    ///   refuses a swap whose price moved against the user by more than the
-    ///   cap since this estimate, so the least it delivers is about this
-    ///   figure less the cap out of USDB, and less twice the cap out of
-    ///   bitcoin;
-    /// - toward a target (a pay-from conversion): this is the simulated
-    ///   output, and the minimum is the target, about this figure less
-    ///   [`Self::max_slippage_bps`].
+    /// - a swap: this is not a floor. The bridge prepares it again just
+    ///   before sending, spending at most [`Self::amount_in`], and refuses a
+    ///   price that moved against the user by more than
+    ///   [`Self::max_slippage_bps`] since this estimate. The SDK then prices
+    ///   it once more. Out of USDB it signs that less the cap as the minimum;
+    ///   out of bitcoin the minimum is the USDB the prepare targets;
+    /// - toward a target (a pay-from conversion): the minimum is the target.
     ///
     /// Below the minimum the conversion fails and is refunded.
     pub amount_out: AssetAmount,
@@ -1320,8 +1328,8 @@ pub struct PaymentDetailSummary {
 pub struct PaymentConversionSummary {
     /// The SDK's `conversion_details.status` when the payment has them,
     /// otherwise the row's own AMM `conversion_info` status, otherwise
-    /// `Pending`. A self-transfer's row has no `conversion_details` at
-    /// `a38117d`, so a swap's status comes from its AMM information.
+    /// `Pending`. A swap's row has `conversion_details` only once its two
+    /// legs are linked, so until then its status is the AMM one.
     /// `Completed` only once the payment itself is completed; a completed
     /// conversion on a payment that failed is `Failed`, since nothing
     /// arrived. Updated in place by [`Event::SwapStatusChanged`].
@@ -1329,10 +1337,16 @@ pub struct PaymentConversionSummary {
     /// What the BTC ⇄ USDB step converted. `None` until the SDK fills in the
     /// steps, which it does later from child payments, or when there is no
     /// BTC ⇄ USDB step. The SDK builds steps only for a payment with
-    /// `conversion_details`, so a swap's own row has none: Activity shows its
-    /// own amount.
+    /// `conversion_details`, so a swap's own row has none until its legs are
+    /// linked: Activity shows its own amount.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amounts: Option<ConversionAmounts>,
+    /// The row is itself one side of the conversion, not a payment that a
+    /// conversion funded. A sent row with this is a conversion that hasn't
+    /// delivered or been refunded: once it has, the SDK lists that side
+    /// under the received row or the payment instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_leg: bool,
 }
 
 /// Both sides of a BTC ⇄ USDB conversion, each with its denomination.
@@ -3308,6 +3322,7 @@ mod tests {
                     from: usdb(BIG),
                     to: sats(15_003),
                 }),
+                is_leg: false,
             }),
             ..Default::default()
         };
@@ -3329,10 +3344,19 @@ mod tests {
         let pending = PaymentConversionSummary {
             status: SwapStatus::Pending,
             amounts: None,
+            is_leg: false,
         };
         assert_eq!(
             serde_json::to_value(&pending).expect("serialize"),
             json!({ "status": "pending" })
+        );
+        let leg = PaymentConversionSummary {
+            is_leg: true,
+            ..pending.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&leg).expect("serialize"),
+            json!({ "status": "pending", "is_leg": true })
         );
         let back: PaymentConversionSummary =
             serde_json::from_value(json!({ "status": "pending" })).expect("parse");

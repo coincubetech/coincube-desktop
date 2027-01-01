@@ -92,6 +92,7 @@ pub fn mainnet_config(api_key: String) -> breez_sdk_spark::Config {
             leeway_sat_per_vbyte: 5,
         },
         proportional_ppm: None,
+        fixed_sats: None,
     });
     config
 }
@@ -178,6 +179,7 @@ mod tests {
                     leeway_sat_per_vbyte: 5
                 },
                 proportional_ppm: None,
+                fixed_sats: None,
             })
         ));
     }

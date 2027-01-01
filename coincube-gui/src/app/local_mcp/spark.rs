@@ -302,12 +302,13 @@ fn project_summary(
     }
 }
 
-/// One coarse activity row. A received row carrying a BTC/USDB conversion is
-/// the wallet converting its own funds, so it is a self transfer whose state
-/// is the conversion's.
+/// One coarse activity row. A received row carrying a BTC/USDB conversion, or
+/// the sent side of one that hasn't ended, is the wallet converting its own
+/// funds, so it is a self transfer whose state is the conversion's.
 fn project_payment(payment: &PaymentSummary, activity_key: &[u8; 32]) -> wire::Transaction {
     let received = payment.direction.eq_ignore_ascii_case("Receive");
-    let conversion = payment.details.conversion.as_ref().filter(|_| received);
+    let conversion =
+        (payment.details.conversion.as_ref()).filter(|conversion| received || conversion.is_leg);
     let (kind, status) = match conversion {
         Some(conversion) => (
             wire::TransactionKind::SelfTransfer,
@@ -519,6 +520,7 @@ pub(super) mod fake {
                     amount: 777_000_008,
                 },
             }),
+            is_leg: false,
         });
         payment
     }
@@ -574,6 +576,18 @@ mod tests {
             wire::Response::History(history) => history,
             _ => panic!("history"),
         }
+    }
+
+    #[test]
+    fn a_conversions_open_sent_side_is_a_pending_self_transfer() {
+        let key = super::super::new_activity_key();
+        let mut row = conversion(payment("leg", "Send", "Completed", 1), SwapStatus::Pending);
+        let funded = project_payment(&row, &key);
+        assert!(matches!(funded.kind, wire::TransactionKind::Outgoing));
+        row.details.conversion.as_mut().unwrap().is_leg = true;
+        let leg = project_payment(&row, &key);
+        assert!(matches!(leg.kind, wire::TransactionKind::SelfTransfer));
+        assert!(matches!(leg.status, wire::TransactionStatus::Pending));
     }
 
     #[test]

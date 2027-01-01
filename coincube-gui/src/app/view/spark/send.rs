@@ -524,6 +524,7 @@ pub fn send_step(phase: &SparkSendPhase) -> usize {
         SparkSendPhase::Prepared(_)
         | SparkSendPhase::Sending
         | SparkSendPhase::CrossChainFailed { .. }
+        | SparkSendPhase::ConversionSettling
         | SparkSendPhase::OutcomeUnknown { .. } => 1,
         SparkSendPhase::Sent(_) => 2,
         SparkSendPhase::Idle | SparkSendPhase::Preparing | SparkSendPhase::Error(_) => 0,
@@ -687,6 +688,24 @@ fn phase_body<'a>(view: &SparkSendView<'a>) -> Element<'a, Message> {
             // Handled by the full-screen celebration in render()
             Container::new(Column::new()).into()
         }
+
+        SparkSendPhase::ConversionSettling => Container::new(
+            Column::new()
+                .spacing(10)
+                .push(h4_bold(localized_copy("Not paid yet")))
+                .push(p1_regular(localized_copy(
+                    coincube_spark_protocol::CONVERSION_STILL_SETTLING,
+                )))
+                .push(Space::new().height(Length::Fixed(8.0)))
+                .push(
+                    button::primary(None, localized_copy("Done"))
+                        .on_press(Message::SparkSend(SparkSendMessage::Reset))
+                        .width(Length::Fixed(140.0)),
+                ),
+        )
+        .padding(16)
+        .style(theme::card::simple)
+        .into(),
 
         SparkSendPhase::Error(err) => Container::new(
             Column::new()

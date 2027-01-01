@@ -378,10 +378,9 @@ fn spark_route_presentation(
 
 fn spark_conversion_presentation(
     conversion: &coincube_spark_protocol::PaymentConversionSummary,
-    token_amount: Option<u64>,
+    to_usdb: bool,
 ) -> (&'static str, String, StatusFilter) {
     use coincube_spark_protocol::SwapStatus;
-    let to_usdb = token_amount.is_some();
     // Only a completed conversion is "Converted": one still
     // settling, or one that failed, says so, as the Swap
     // screen's result does.
@@ -406,7 +405,7 @@ fn spark_conversion_presentation(
 fn spark_entry_facts(
     payment: &PaymentSummary,
     conversion: Option<&coincube_spark_protocol::PaymentConversionSummary>,
-    received: bool,
+    own_conversion: bool,
     invoice: &Option<String>,
     description: &Option<String>,
     identifiers: &[Fact],
@@ -414,7 +413,7 @@ fn spark_entry_facts(
     let mut facts = Vec::new();
     if let Some(amounts) = conversion.and_then(|conversion| conversion.amounts) {
         facts.push((
-            if received {
+            if own_conversion {
                 "Conversion"
             } else {
                 "Paid from USDB"
@@ -636,18 +635,24 @@ impl Entry {
         };
         // A BTC ⇄ USDB conversion (S3): a received row with one is the
         // conversion itself (a swap, an auto-convert, or the refund of one);
-        // a sent row with one is a send that a conversion funded.
+        // a sent row with one is a send that a conversion funded, unless it
+        // is the sent side of a conversion that hasn't ended.
         let conversion = details.conversion.as_ref();
-        let converted = conversion.filter(|_| received);
+        let converted = conversion.filter(|conversion| received || conversion.is_leg);
         let (rail, fallback_title, status) = match converted {
-            Some(conversion) => spark_conversion_presentation(conversion, payment.token_amount),
+            Some(conversion) => spark_conversion_presentation(
+                conversion,
+                // A received row names what it is converted into; a sent one,
+                // what it is converted out of.
+                payment.token_amount.is_some() == received,
+            ),
             None => (rail, fallback_title, status),
         };
         let description = non_empty(payment.description.as_deref());
         let facts = spark_entry_facts(
             &payment,
             conversion,
-            received,
+            converted.is_some(),
             &invoice,
             &description,
             &identifiers,
@@ -2693,6 +2698,7 @@ mod tests {
                             amount: 15_003,
                         },
                     }),
+                    is_leg: false,
                 }),
                 ..Default::default()
             },
@@ -2751,6 +2757,27 @@ mod tests {
             (refunded.status, refunded.status_label.as_str()),
             (StatusFilter::Failed, "Refunded")
         );
+
+        // A swap that hasn't ended lists its sent side: still a conversion.
+        let open = |token_amount, status| {
+            let mut row = conversion_row(token_amount, status, "send");
+            row.details.conversion.as_mut().unwrap().is_leg = true;
+            let entry = Entry::spark(row);
+            (entry.title.clone(), entry.status, entry.status_label)
+        };
+        assert_eq!(
+            open(None, SwapStatus::Pending),
+            (
+                "Converting to USDB".into(),
+                StatusFilter::Pending,
+                "Pending".into()
+            )
+        );
+        assert_eq!(
+            open(Some(12_400_000), SwapStatus::Pending).0,
+            "Converting to bitcoin"
+        );
+        assert_eq!(open(None, SwapStatus::RefundNeeded).2, "Refunding");
 
         // A send a conversion funded keeps its own row and names the source.
         let funded = Entry::spark(conversion_row(None, SwapStatus::Completed, "send"));

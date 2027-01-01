@@ -29,14 +29,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use breez_sdk_spark::{
     default_storage_path, ConversionOptions, ConversionType, FetchConversionLimitsRequest,
-    GetInfoRequest, Network as SparkNetwork, Payment, PaymentDetails, PaymentMethod,
-    PaymentRequest, PaymentStatus, PaymentType, PrepareSendPaymentRequest,
-    PrepareSendPaymentResponse, PublicKey, ReceivePaymentMethod, ReceivePaymentRequest,
-    SendPaymentMethod, SendPaymentRequest, SqliteStorage, Storage,
+    GetInfoRequest, GetPaymentRequest, ListPaymentsRequest, Network as SparkNetwork, Payment,
+    PaymentDetails, PaymentMethod, PaymentRequest, PaymentStatus, PaymentType,
+    PrepareSendPaymentRequest, PrepareSendPaymentResponse, PublicKey, ReceivePaymentMethod,
+    ReceivePaymentRequest, SdkError, SendPaymentMethod, SendPaymentRequest, SqliteStorage, Storage,
 };
 use coincube_spark_protocol::{
     AutoConvertBreaker, AutoConvertState, Event as ProtocolEvent, CONVERSION_MAX_SLIPPAGE_BPS,
@@ -65,9 +66,71 @@ const PROBE_TARGET_UNITS: u128 = 1_000_000;
 const PROBE_ESCALATIONS: usize = 3;
 const PROBE_GROWTH: u128 = 10;
 
-/// Quotes allowed after the price probe. Each one after the first shrinks the
-/// target by how far the previous quote overshot the received sats.
-const SIZING_ROUNDS: usize = 3;
+/// Quotes allowed after the price probe. Each one after the first corrects the
+/// target by how far the previous quote missed the received sats.
+const SIZING_ROUNDS: usize = 4;
+
+/// One US cent in USDB base units. Orchestra delivers USDB in whole cents and
+/// the SDK sizes the input for a target rounded up to one (`output_quantum`
+/// in `token_conversion/orchestra.rs` at the pin), so targets are whole cents.
+const USDB_CENT_UNITS: u128 = 10_000;
+
+/// How the SDK reports a conversion that was sent and is still settling: its
+/// `ConversionError::Pending`, or the delivered funds not claimed in time
+/// (`complete_conversion_and_send`). It has no typed error for either.
+const STILL_SETTLING: [&str; 2] = [
+    "Conversion pending: ",
+    "Timeout waiting for conversion to complete: ",
+];
+
+/// Whether a send's error says its conversion was sent and is still settling.
+/// The conversion ends later, in the background. A payment it was meant to
+/// fund was not made: the SDK pays only once the converted funds are in.
+pub(crate) fn still_settling(reason: &str) -> bool {
+    STILL_SETTLING.iter().any(|text| reason.contains(text))
+}
+
+/// How the SDK reports a deposit that failed. It can have gone out anyway, so
+/// the SDK keeps following the order (`convert` in
+/// `token_conversion/orchestra.rs` at the pin).
+const DEPOSIT_FAILED: &str = "Deposit failed: ";
+
+/// Whether a payment's error leaves USDB that may still be converting, so
+/// that paying again could convert twice.
+pub(crate) fn may_be_converting(reason: &str) -> bool {
+    still_settling(reason) || reason.contains(DEPOSIT_FAILED)
+}
+
+/// How the SDK refuses a conversion whose final quote no longer covers the
+/// target. It checks before it deposits anything (`convert` in
+/// `token_conversion/orchestra.rs` at the pin), so nothing was sent.
+const PRICE_MOVED: &str = "The price moved: ";
+
+/// Whether a send's error says the price moved before anything was sent.
+pub(crate) fn price_moved(reason: &str) -> bool {
+    reason.contains(PRICE_MOVED)
+}
+
+/// How long an unsettled conversion holds back new receives
+/// ([`Converter::unsettled`]): as long as the SDK follows one
+/// (`IN_FLIGHT_ABANDONED_SECS` at the pin). After that it never tags a
+/// refund, so waiting longer would tell nothing.
+const UNSETTLED_SECS: u64 = 24 * 60 * 60;
+
+/// How [`quote_error`] starts for an amount under the provider's minimum.
+const BELOW_MINIMUM: &str = "Conversion amount is below the minimum";
+
+/// A failed prepare as text, marked when the amount was under the minimum.
+fn quote_error(error: &SdkError) -> String {
+    match error {
+        SdkError::ConversionAmountOutOfRange {
+            reason,
+            too_small: true,
+            ..
+        } if !reason.contains(BELOW_MINIMUM) => format!("{BELOW_MINIMUM}: {reason}"),
+        error => error.to_string(),
+    }
+}
 
 /// Receives remembered so a repeated `PaymentSucceeded` isn't counted twice.
 const SEEN_PAYMENTS: usize = 256;
@@ -102,6 +165,13 @@ struct Saved {
     /// what such a bridge writes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unresolved_swap: bool,
+    /// The receives in `pending_sats` not checked yet ([`checked_receives`]).
+    /// Nothing converts until each is known not to be a conversion's refund.
+    ///
+    /// Added within version 1, like `unresolved_swap`. A bridge from before
+    /// it converts them unchecked, as it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unchecked: Vec<Receipt>,
 }
 
 impl Default for Saved {
@@ -112,6 +182,7 @@ impl Default for Saved {
             breaker: AutoConvertBreaker::Ready,
             pending_sats: 0,
             unresolved_swap: false,
+            unchecked: Vec::new(),
         }
     }
 }
@@ -242,7 +313,7 @@ impl SeenPayments {
 }
 
 /// One incoming bitcoin payment that counts toward auto-convert.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub payment_id: String,
     pub sats: u64,
@@ -256,6 +327,10 @@ pub struct Receipt {
 /// left out, not only an AMM leg. So none of these can start a conversion:
 /// a send, a token receive (the USDB a conversion delivers), a conversion's
 /// own legs, a refunded conversion, or a cross-chain leg.
+///
+/// A refund of bitcoin can be reported before the SDK tags it as one, so a
+/// receive that counts here is checked again before it is converted
+/// ([`checked_receives`]).
 pub fn eligible_receive(payment: &Payment) -> Option<Receipt> {
     if payment.payment_type != PaymentType::Receive
         || payment.status != PaymentStatus::Completed
@@ -305,7 +380,7 @@ pub fn conversion_options_at(max_slippage_bps: u32) -> ConversionOptions {
     ConversionOptions {
         conversion_type: ConversionType::FromBitcoin,
         max_slippage_bps: Some(max_slippage_bps),
-        // The SDK default: 30 s to see the converted USDB arrive.
+        // The SDK default: 60 s to see the converted USDB arrive.
         completion_timeout_secs: None,
     }
 }
@@ -321,9 +396,15 @@ pub fn prepare_request(own_spark_address: &str, usdb_target: u128) -> PrepareSen
 /// at `max_slippage_bps`.
 ///
 /// The SDK takes bitcoin → USDB only as a USDB target, never as an exact sats
-/// input (`sdk/payments/conversion.rs` at the pin), and pads the sats it
-/// spends by up to the slippage cap. [`convert`] sizes the target so the
-/// sats spent stay within what was received.
+/// input (`uses_amount_in` in `sdk/payments/conversion.rs` at the pin), and
+/// pads the sats it spends by up to the slippage cap. [`convert`] sizes the
+/// target so the sats quoted stay within what was received.
+///
+/// The SDK sizes the input again when the conversion is sent, from the price
+/// then, so it can spend a little more or less than was quoted. Until 0.28.1 a
+/// prepare whose amount was raised to the estimate's output spent exactly the
+/// quoted sats. Since 0.30.0 that asks for the output as a *minimum* and
+/// spends more, so the prepare is sent as the SDK returned it.
 pub fn prepare_request_at(
     own_spark_address: &str,
     usdb_target: u128,
@@ -388,9 +469,9 @@ pub fn checked_sats_in_at(
 }
 
 /// The sats a conversion of `budget` aims to spend: a little under it, so the
-/// pool's rounding doesn't push a quote over. A send spends exactly the
-/// quote's sats ([`exact_input`]), so this margin is only for sizing. What it
-/// leaves stays bitcoin (see [`AutoConvert::record_success`]).
+/// rounding doesn't push a quote over, and a small price move between the
+/// quote and the send still fits. What it leaves stays bitcoin (see
+/// [`AutoConvert::record_success`]).
 pub(crate) fn sizing_aim(budget: u128) -> u128 {
     budget.saturating_sub(budget / 1_000 + 1)
 }
@@ -398,29 +479,9 @@ pub(crate) fn sizing_aim(budget: u128) -> u128 {
 /// Whether a conversion of `budget` sats clears the pool's minimum input
 /// `min_sats`, with the sizing margin below its aim as well as above it, so
 /// a quote's rounding can't land under the minimum. The pool refuses such a
-/// quote, and the refusal doesn't say so in a form the bridge can rely on
-/// (a Flashnet error string at the pin), so it would count as a failure.
-/// Short of that, the sats wait for the next receive.
+/// quote, so short of that the sats wait for the next receive, unquoted.
 pub(crate) fn clears_min_input(budget: u128, min_sats: u128) -> bool {
     sizing_aim(sizing_aim(budget)) >= min_sats
-}
-
-/// Make a checked auto-convert prepare spend exactly its quoted sats.
-///
-/// As prepared, the send converts toward a USDB target, and sending resolves
-/// the conversion again and spends whatever sats the pool asks for then
-/// (`FlashnetTokenConverter::convert` → `resolve_conversion` at the pin), so
-/// a price move could spend more than was received. The SDK sends an exact
-/// input, `ConversionAmount::AmountIn(estimate.amount_in)`, when the prepared
-/// amount is at least the estimate's output (`uses_amount_in` in
-/// `sdk/payments/conversion.rs` at the pin): the same exact-sats conversion
-/// its own Stable Balance ran per receive. So the amount is set to the
-/// output, in the same USDB units. The pool then takes exactly `amount_in`
-/// sats, and the slippage cap bounds the USDB out at send time.
-pub fn exact_input(prepared: &mut PrepareSendPaymentResponse) {
-    if let Some(estimate) = &prepared.conversion_estimate {
-        prepared.amount = estimate.amount_out;
-    }
 }
 
 /// `target` scaled to spend at most `budget_sats`, given that it was quoted
@@ -460,6 +521,48 @@ pub trait Converter: Send + Sync {
     /// nothing moved, because the SDK can time out waiting for a conversion
     /// that still completes.
     async fn send(&self, prepared: Self::Prepared) -> Result<(), String>;
+    /// Whether bitcoin sent into a conversion may still come back as a
+    /// refund: one sent within [`UNSETTLED_SECS`] hasn't ended. The SDK tags
+    /// a refund before it marks the conversion ended.
+    async fn unsettled(&self) -> Result<bool, String>;
+    /// Whether the payment still counts ([`eligible_receive`]), read anew.
+    async fn still_counts(&self, payment_id: &str) -> Result<bool, String>;
+}
+
+/// Whether `payment` is bitcoin sent into a conversion that hasn't ended.
+fn is_unsettled_leg(payment: &Payment) -> bool {
+    matches!(payment.details, Some(PaymentDetails::Spark { .. }))
+        && crate::swap::is_open_sent_leg(payment)
+}
+
+/// Whether `payment` is USDB sent into a conversion that hasn't ended.
+fn is_unsettled_usdb_leg(payment: &Payment) -> bool {
+    matches!(payment.details, Some(PaymentDetails::Token { .. }))
+        && crate::swap::is_open_sent_leg(payment)
+}
+
+/// Whether a payment sent within [`UNSETTLED_SECS`] matches `leg`. An
+/// unsettled conversion's sent leg has no parent, so the SDK lists it, from
+/// the first sync after it was sent.
+async fn sent_recently(sdk: &SdkHandle, leg: fn(&Payment) -> bool) -> Result<bool, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    sdk.sdk
+        .list_payments(ListPaymentsRequest {
+            type_filter: Some(vec![PaymentType::Send]),
+            from_timestamp: Some(now.saturating_sub(UNSETTLED_SECS)),
+            ..Default::default()
+        })
+        .await
+        .map(|response| response.payments.iter().any(leg))
+        .map_err(|e| e.to_string())
+}
+
+/// Whether USDB sent into a conversion may still arrive as bitcoin.
+pub(crate) async fn usdb_unsettled(sdk: &SdkHandle) -> Result<bool, String> {
+    sent_recently(sdk, is_unsettled_usdb_leg).await
 }
 
 /// [`Converter`] on the Spark SDK.
@@ -554,7 +657,7 @@ impl Converter for SdkConverter {
 
     async fn quote(&self, usdb_target: u128) -> Result<Quote<Self::Prepared>, String> {
         let own_address = self.own_address().await?;
-        let mut prepared = self
+        let prepared = self
             .sdk
             .sdk
             .prepare_send_payment(prepare_request_at(
@@ -563,9 +666,8 @@ impl Converter for SdkConverter {
                 self.max_slippage_bps,
             ))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| quote_error(&e))?;
         let sats_in = checked_sats_in_at(&prepared, own_address, self.max_slippage_bps)?;
-        exact_input(&mut prepared);
         Ok(Quote { sats_in, prepared })
     }
 
@@ -583,6 +685,21 @@ impl Converter for SdkConverter {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    async fn unsettled(&self) -> Result<bool, String> {
+        sent_recently(&self.sdk, is_unsettled_leg).await
+    }
+
+    async fn still_counts(&self, payment_id: &str) -> Result<bool, String> {
+        self.sdk
+            .sdk
+            .get_payment(GetPaymentRequest {
+                payment_id: payment_id.to_string(),
+            })
+            .await
+            .map(|response| eligible_receive(&response.payment).is_some())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// How a conversion attempt ended short of a conversion.
@@ -593,6 +710,9 @@ pub(crate) enum Shortfall {
     TooSmall,
     /// The attempt failed. `sent` is whether funds may have moved.
     Failed { reason: String, sent: bool },
+    /// The sats were sent, but the conversion hadn't settled when the SDK
+    /// stopped waiting. It settles, or is refunded, in the background.
+    Settling { reason: String },
     /// The switch changed before sending: nothing was sent.
     Cancelled,
 }
@@ -614,6 +734,8 @@ fn not_sent(reason: String) -> Shortfall {
 /// change takes the gate first, so a switch either lands before the check
 /// and stops the send, or waits until the send has finished: Off is never
 /// acknowledged while a conversion it would have stopped can still start.
+///
+/// A price that moved before anything was sent gets one new quote.
 async fn convert<C: Converter>(
     converter: &C,
     budget_sats: u64,
@@ -621,30 +743,44 @@ async fn convert<C: Converter>(
     auto_convert: &Mutex<AutoConvert>,
     epoch: u64,
 ) -> Result<u128, Shortfall> {
-    let quote = fitted_quote(converter, budget_sats, limits).await?;
-    let gate = auto_convert.lock().await.send_gate();
-    let _sending = gate.lock().await;
-    if !auto_convert.lock().await.still_wanted(epoch) {
-        return Err(Shortfall::Cancelled);
+    let mut requoted = false;
+    loop {
+        let quote = fitted_quote(converter, budget_sats, limits).await?;
+        let gate = auto_convert.lock().await.send_gate();
+        let sending = gate.lock().await;
+        if !auto_convert.lock().await.still_wanted(epoch) {
+            return Err(Shortfall::Cancelled);
+        }
+        let Err(reason) = converter.send(quote.prepared).await else {
+            return Ok(quote.sats_in);
+        };
+        drop(sending);
+        if still_settling(&reason) {
+            return Err(Shortfall::Settling { reason });
+        }
+        if !price_moved(&reason) {
+            return Err(Shortfall::Failed { reason, sent: true });
+        }
+        if requoted {
+            return Err(not_sent(reason));
+        }
+        requoted = true;
     }
-    converter
-        .send(quote.prepared)
-        .await
-        .map_err(|reason| Shortfall::Failed { reason, sent: true })?;
-    Ok(quote.sats_in)
 }
 
 /// A prepared bitcoin → USDB conversion whose sats fit `budget_sats`. Also
 /// sizes a swap out of bitcoin (`crate::swap`).
 ///
 /// A quote at a probe target gives the price. The target is scaled to the
-/// budget and re-quoted, shrinking it while the pool's rounding and slippage
-/// pad overshoot, until a quote fits the budget.
+/// budget and re-quoted, up or down, until a quote fits the budget closely or
+/// the rounds run out; the closest fit is used. One scaling isn't enough: the
+/// provider's fee has a fixed minimum (one cent), so a small probe prices a
+/// large conversion about 1% too dear, and that much would stay unconverted.
 ///
-/// Flashnet states a minimum for one side of a pair only
-/// (`get_min_amounts` at the pin). With a minimum output, the probe asks for
-/// at least that. With only a minimum input, a probe that costs fewer sats is
-/// refused, so a refused probe is retried larger ([`PROBE_ESCALATIONS`]).
+/// A minimum output only counts when the provider states no minimum input
+/// ([`output_minimum`]), though the probe asks for at least it. With only a
+/// minimum input, a probe that costs fewer sats is refused, so a refused
+/// probe is retried larger ([`PROBE_ESCALATIONS`]).
 pub(crate) async fn fitted_quote<C: Converter>(
     converter: &C,
     budget_sats: u64,
@@ -652,7 +788,11 @@ pub(crate) async fn fitted_quote<C: Converter>(
 ) -> Result<Quote<C::Prepared>, Shortfall> {
     let budget = u128::from(budget_sats);
     let aim = sizing_aim(budget);
-    let mut probe_target = limits.min_to_units.unwrap_or(0).max(PROBE_TARGET_UNITS);
+    let mut probe_target = limits
+        .min_to_units
+        .unwrap_or(0)
+        .max(PROBE_TARGET_UNITS)
+        .next_multiple_of(USDB_CENT_UNITS);
     let mut probe = converter.quote(probe_target).await;
     if limits.min_to_units.is_none() && limits.min_from_sats.is_some() {
         for _ in 0..PROBE_ESCALATIONS {
@@ -664,22 +804,101 @@ pub(crate) async fn fitted_quote<C: Converter>(
         }
     }
     let probe = probe.map_err(not_sent)?;
-    let mut target = scale_target(probe_target, probe.sats_in, aim)
-        .ok_or_else(|| not_sent("the pool quoted no bitcoin input".to_string()))?;
+    let min_out = output_minimum(limits.min_from_sats, limits.min_to_units);
+    let rescale = |target, sats_in| {
+        scale_target(target, sats_in, aim)
+            .map(whole_cents)
+            .ok_or_else(|| not_sent("the pool quoted no bitcoin input".to_string()))
+    };
+    let mut target = rescale(probe_target, probe.sats_in)?;
+    // The closest fit so far, and the target it was quoted at.
+    let mut best: Option<(u128, Quote<C::Prepared>)> = None;
+    // The smallest target known to cost more than the budget.
+    let mut too_dear: Option<u128> = None;
+    // A target refused as below the minimum. Rounding down to a cent can put
+    // it there when the next cent still fits the budget, so that is tried.
+    let mut too_small: Option<u128> = None;
     for _ in 0..SIZING_ROUNDS {
-        if target == 0 || limits.min_to_units.is_some_and(|min| target < min) {
+        if target == 0 || min_out.is_some_and(|min| target < min) {
+            return best.map(|(_, quote)| quote).ok_or(Shortfall::TooSmall);
+        }
+        let quote = match converter.quote(target).await {
+            Ok(quote) => quote,
+            // A closer fit isn't worth failing over.
+            Err(_) if best.is_some() => break,
+            Err(reason) if reason.contains(BELOW_MINIMUM) => {
+                let next = target + USDB_CENT_UNITS;
+                if too_small.is_some() || too_dear.is_some_and(|limit| next >= limit) {
+                    return Err(Shortfall::TooSmall);
+                }
+                too_small = Some(target);
+                target = next;
+                continue;
+            }
+            Err(reason) => return Err(not_sent(reason)),
+        };
+        let sats_in = quote.sats_in;
+        let mut next = rescale(target, sats_in)?;
+        if sats_in > budget {
+            too_dear = Some(target);
+            // Rounding must not hold it at a target that overshot.
+            next = next.min(target.saturating_sub(USDB_CENT_UNITS));
+        } else {
+            if best.as_ref().is_none_or(|(fit, _)| target > *fit) {
+                best = Some((target, quote));
+            }
+            if sats_in >= closely_fits(budget) {
+                break;
+            }
+        }
+        if let Some(limit) = too_dear {
+            next = next.min(limit.saturating_sub(USDB_CENT_UNITS));
+        }
+        // Nothing between the closest fit and what costs too much.
+        if best.as_ref().is_some_and(|(fit, _)| next <= *fit) {
+            break;
+        }
+        // Nothing between what is too small and what costs too much.
+        if best.is_none() && too_small.is_some_and(|limit| next <= limit) {
             return Err(Shortfall::TooSmall);
         }
-        let quote = converter.quote(target).await.map_err(not_sent)?;
-        if quote.sats_in <= budget {
-            return Ok(quote);
-        }
-        target = scale_target(target, quote.sats_in, aim)
-            .ok_or_else(|| not_sent("the pool quoted no bitcoin input".to_string()))?;
+        target = next;
     }
-    Err(not_sent(format!(
-        "could not fit the conversion within {budget_sats} sats"
-    )))
+    if best.is_none() && too_small.is_some() {
+        return Err(Shortfall::TooSmall);
+    }
+    best.map(|(_, quote)| quote).ok_or_else(|| {
+        not_sent(format!(
+            "could not fit the conversion within {budget_sats} sats"
+        ))
+    })
+}
+
+/// The minimum output to enforce. When the provider states an input minimum
+/// too, that is the one it applies, and the output figure is only that
+/// converted at a rate without fees (`fetch_limits` in
+/// `token_conversion/orchestra.rs` at the pin). Enforcing it as well would
+/// refuse an amount at the stated input minimum.
+pub(crate) fn output_minimum(min_in: Option<u128>, min_out: Option<u128>) -> Option<u128> {
+    min_out.filter(|_| min_in.is_none())
+}
+
+/// `target`, which was quoted at `sats_in`, shrunk to cost at most `sats` at
+/// the same rate, and by at least a cent. `None` if the quote has no price.
+pub(crate) fn shrunk_target(target: u128, sats_in: u128, sats: u128) -> Option<u128> {
+    let scaled = scale_target(target, sats_in, sizing_aim(sats))?;
+    Some(whole_cents(scaled).min(target.saturating_sub(USDB_CENT_UNITS)))
+}
+
+/// The least a quote spends to count as using up `budget` sats: 0.2% under
+/// it, twice the margin [`sizing_aim`] leaves.
+fn closely_fits(budget: u128) -> u128 {
+    budget - (budget / 500).min(budget)
+}
+
+/// `units` of USDB rounded down to a whole cent.
+fn whole_cents(units: u128) -> u128 {
+    units - units % USDB_CENT_UNITS
 }
 
 /// What the next conversion attempt should do.
@@ -699,9 +918,10 @@ pub enum SwapEnd<'a> {
     /// The send went through. `payment_id` is the receive that delivered the
     /// swap's bitcoin.
     Delivered { payment_id: &'a str },
-    /// The send ended in an error. The pool may have run the swap anyway
-    /// (`flashnet.rs` at the pin can answer an error after it ran), so its
-    /// bitcoin may already have been counted, or may arrive later.
+    /// The send ended in an error. The provider may still run the swap
+    /// (the SDK stops waiting after its timeout and settles it in the
+    /// background), so its bitcoin may already have been counted, or may
+    /// arrive later.
     Unknown,
 }
 
@@ -847,6 +1067,7 @@ impl AutoConvert {
                 enabled: true,
                 breaker: AutoConvertBreaker::Ready,
                 pending_sats: 0,
+                unchecked: Vec::new(),
                 unresolved_swap: self.swaps_in_flight > 0,
                 ..self.saved.clone()
             }
@@ -854,6 +1075,7 @@ impl AutoConvert {
             Saved {
                 enabled: false,
                 pending_sats: 0,
+                unchecked: Vec::new(),
                 unresolved_swap: false,
                 ..self.saved.clone()
             }
@@ -897,12 +1119,39 @@ impl AutoConvert {
             self.held_receives.push(receipt.clone());
             return false;
         }
-        let next = Saved {
-            pending_sats: self.saved.pending_sats.saturating_add(receipt.sats),
-            ..self.saved.clone()
-        };
-        self.adopt(next);
+        self.adopt(self.counting(std::slice::from_ref(receipt)));
         true
+    }
+
+    /// The saved state with `receipts` pending, to be checked before they are
+    /// converted.
+    fn counting(&self, receipts: &[Receipt]) -> Saved {
+        let mut next = self.saved.clone();
+        for receipt in receipts {
+            next.pending_sats = next.pending_sats.saturating_add(receipt.sats);
+            next.unchecked.push(receipt.clone());
+        }
+        next
+    }
+
+    /// Whether receives wait to be checked, so a sync should wake a pass.
+    pub fn has_unchecked(&self) -> bool {
+        self.saved.enabled && !self.saved.unchecked.is_empty()
+    }
+
+    /// `receipts` were checked, and `not_receives` among them turned out to
+    /// be a conversion's own: those are no longer pending.
+    fn record_checked(&mut self, receipts: &[Receipt], not_receives: &[Receipt]) {
+        let mut next = self.saved.clone();
+        next.unchecked.retain(|receipt| !receipts.contains(receipt));
+        for receipt in not_receives {
+            tracing::info!(
+                "{} sats came from a conversion, not a payment; they stay bitcoin",
+                receipt.sats
+            );
+            next.pending_sats = next.pending_sats.saturating_sub(receipt.sats);
+        }
+        self.adopt(next);
     }
 
     /// The gate a switch change takes before changing anything, so it can't
@@ -931,13 +1180,12 @@ impl AutoConvert {
     /// [`Self::end_swap`], no pass takes pending sats, and each receive is
     /// held, not counted, since it may be the swap's.
     ///
-    /// Why: the SDK marks the bitcoin a swap delivers as a conversion's only
-    /// once the pool has answered (`update_payment_conversion_info` in
-    /// `flashnet.rs` at the pin). If the wallet claims that transfer first,
-    /// the SDK reports it as an ordinary receive, which counts. Holding
-    /// passes keeps it unconverted until the swap says which payment it was.
-    /// The SDK guards its own conversions the same way
-    /// (`acquire_payment_guard`).
+    /// Why: the bitcoin a swap delivers must not count as a receive. The SDK
+    /// tags it as a conversion's before its first event since 0.30.0
+    /// (`cache_pending_delivery` in `token_conversion/orchestra.rs` at the
+    /// pin), which [`eligible_receive`] skips; before, the wallet could claim
+    /// it first and report an ordinary receive. The hold stays as a second
+    /// guard: passes wait until the swap says which payment it was.
     ///
     /// While on, the hold is saved first ([`Saved::unresolved_swap`]), so a
     /// restart before the swap is answered keeps it. So is an off that
@@ -992,25 +1240,20 @@ impl AutoConvert {
         if self.swaps_in_flight > 0 {
             return false;
         }
-        let held = std::mem::take(&mut self.held_receives)
-            .iter()
-            .fold(0u64, |sum, receipt| sum.saturating_add(receipt.sats));
-        let counted = if self.unresolved_swap {
-            if held > 0 {
+        let held = std::mem::take(&mut self.held_receives);
+        let mut next = if self.unresolved_swap {
+            if !held.is_empty() {
                 tracing::info!(
-                    "{held} sats received while a swap was sent may be its own bitcoin; they \
-                     won't be converted"
+                    "{} receive(s) while a swap was sent may be its own bitcoin; they won't be \
+                     converted",
+                    held.len()
                 );
             }
-            0
+            self.saved.clone()
         } else {
-            held
+            self.counting(&held)
         };
-        let next = Saved {
-            pending_sats: self.saved.pending_sats.saturating_add(counted),
-            unresolved_swap: self.saved.enabled && self.unresolved_swap,
-            ..self.saved.clone()
-        };
+        next.unresolved_swap = self.saved.enabled && self.unresolved_swap;
         if next != self.saved || self.unsaved {
             self.adopt(next);
         }
@@ -1060,8 +1303,8 @@ impl AutoConvert {
     }
 
     /// A conversion went through. Nothing of its budget goes back to the
-    /// pending total. The send spends the quoted `spent_sats` only through
-    /// the SDK's exact-input selection ([`exact_input`]), and the actual
+    /// pending total. `spent_sats` is the quote's figure: the SDK sizes the
+    /// input again when it sends ([`prepare_request_at`]), and the actual
     /// debit isn't observed. Booking the quote's leftover could then later
     /// sweep bitcoin the user held before turning auto-convert on. The few
     /// received sats left over stay bitcoin.
@@ -1099,12 +1342,72 @@ impl AutoConvert {
                         reason: reason.to_string(),
                     },
                     pending_sats: 0,
+                    unchecked: Vec::new(),
                     ..self.saved.clone()
                 });
                 Some(failures)
             }
         }
     }
+}
+
+/// Check the receives counted since the last pass, so a conversion's refund
+/// is never converted again. Returns whether a pass may go on.
+///
+/// Orchestra refunds bitcoin with a plain transfer. The SDK tags it as a
+/// refund only when it next looks at the order, so the wallet can report it
+/// as an ordinary receive first. Converting that would repeat a conversion
+/// that keeps stalling, or convert the bitcoin of a swap the user made. So:
+///
+/// - while a conversion's outcome is open ([`Converter::unsettled`]), new
+///   receives wait, and each SDK sync wakes a pass to look again;
+/// - then each receive is read again, and one that turned out to be a
+///   conversion's own no longer counts.
+///
+/// The receives are read from the state before the conversions are, so a
+/// refund among them belongs to a conversion that is seen open or has ended.
+/// Two narrow cases get past that, each at most once per refund: a swap
+/// refunded before the first sync after it was sent, whose sent leg isn't
+/// listed yet, and a deposit the SDK reported as failed that went out anyway,
+/// whose leg carries no conversion until the order ends.
+/// If anything can't be read they keep waiting: bitcoin stays bitcoin.
+async fn checked_receives<C: Converter>(auto_convert: &Mutex<AutoConvert>, converter: &C) -> bool {
+    let (receipts, epoch) = {
+        let ac = auto_convert.lock().await;
+        (ac.saved.unchecked.clone(), ac.epoch)
+    };
+    if receipts.is_empty() {
+        return true;
+    }
+    match converter.unsettled().await {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::info!("auto-convert waits: a conversion is still settling");
+            return false;
+        }
+        Err(e) => {
+            tracing::warn!("auto-convert waits: could not read the open conversions: {e}");
+            return false;
+        }
+    }
+    let mut not_receives = Vec::new();
+    for receipt in &receipts {
+        match converter.still_counts(&receipt.payment_id).await {
+            Ok(true) => {}
+            Ok(false) => not_receives.push(receipt.clone()),
+            Err(e) => {
+                tracing::warn!("auto-convert waits: could not read a received payment: {e}");
+                return false;
+            }
+        }
+    }
+    let mut ac = auto_convert.lock().await;
+    if ac.epoch != epoch {
+        // The switch changed meanwhile, which dropped the receives.
+        return false;
+    }
+    ac.record_checked(&receipts, &not_receives);
+    ac.may_convert()
 }
 
 /// Convert what is pending, if it is enough. Run after
@@ -1126,6 +1429,9 @@ pub async fn convert_pending<C: Converter>(
     if !auto_convert.lock().await.may_convert() {
         return;
     }
+    if !checked_receives(auto_convert, converter).await {
+        return;
+    }
 
     let failed = |reason: String| async move {
         let mut ac = auto_convert.lock().await;
@@ -1143,6 +1449,10 @@ pub async fn convert_pending<C: Converter>(
     };
     let (budget_sats, epoch) = {
         let mut ac = auto_convert.lock().await;
+        if ac.has_unchecked() {
+            // Received since the check. Its own wake-up runs the next pass.
+            return;
+        }
         match ac.take(balance_sats, limits.min_from_sats) {
             Ok(Step::Convert { budget_sats }) => (budget_sats, ac.epoch),
             Ok(Step::Idle | Step::Defer) => return,
@@ -1170,6 +1480,12 @@ pub async fn convert_pending<C: Converter>(
             ac.record_success(budget_sats, spent_sats);
         }
         Err(Shortfall::TooSmall) => ac.give_back(budget_sats),
+        // Neither a success nor a failure yet. The sats stay out of the
+        // pending total, so they can't be converted twice. If they are
+        // refunded, `checked_receives` keeps them from counting again.
+        Err(Shortfall::Settling { reason }) => {
+            tracing::info!("auto-convert sent {budget_sats} sats, still settling: {reason}");
+        }
         // Only after the switch changed, which the epoch check above
         // already returns for.
         Err(Shortfall::Cancelled) => {}
@@ -1257,7 +1573,8 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use breez_sdk_spark::{
-        ConversionEstimate, ConversionInfo, FeePolicy, SparkHtlcDetails, SparkHtlcStatus,
+        ConversionEstimate, ConversionInfo, ConversionStatus, FeePolicy, SparkHtlcDetails,
+        SparkHtlcStatus,
     };
 
     const OWN: &str = "spark1ownaddressfortests";
@@ -1332,15 +1649,22 @@ mod tests {
         balance_sats: u64,
         sats_per_unit_x1e6: u128,
         pad_bps: u128,
+        /// Orchestra's fee floor, one cent, on top of each target: a small
+        /// probe then prices a large conversion too dear.
+        fee_floor_units: u128,
         fail_quote: StdMutex<Script<String>>,
         fail_send: StdMutex<Script<String>>,
         /// Refuse a quote costing fewer sats than `limits.min_from_sats`, as
-        /// Flashnet's `simulate_swap` does.
+        /// the provider does.
         refuse_below_min_input: bool,
         calls: StdMutex<Vec<Call>>,
-        /// Sats each send spent: exactly the quote's, as the SDK's exact-input
-        /// conversion does ([`exact_input`]).
+        /// Sats each send spent: the target's cost, sized again at the send
+        /// as the SDK does.
         spent: StdMutex<Vec<u128>>,
+        /// A conversion sent earlier hasn't ended.
+        unsettled: StdMutex<bool>,
+        /// Payments the SDK has since tagged as a conversion's.
+        tagged: StdMutex<Vec<String>>,
     }
 
     impl FakePool {
@@ -1354,17 +1678,19 @@ mod tests {
                 // 1 USDB (10^6 units) costs 1,000 sats.
                 sats_per_unit_x1e6: 1_000,
                 pad_bps: 50,
+                fee_floor_units: 0,
                 fail_quote: StdMutex::new(Script::new()),
                 fail_send: StdMutex::new(Script::new()),
                 refuse_below_min_input: false,
                 calls: StdMutex::new(Vec::new()),
                 spent: StdMutex::new(Vec::new()),
+                unsettled: StdMutex::new(false),
+                tagged: StdMutex::new(Vec::new()),
             }
         }
 
-        /// Flashnet's shape for bitcoin → USDB with a bitcoin-side minimum:
-        /// a minimum input only (`get_min_amounts` never states both), which
-        /// every quote must cost.
+        /// A provider that states a minimum input only, which every quote
+        /// must cost.
         fn with_min_input_only(balance_sats: u64, min_sats: u128) -> Self {
             Self {
                 limits: Limits {
@@ -1377,6 +1703,7 @@ mod tests {
         }
 
         fn sats_for(&self, units: u128) -> u128 {
+            let units = units + self.fee_floor_units;
             let base = (units * self.sats_per_unit_x1e6).div_ceil(1_000_000);
             base + (base * self.pad_bps).div_ceil(10_000)
         }
@@ -1400,6 +1727,18 @@ mod tests {
     impl Converter for FakePool {
         type Prepared = u128;
 
+        async fn unsettled(&self) -> Result<bool, String> {
+            Ok(*self.unsettled.lock().unwrap())
+        }
+        async fn still_counts(&self, payment_id: &str) -> Result<bool, String> {
+            Ok(!self
+                .tagged
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == payment_id))
+        }
+
         async fn limits(&self) -> Result<Limits, String> {
             self.calls.lock().unwrap().push(Call::Limits);
             Ok(self.limits)
@@ -1418,10 +1757,7 @@ mod tests {
             let sats_in = self.sats_for(usdb_target);
             if let Some(min) = self.limits.min_from_sats {
                 if self.refuse_below_min_input && sats_in < min {
-                    // Flashnet's wording (`ensure_min_amounts` at the pin).
-                    return Err(format!(
-                        "Amount in {sats_in} is less than minimum required {min} for asset btc"
-                    ));
+                    return Err(format!("{BELOW_MINIMUM}: {sats_in} is under {min}"));
                 }
             }
             Ok(Quote {
@@ -1444,6 +1780,13 @@ mod tests {
     #[async_trait]
     impl Converter for Arc<FakePool> {
         type Prepared = u128;
+
+        async fn unsettled(&self) -> Result<bool, String> {
+            self.as_ref().unsettled().await
+        }
+        async fn still_counts(&self, payment_id: &str) -> Result<bool, String> {
+            self.as_ref().still_counts(payment_id).await
+        }
         async fn limits(&self) -> Result<Limits, String> {
             self.as_ref().limits().await
         }
@@ -1676,6 +2019,7 @@ mod tests {
                 "enabled": true,
                 "breaker": { "status": "ready" },
                 "pending_sats": 400,
+                "unchecked": [{ "payment_id": "a", "sats": 400 }],
             })
         );
     }
@@ -1770,6 +2114,13 @@ mod tests {
         #[async_trait]
         impl Converter for Unpadded<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.0.limits().await
             }
@@ -1800,6 +2151,195 @@ mod tests {
         assert!(pool.sats_for(sent[0]) <= 20_000);
     }
 
+    /// Orchestra's one-cent fee floor makes the 1 USDB probe about 1% dearer
+    /// than a large conversion. Sizing scales back up, so almost all of the
+    /// receive converts, never more than it, in whole cents.
+    #[tokio::test]
+    async fn a_dear_probe_does_not_leave_a_large_receive_unconverted() {
+        for received in [5_000u64, 20_000, 100_000, 5_000_000] {
+            let dir = TempDir::new();
+            let ac = Mutex::new(enabled(&dir));
+            let mut pool = FakePool::new(10_000_000);
+            pool.fee_floor_units = 10_000;
+
+            process(&ac, Some(&pool), &[receipt("a", received)]).await;
+            let sent = pool.sends();
+            assert_eq!(sent.len(), 1, "{received}");
+            assert_eq!(sent[0] % USDB_CENT_UNITS, 0);
+            let spent = pool.sats_for(sent[0]);
+            let received = u128::from(received);
+            // One cent is 10 sats here, so a small receive can miss by that.
+            let least = received - received / 250 - 11;
+            assert!(
+                (least..=received).contains(&spent),
+                "spent {spent} of {received}"
+            );
+        }
+    }
+
+    /// The SDK stops waiting after its timeout and settles the conversion in
+    /// the background. That is no failure: three in a row don't pause
+    /// auto-convert, and the sats sent aren't converted again.
+    #[tokio::test]
+    async fn a_conversion_still_settling_is_not_a_failure() {
+        for reason in [
+            "Conversion pending: Orchestra quote q1 has not settled",
+            "Timeout waiting for conversion to complete: timed out",
+        ] {
+            let dir = TempDir::new();
+            let ac = Mutex::new(enabled(&dir));
+            let pool = FakePool::new(100_000);
+            for id in ["a", "b", "c", "d"] {
+                pool.fail_send.lock().unwrap().push_back(reason.into());
+                let events = process(&ac, Some(&pool), &[receipt(id, 5_000)]).await;
+                assert!(events.is_empty(), "{events:?}");
+            }
+            assert_eq!(pool.sends().len(), 4);
+            let ac = ac.lock().await;
+            assert!(ac.state().enabled);
+            assert_eq!(ac.failures.consecutive, 0);
+            assert_eq!(ac.saved.pending_sats, 0, "not converted twice");
+        }
+    }
+
+    /// Orchestra's refund can be reported as an ordinary receive before the
+    /// SDK tags it. It waits while the conversion is open and never converts
+    /// again; a real payment that arrived meanwhile converts once it ends.
+    #[tokio::test]
+    async fn the_refund_of_a_slow_conversion_is_not_converted_again() {
+        let dir = TempDir::new();
+        let ac = Mutex::new(enabled(&dir));
+        let pool = FakePool::new(100_000);
+        pool.fail_send
+            .lock()
+            .unwrap()
+            .push_back("Conversion pending: q1 has not settled".into());
+        process(&ac, Some(&pool), &[receipt("first", 50_000)]).await;
+        assert_eq!(pool.sends().len(), 1);
+
+        *pool.unsettled.lock().unwrap() = true;
+        let arrived = [receipt("refund", 50_000), receipt("paid", 5_000)];
+        process(&ac, Some(&pool), &arrived).await;
+        assert_eq!(pool.sends().len(), 1, "held while the conversion is open");
+        assert!(ac.lock().await.has_unchecked());
+        // A restart keeps them waiting.
+        assert!(AutoConvert::load(&dir.0).has_unchecked());
+
+        *pool.unsettled.lock().unwrap() = false;
+        pool.tagged.lock().unwrap().push("refund".into());
+        convert_pending(&ac, &pool, &|_| {}).await;
+        let spent = pool.spent.lock().unwrap().clone();
+        assert_eq!(spent.len(), 1);
+        assert!(spent[0] <= 5_000, "only the payment: {spent:?}");
+        let ac = ac.lock().await;
+        assert!(!ac.has_unchecked());
+        assert_eq!(ac.pending_sats(), 0);
+        assert!(ac.state().enabled);
+    }
+
+    /// The SDK's last quote can miss the target before anything is sent: one
+    /// new quote, then the sats go back to wait.
+    #[tokio::test]
+    async fn a_price_that_moved_before_sending_keeps_the_sats() {
+        const MOVED: &str = "The price moved: the quote delivers at least 1, below the 2 required";
+        let dir = TempDir::new();
+        let ac = Mutex::new(enabled(&dir));
+        let pool = FakePool::new(100_000);
+        pool.fail_send.lock().unwrap().push_back(MOVED.into());
+        process(&ac, Some(&pool), &[receipt("a", 5_000)]).await;
+        assert_eq!(pool.sends().len(), 2, "quoted again");
+        assert_eq!(pool.spent.lock().unwrap().len(), 1);
+        assert_eq!(ac.lock().await.pending_sats(), 0);
+
+        for _ in 0..2 {
+            pool.fail_send.lock().unwrap().push_back(MOVED.into());
+        }
+        process(&ac, Some(&pool), &[receipt("b", 5_000)]).await;
+        assert_eq!(pool.spent.lock().unwrap().len(), 1);
+        assert_eq!(ac.lock().await.pending_sats(), 5_000, "nothing was sent");
+    }
+
+    #[test]
+    fn only_bitcoin_sent_into_an_open_conversion_is_unsettled() {
+        let leg = |payment_type, status| {
+            let mut leg = payment(payment_type, PaymentMethod::Spark, 1_000);
+            leg.details = Some(PaymentDetails::Spark {
+                invoice_details: None,
+                htlc_details: None,
+                conversion_info: Some(amm(status)),
+            });
+            leg
+        };
+        for (status, open) in [
+            (ConversionStatus::Pending, true),
+            (ConversionStatus::RefundNeeded, true),
+            (ConversionStatus::Completed, false),
+            (ConversionStatus::Refunded, false),
+            (ConversionStatus::Failed, false),
+        ] {
+            assert!(!is_unsettled_leg(&leg(
+                PaymentType::Receive,
+                status.clone()
+            )));
+            assert_eq!(is_unsettled_leg(&leg(PaymentType::Send, status)), open);
+        }
+        assert!(!is_unsettled_leg(&payment(
+            PaymentType::Send,
+            PaymentMethod::Spark,
+            1_000
+        )));
+        // The same for USDB, told apart from bitcoin.
+        let bitcoin = leg(PaymentType::Send, ConversionStatus::Pending);
+        let mut usdb = bitcoin.clone();
+        usdb.details = Some(PaymentDetails::Token {
+            metadata: breez_sdk_spark::PaymentTokenMetadata {
+                identifier: USDB_MAINNET_TOKEN_IDENTIFIER.to_string(),
+                issuer_public_key: String::new(),
+                name: "USDB".to_string(),
+                ticker: "USDB".to_string(),
+                decimals: 6,
+                max_supply: u128::MAX,
+                is_freezable: false,
+            },
+            tx_hash: String::new(),
+            tx_type: breez_sdk_spark::TokenTransactionType::Transfer,
+            invoice_details: None,
+            conversion_info: Some(amm(ConversionStatus::Pending)),
+        });
+        assert!(is_unsettled_usdb_leg(&usdb) && !is_unsettled_leg(&usdb));
+        assert!(is_unsettled_leg(&bitcoin) && !is_unsettled_usdb_leg(&bitcoin));
+    }
+
+    /// Read from the SDK's typed error, so a reworded reason still counts.
+    #[test]
+    fn a_too_small_amount_is_recognised_by_the_sdk_error_type() {
+        let error = |too_small| SdkError::ConversionAmountOutOfRange {
+            reason: "reworded".into(),
+            too_small,
+            bound_amount: None,
+            docs_url: String::new(),
+        };
+        assert!(quote_error(&error(true)).contains(BELOW_MINIMUM));
+        assert!(!quote_error(&error(false)).contains(BELOW_MINIMUM));
+    }
+
+    /// An amount the provider says is too small waits for the next receive.
+    #[tokio::test]
+    async fn an_amount_refused_as_too_small_waits_without_a_failure() {
+        let dir = TempDir::new();
+        let ac = Mutex::new(enabled(&dir));
+        let mut pool = FakePool::with_min_input_only(100_000, 2_000);
+        // A cent costs about 20 sats, so the target for 2,006 sats rounds
+        // down to 0.98 USDB, which costs 1,995.
+        pool.sats_per_unit_x1e6 = 2_035;
+        pool.pad_bps = 0;
+        process(&ac, Some(&pool), &[receipt("a", 2_006)]).await;
+        assert!(pool.sends().is_empty());
+        let ac = ac.lock().await;
+        assert_eq!(ac.failures.consecutive, 0);
+        assert_eq!(ac.saved.pending_sats, 2_006);
+    }
+
     #[tokio::test]
     async fn below_the_minimum_waits_then_batches_with_the_next_receive() {
         let dir = TempDir::new();
@@ -1824,7 +2364,7 @@ mod tests {
         assert!((1_200..=1_300).contains(&spent), "spent {spent}");
     }
 
-    /// Flashnet states only a bitcoin-side minimum for bitcoin → USDB and
+    /// A provider that states only a bitcoin-side minimum for bitcoin → USDB
     /// refuses any quote under it, the 1 USDB probe included (1,005 sats
     /// here). The probe is retried larger, and the receive converts once,
     /// within its sats, with no failure counted (#965 F1).
@@ -1894,7 +2434,8 @@ mod tests {
 
     /// Just over the minimum input, a budget whose sizing aim could round a
     /// quote under it waits unquoted; from the first one clear of that, it
-    /// converts at once. Neither way does a refused quote count (#965 F1).
+    /// converts at once, unless rounding to a whole cent takes it back under.
+    /// Neither way does a refused quote count (#965 F1).
     #[tokio::test]
     async fn budgets_just_over_the_input_minimum_never_fail() {
         let (mut waited, mut converted) = (0, 0);
@@ -1909,10 +2450,6 @@ mod tests {
                 [] => {
                     waited += 1;
                     assert_eq!(ac.saved.pending_sats, budget);
-                    assert!(
-                        !pool.calls().iter().any(|c| matches!(c, Call::Quote(_))),
-                        "budget {budget} was quoted"
-                    );
                 }
                 [target] => {
                     converted += 1;
@@ -1925,7 +2462,35 @@ mod tests {
                 ref more => panic!("budget {budget}: {more:?}"),
             }
         }
-        assert_eq!((waited, converted), (6, 25), "2,000-2,005 wait");
+        assert!(waited >= 6, "2,000-2,005 always wait");
+        assert!(converted > 0, "{waited} waited");
+    }
+
+    /// With the one-cent fee floor, 1,007 sats are first sized at a target
+    /// costing 995, under the 1,000 minimum. The next cent costs 1,005 and
+    /// fits, so it converts. At 1,004 that cent costs too much, so it waits.
+    #[tokio::test]
+    async fn a_target_rounded_under_the_minimum_tries_the_next_cent() {
+        for (budget, spends) in [(1_007u64, Some(1_005)), (1_004, None)] {
+            let dir = TempDir::new();
+            let ac = Mutex::new(enabled(&dir));
+            let mut pool = FakePool::new(100_000);
+            pool.fee_floor_units = 10_000;
+            pool.refuse_below_min_input = true;
+
+            process(&ac, Some(&pool), &[receipt("a", budget)]).await;
+            let spent: Vec<_> = pool.sends().iter().map(|t| pool.sats_for(*t)).collect();
+            assert_eq!(
+                spent,
+                Vec::from_iter(spends),
+                "{budget}: {:?}",
+                pool.calls()
+            );
+            let ac = ac.lock().await;
+            assert_eq!(ac.failures.consecutive, 0, "{budget}");
+            let waits = if spends.is_some() { 0 } else { budget };
+            assert_eq!(ac.saved.pending_sats, waits, "{budget}");
+        }
     }
 
     /// A probe refused at every size is one ordinary failure, after a bounded
@@ -2163,35 +2728,6 @@ mod tests {
         assert!(events.is_empty(), "two failures after a resume don't pause");
     }
 
-    /// The send spends exactly the quoted sats: the prepared amount becomes
-    /// the estimate's output, which makes the SDK convert
-    /// `AmountIn(estimate.amount_in)` instead of re-pricing a target. Its
-    /// selector is `amount >= amount_out` (`uses_amount_in` at the pin).
-    #[test]
-    fn a_send_spends_exactly_the_quoted_sats() {
-        let mut prepared = prepared(
-            OWN,
-            Some(USDB_MAINNET_TOKEN_IDENTIFIER),
-            conversion_options(),
-        );
-        let estimate = prepared.conversion_estimate.clone().unwrap();
-        assert!(
-            prepared.amount < estimate.amount_out,
-            "a target, as prepared"
-        );
-        exact_input(&mut prepared);
-        assert_eq!(prepared.amount, estimate.amount_out);
-        assert!(prepared.amount >= estimate.amount_out);
-        // Still the checked self-transfer, at the same sats.
-        assert_eq!(checked_sats_in(&prepared, OWN), Ok(estimate.amount_in));
-
-        let mut plain = prepared.clone();
-        plain.conversion_estimate = None;
-        plain.amount = 7;
-        exact_input(&mut plain);
-        assert_eq!(plain.amount, 7, "nothing to do without a conversion");
-    }
-
     /// Turning auto-convert off while a quote is in flight stops the send:
     /// the switch is checked under the lock right before sending.
     #[tokio::test]
@@ -2203,6 +2739,13 @@ mod tests {
         #[async_trait]
         impl Converter for OffDuringQuote<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.pool.limits().await
             }
@@ -2249,6 +2792,13 @@ mod tests {
         #[async_trait]
         impl Converter for FlipsTheSwitch<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.pool.limits().await
             }
@@ -2295,6 +2845,13 @@ mod tests {
         #[async_trait]
         impl Converter for ReceivesMidSend<'_> {
             type Prepared = u128;
+
+            async fn unsettled(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+            async fn still_counts(&self, _payment_id: &str) -> Result<bool, String> {
+                Ok(true)
+            }
             async fn limits(&self) -> Result<Limits, String> {
                 self.pool.limits().await
             }
@@ -2849,6 +3406,7 @@ mod tests {
                 "breaker": { "status": "ready" },
                 "pending_sats": 3_000,
                 "unresolved_swap": true,
+                "unchecked": [{ "payment_id": "before", "sats": 3_000 }],
             })
         );
         let mut ac = AutoConvert::load(&dir.0);
