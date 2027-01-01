@@ -2376,6 +2376,9 @@ pub enum TransferError {
     BroadcastFailed { from: WalletKind, detail: String },
     /// The sending wallet did not confirm the outcome after submission.
     BroadcastOutcomeUnknown { detail: String },
+    /// Nothing was transferred, but the USDB the transfer needed may still be
+    /// converting to bitcoin. Trying again could convert more.
+    ConversionSettling,
 }
 
 /// How far a transfer got before it failed — the only thing a person moving
@@ -2394,6 +2397,9 @@ pub enum TransferFailurePoint {
     WhileSending,
     /// The transfer may have been submitted and its outcome is unknown.
     OutcomeUnknown,
+    /// The transfer wasn't made, but the wallet's own USDB may have been sent
+    /// to be converted for it, so balances can have changed.
+    WhileConverting,
 }
 
 impl TransferError {
@@ -2401,6 +2407,7 @@ impl TransferError {
         match self {
             Self::BroadcastFailed { .. } => TransferFailurePoint::WhileSending,
             Self::BroadcastOutcomeUnknown { .. } => TransferFailurePoint::OutcomeUnknown,
+            Self::ConversionSettling => TransferFailurePoint::WhileConverting,
             Self::WalletUnavailable(_)
             | Self::NoDepositAddress { .. }
             | Self::FeeEstimateFailed { .. }
@@ -2429,6 +2436,7 @@ impl TransferError {
             Self::BroadcastOutcomeUnknown { detail } => {
                 format!("broadcast outcome unknown: {detail}")
             }
+            Self::ConversionSettling => "a USDB conversion may still be settling".to_string(),
         }
     }
 }

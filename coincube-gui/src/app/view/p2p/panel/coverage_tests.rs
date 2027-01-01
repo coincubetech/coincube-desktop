@@ -689,6 +689,33 @@ fn chat_attachment_placeholders_and_failures_remain_visible_without_downloads() 
     assert!(inspect(p.chat_view(&t)).contains("receipt.pdf"));
 }
 
+/// It may still be converting: the whole message, and no second payment.
+#[test]
+fn a_spark_payment_whose_conversion_is_settling_offers_no_retry() {
+    let text = coincube_spark_protocol::CONVERSION_STILL_SETTLING;
+    assert_eq!(
+        friendly_spark_pay_error(&format!("Spark bridge error (sdk): {text}")),
+        text
+    );
+    let mut p = panel();
+    p.spark_balance_sat = Some(50000);
+    p.spark_pay_phase = SparkPayPhase::Error(text.into());
+    let view = inspect(p.spark_pay_action_body("synthetic", "invoice", Some(10000), None));
+    assert!(view.contains(text));
+    assert!(!view.contains("Try again"));
+    assert!(view.contains("Pay from another wallet"));
+
+    // In Spanish too, where the message is translated only when shown.
+    use coincube_ui::locale::{notice, render_in, Language};
+    render_in(Language::Spanish, || {
+        let spanish = notice(text.into());
+        assert_ne!(spanish, text);
+        let view = inspect(p.spark_pay_action_body("synthetic", "invoice", Some(10000), None));
+        assert!(view.contains(&spanish));
+        assert!(!view.contains(text));
+    });
+}
+
 #[test]
 fn payment_preview_displays_fee_total_and_recovery_controls_for_each_phase() {
     let mut p = panel();

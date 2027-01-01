@@ -92,6 +92,7 @@ fn notice_field(english: &str) -> Cow<'_, str> {
     for prefix in [
         "Nothing was sent and your balances are unchanged. ",
         "Your funds were not moved. ",
+        "Your USDB may still be converting to bitcoin. ",
     ] {
         if let Some(guidance) = english.strip_prefix(prefix) {
             return Cow::Owned(format!(
